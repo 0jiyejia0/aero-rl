@@ -1,6 +1,6 @@
 # aero-rl
 
-> **Status:** CPU & Optional CUDA 2D LBM + Dual CFD-RL Environments + Zero-Copy DLPack GPU Export Complete — pure C++23 CPU core (`ENABLE_CUDA=OFF` default), optional CUDA backend (up to **4,289 MLUPS** / **114×** speedup on RTX 4070 Ti SUPER), zero-copy NumPy & DLPack GPU Tensor bindings (`14.3×` faster observation export at `1024 × 512`), two Gymnasium CFD environments (`AirfoilOptEnv` & `WakeControlEnv`), and end-to-end CEM / PPO demos are all live and verified.
+> **Status:** 2D D2Q9 + 3D D3Q19 CPU & Optional CUDA LBM + Dual 2D CFD-RL Environments + Zero-Copy 2D/3D DLPack GPU Export Complete — pure C++23 CPU core (`ENABLE_CUDA=OFF` default), optional CUDA backends (**4,289 MLUPS** 2D / **1,373 MLUPS** 3D on RTX 4070 Ti SUPER), zero-copy NumPy & DLPack GPU Tensor bindings (up to **14.3×** 2D / **24.4×** 3D faster observation export), two Gymnasium CFD environments (`AirfoilOptEnv` & `WakeControlEnv`), and end-to-end CEM / PPO demos are all live and verified.
 
 A lightweight **C++23 / Python Computational Fluid Dynamics (CFD) environment for Reinforcement Learning**, built on the Lattice Boltzmann Method (LBM) and exposed as a standard [Gymnasium](https://gymnasium.farama.org/) interface.
 
@@ -52,25 +52,45 @@ Exporting 3 macroscopic fields $(\rho, u_x, u_y)$ from the CUDA solver directly 
 | `512 × 256` | 1.50 | 0.436 | **0.094** | **4.6×** |
 | `1024 × 512` | 6.00 | 1.501 | **0.105** | **14.3×** |
 
+### 3D D3Q19 Throughput & 4-Channel DLPack Benchmark (`examples/benchmark_backends.py --dim 3`)
+
+Measured on the same RTX 4070 Ti SUPER (`sm_89`, CUDA 13.0) with a 3D sphere obstacle and TRT collision (`warmup=20`, `steps=120`; 3D CPU vs. CUDA field parity `~1e-6` across `rho/ux/uy/uz`):
+
+| Grid (`nx × ny × nz`) | Cells | CPU 1T (MLUPS) | CPU OpenMP (MLUPS) | CUDA (MLUPS) | Speedup vs 1T | Speedup vs OpenMP |
+|---|---:|---:|---:|---:|---:|---:|
+| `64 × 32 × 32` | 65,536 | 9.5 | 6.5 | **1372.5** | **144.5×** | **211.4×** |
+| `128 × 64 × 64` | 524,288 | 9.3 | 23.5 | **931.6** | 99.7× | 39.6× |
+| `192 × 96 × 96` | 1,769,472 | 9.2 | 44.1 | **794.9** | 85.9× | 18.0× |
+
+Exporting all 4 macroscopic fields $(\rho, u_x, u_y, u_z)$ directly into a stacked `(4, nz, ny, nx)` PyTorch CUDA Tensor (`iters=100`):
+
+| Grid (`nx × ny × nz`) | Payload (MB) | Pinned Host -> GPU (ms) | DLPack Zero-Copy (ms) | Speedup |
+|---|---:|---:|---:|---:|
+| `64 × 32 × 32` | 1.00 | 0.369 | **0.098** | **3.8×** |
+| `128 × 64 × 64` | 8.00 | 2.404 | **0.170** | **14.2×** |
+| `192 × 96 × 96` | 27.00 | 8.283 | **0.340** | **24.4×** |
+
 ```python
 import torch
 from aero_rl import SolverConfig, create_solver
 
-solver = create_solver("cuda", SolverConfig(nx=512, ny=256))
+# Transparently dispatches to 3D D3Q19 when nz >= 4 (nz == 1 selects 2D D2Q9)
+solver = create_solver("cuda", SolverConfig(nx=128, ny=64, nz=64))
 solver.step(100)
-# Direct VRAM views synced via CUDA Events (zero PCIe roundtrip; clone/stack for owned snapshots)
-obs_gpu = torch.stack([
+# Direct VRAM views synced via CUDA Events (zero PCIe roundtrip; shape (4, 64, 64, 128))
+obs_3d_gpu = torch.stack([
     torch.from_dlpack(solver.density_device()),
     torch.from_dlpack(solver.velocity_x_device()),
     torch.from_dlpack(solver.velocity_y_device()),
+    torch.from_dlpack(solver.velocity_z_device()),
 ], dim=0)
 ```
 
 ## Highlights
 
-- **Zero-Dependency C++23 LBM Core (`src/core/`):** Pure C++23 D2Q9 solver using SoA memory layout, pre-allocated double buffering (zero heap allocations in `step()`), unified TRT/BGK collision, Zou-He inlet/outlet, half-way bounce-back, and momentum-exchange forces.
-- **Pluggable CPU & Optional CUDA Backends:** Default build (`ENABLE_CUDA=OFF`) requires zero CUDA Toolkit/drivers. Enabling `-DENABLE_CUDA=ON` compiles a full GPU D2Q9 backend (`src/core/cuda/`) with flat SoA device buffers, fused stream+macroscopic kernel, GPU `double` reductions, and pinned host lazy staging so both `AirfoilOptEnv(backend="cuda")` and `WakeControlEnv(backend="cuda")` run with zero C++/binding changes.
-- **Zero-Copy Python & DLPack GPU Interop (`src/bindings/`):** Minimal `pybind11` glue (`aero_rl._core`, includes ONLY `solver_interface.hpp`, zero CUDA headers) exposing host NumPy read-only views (`density()` / `velocity_x()` / `velocity_y()`) plus zero-external-dependency DLPack device views (`*_device()`, compatible with `torch.from_dlpack` and `np.from_dlpack`) using CUDA Event stream ordering and GIL-safe lifetime management.
+- **Zero-Dependency C++23 2D & 3D LBM Core (`src/core/`):** Pure C++23 D2Q9 (`nz == 1`) and standalone D3Q19 (`nz >= 4`, zero dimension templates per ADR-006) solvers using SoA memory layout, pre-allocated double buffering (zero heap allocations in `step()`), unified TRT/BGK collision, Zou-He / Hecht-Harting inlet/outlet, half-way bounce-back, and `double` momentum-exchange forces `(fx, fy, fz)`.
+- **Pluggable CPU & Optional CUDA Backends:** Default build (`ENABLE_CUDA=OFF`) requires zero CUDA Toolkit/drivers. Enabling `-DENABLE_CUDA=ON` compiles both 2D (`src/core/cuda/`) and 3D (`src/core/cuda/d3q19/`) GPU backends with flat SoA device buffers, register-fused stream+macroscopic kernels, GPU `double` reductions, and pinned host lazy staging.
+- **Zero-Copy Python & 2D/3D DLPack GPU Interop (`src/bindings/`):** Minimal `pybind11` glue (`aero_rl._core`, includes ONLY `solver_interface.hpp`, zero CUDA headers) exposing host NumPy read-only views (`(ny, nx)` / `(nz, ny, nx)`) plus zero-external-dependency DLPack device views (`*_device()`, compatible with `torch.from_dlpack` and `np.from_dlpack`) using CUDA Event stream ordering and GIL-safe lifetime management.
 - **Parallel-Safe & Numerically Guarded:** Zero global mutable state (safe for `SubprocVecEnv` and per-instance CUDA streams), Release-safe divergence detection (`is_diverged()`), and lazy-imported rendering (`matplotlib`/`PIL` never loaded on `import aero_rl`).
 - **Two Ready-to-Run CFD-RL Environments & Baselines:** `AirfoilOptEnv` (NACA 4-digit shape optimization with CEM & SB3 PPO + custom lightweight CNN) and `WakeControlEnv` (high-res `320 × 128` Kármán vortex street suppression with strided force sampling).
 
@@ -81,9 +101,9 @@ aero-rl/
 ├── src/
 │   ├── core/                     # Pure C++23 LBM core (zero Python / 3rd-party deps)
 │   │   ├── solver_interface.hpp  # ISolver, FieldView, available_backends(), create_solver()
-│   │   ├── factory.cpp           # Backend dispatch ("cpu", optional "cuda")
-│   │   ├── cpu/                  # Default CPU backend (SoA grid, boundaries, forces, solver)
-│   │   └── cuda/                 # Optional CUDA backend (-DENABLE_CUDA=ON, pinned lazy staging)
+│   │   ├── factory.cpp           # Backend & dimension dispatch ("cpu"/"cuda", 2D nz=1 / 3D nz>=4)
+│   │   ├── cpu/                  # Default CPU 2D D2Q9 backend + cpu/d3q19/ 3D D3Q19 backend
+│   │   └── cuda/                 # Optional CUDA 2D D2Q9 + cuda/d3q19/ 3D D3Q19 (-DENABLE_CUDA=ON)
 │   └── bindings/
 │       ├── dlpack_bridge.hpp     # Zero-external-dep DLPack C ABI & DeviceFieldView (zero CUDA headers)
 │       └── module.cpp            # Thin pybind11 zero-copy layer (depends ONLY on solver_interface.hpp)
@@ -115,9 +135,9 @@ python examples/demo_wake_control.py --backend auto --out-dir outputs/wake
 pip install -e ".[rl]"   # Or install CPU/CUDA PyTorch wheel first for your hardware
 python examples/train_ppo.py --device auto --n-envs 4 --total-timesteps 2048 --out-dir outputs/ppo
 
-# 4. Run CPU vs. CUDA throughput (MLUPS) and DLPack export latency benchmarks
+# 4. Run 2D & 3D CPU vs. CUDA throughput (MLUPS) and DLPack export latency benchmarks
 python examples/benchmark_backends.py
-python examples/benchmark_backends.py --dlpack-only
+python examples/benchmark_backends.py --dim 3
 
 # 5. C++ standalone builds & physics unit tests (CPU-only and optional CUDA isolated)
 cmake -B build -DENABLE_CUDA=OFF
@@ -140,7 +160,8 @@ ruff check python/ tests/ examples/ && pytest tests/python/
 - [x] **Phase 5B — Optional CUDA 2D Backend:** `-DENABLE_CUDA=ON` GPU D2Q9 solver (`sm_89`, **4,289 MLUPS** / **114×** vs 1T CPU), `~1e-6` CPU/CUDA parity, and zero-invasive GPU execution
 - [x] **Phase 5A — Second CFD-RL Task (`WakeControlEnv`):** High-res `320 × 128` Kármán vortex street suppression via detached splitter plate (`Cd -13.9%`, `Cl_rms -58.0%`) with zero changes to `src/core/` or `src/bindings/`
 - [x] **Phase 5C-1 — Zero-Copy DLPack GPU Tensor Export:** Pure C ABI `dlpack_bridge.hpp` (`*_device()`, CUDA Event cross-stream sync, GIL-safe deleter), `torch.from_dlpack` GPU VRAM export (**14.3×** faster at `1024 × 512`), and `--device auto|cpu|cuda` PPO support
-- [ ] **Phase 5C-2 (v0.2) — 3D D3Q19 Solver:** Standalone 3D D3Q19 solver extension building on reserved `FieldView::nz` (ADR-006)
+- [x] **v0.2a — 3D D3Q19 Core Solver (CPU + CUDA + 3D DLPack):** Standalone `cpu/d3q19/` and `cuda/d3q19/` backends (`nz >= 4`, zero dimension templates), Hecht-Harting 3D Zou-He BCs, `~1e-6` CPU/CUDA parity, **1,373 MLUPS** (`144.5×` vs 1T CPU), and **24.4×** faster 4-channel `(4, nz, ny, nx)` DLPack GPU export
+- [ ] **v0.2b — 3D Gymnasium Environment & 3D Rendering:** 3D aerodynamic RL task and slice/isosurface visualization building on the v0.2a core
 
 ## Documentation
 

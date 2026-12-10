@@ -20,6 +20,9 @@ void validate_config(const SolverConfig& cfg) {
     if (cfg.nx < 4 || cfg.ny < 4) {
         throw std::invalid_argument("Grid dimensions must satisfy nx >= 4 and ny >= 4.");
     }
+    if (cfg.nz != 1) {
+        throw std::invalid_argument("2D D2Q9 solver requires nz == 1.");
+    }
     if (!std::isfinite(cfg.nu) || cfg.nu <= Scalar{0}) {
         throw std::invalid_argument("Kinematic viscosity nu must be finite and > 0.");
     }

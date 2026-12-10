@@ -4,8 +4,10 @@
 #include <string>
 #include <vector>
 
+#include "core/cpu/d3q19/solver.hpp"
 #include "core/cpu/solver.hpp"
 #ifdef AERO_RL_ENABLE_CUDA
+#include "core/cuda/d3q19/solver.hpp"
 #include "core/cuda/solver.hpp"
 #endif
 
@@ -22,12 +24,19 @@ std::vector<std::string_view> available_backends() {
 std::unique_ptr<ISolver> create_solver(
     std::string_view backend,
     const SolverConfig& config) {
+    if (config.nz == 0 || (config.nz > 1 && config.nz < 4)) {
+        throw std::invalid_argument(
+            "Grid dimension nz must be 1 (2D D2Q9) or >= 4 (3D D3Q19).");
+    }
+    const bool is_3d = (config.nz > 1);
+
     if (backend == "cpu") {
-        return cpu::create_cpu_solver(config);
+        return is_3d ? cpu::d3q19::create_cpu_solver_3d(config) : cpu::create_cpu_solver(config);
     }
     if (backend == "cuda") {
 #ifdef AERO_RL_ENABLE_CUDA
-        return cuda::create_cuda_solver(config);
+        return is_3d ? cuda::d3q19::create_cuda_solver_3d(config)
+                     : cuda::create_cuda_solver(config);
 #else
         throw std::runtime_error(
             "CUDA backend is not enabled in this build (ENABLE_CUDA=OFF).");

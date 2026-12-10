@@ -20,10 +20,16 @@ public:
     [[nodiscard]] FieldView density() const noexcept override;
     [[nodiscard]] FieldView velocity_x() const noexcept override;
     [[nodiscard]] FieldView velocity_y() const noexcept override;
+    [[nodiscard]] FieldView velocity_z() const noexcept override {
+        return FieldView{nullptr, 0, 0, 0, DeviceType::CPU};
+    }
 
     [[nodiscard]] FieldView density_device() const noexcept override;
     [[nodiscard]] FieldView velocity_x_device() const noexcept override;
     [[nodiscard]] FieldView velocity_y_device() const noexcept override;
+    [[nodiscard]] FieldView velocity_z_device() const noexcept override {
+        return FieldView{nullptr, 0, 0, 0, DeviceType::CUDA};
+    }
 
     [[nodiscard]] ForceResult compute_forces() override;
     [[nodiscard]] double total_mass() const override;

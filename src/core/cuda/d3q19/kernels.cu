@@ -1,0 +1,254 @@
+#include "core/cuda/d3q19/kernels.cuh"
+
+#include <cstddef>
+#include <cstdint>
+
+#include <cuda_runtime.h>
+
+#include "core/cuda/cuda_utils.hpp"
+#include "core/cuda/d3q19/device_ops.cuh"
+
+namespace aero_rl::cuda::d3q19 {
+
+namespace {
+
+__device__ inline Scalar pull_channel_lateral_3d(
+    const Scalar* f_curr,
+    const std::uint8_t* mask,
+    BoundaryCondition bc,
+    std::ptrdiff_t nx,
+    std::ptrdiff_t ny,
+    std::ptrdiff_t nz,
+    std::size_t n,
+    std::ptrdiff_t sx,
+    std::ptrdiff_t y,
+    std::ptrdiff_t z,
+    std::ptrdiff_t sy,
+    std::ptrdiff_t sz,
+    std::size_t dst,
+    int i) {
+    if (bc == BoundaryCondition::ChannelNoSlip) {
+        return f_curr[static_cast<std::size_t>(kOpp[i]) * n + dst];
+    }
+    int pull_dir = i;
+    if (sy < 0 || sy >= ny) {
+        sy = y;
+        pull_dir = kFlipY[pull_dir];
+    }
+    if (sz < 0 || sz >= nz) {
+        sz = z;
+        pull_dir = kFlipZ[pull_dir];
+    }
+    const auto slip_src = static_cast<std::size_t>((sz * ny + sy) * nx + sx);
+    return (mask[slip_src] != 0)
+               ? f_curr[static_cast<std::size_t>(kOpp[i]) * n + dst]
+               : f_curr[static_cast<std::size_t>(pull_dir) * n + slip_src];
+}
+
+__device__ inline Scalar pull_population_3d(
+    const Scalar* f_curr,
+    const std::uint8_t* mask,
+    BoundaryCondition bc,
+    std::ptrdiff_t nx,
+    std::ptrdiff_t ny,
+    std::ptrdiff_t nz,
+    std::size_t n,
+    std::ptrdiff_t x,
+    std::ptrdiff_t y,
+    std::ptrdiff_t z,
+    std::size_t dst,
+    int i) {
+    std::ptrdiff_t sx = x - kCx[i];
+    std::ptrdiff_t sy = y - kCy[i];
+    std::ptrdiff_t sz = z - kCz[i];
+
+    if (bc == BoundaryCondition::Periodic) {
+        sx = (sx + nx) % nx;
+        sy = (sy + ny) % ny;
+        sz = (sz + nz) % nz;
+    } else if (bc == BoundaryCondition::ClosedBox) {
+        if (sx < 0 || sx >= nx || sy < 0 || sy >= ny || sz < 0 || sz >= nz) {
+            return f_curr[static_cast<std::size_t>(kOpp[i]) * n + dst];
+        }
+    } else {
+        if (sx < 0 || sx >= nx) {
+            return f_curr[static_cast<std::size_t>(i) * n + dst];
+        }
+        if (sy < 0 || sy >= ny || sz < 0 || sz >= nz) {
+            return pull_channel_lateral_3d(
+                f_curr, mask, bc, nx, ny, nz, n, sx, y, z, sy, sz, dst, i);
+        }
+    }
+
+    const auto src = static_cast<std::size_t>((sz * ny + sy) * nx + sx);
+    return (mask[src] != 0) ? f_curr[static_cast<std::size_t>(kOpp[i]) * n + dst]
+                            : f_curr[static_cast<std::size_t>(i) * n + src];
+}
+
+__global__ void init_equilibrium_3d_kernel(
+    Scalar* f_curr, Scalar* rho, Scalar* ux, Scalar* uy, Scalar* uz,
+    const std::uint8_t* mask, std::size_t n, Scalar rho0, Scalar u_inlet) {
+    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= n) {
+        return;
+    }
+    const Scalar ux_init = (mask[idx] != 0) ? 0.0f : u_inlet;
+    write_equilibrium_3d(f_curr, rho, ux, uy, uz, n, idx, rho0, ux_init, 0.0f, 0.0f);
+}
+
+__global__ void apply_mask_3d_kernel(
+    Scalar* f_curr, Scalar* rho, Scalar* ux, Scalar* uy, Scalar* uz,
+    std::uint8_t* mask, const std::uint8_t* mask_staging, std::size_t n, Scalar rho0) {
+    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= n) {
+        return;
+    }
+    const std::uint8_t new_solid = (mask_staging[idx] != 0) ? 1 : 0;
+    const std::uint8_t old_solid = mask[idx];
+    mask[idx] = new_solid;
+    if (new_solid != 0 || old_solid != 0) {
+        write_equilibrium_3d(f_curr, rho, ux, uy, uz, n, idx, rho0, 0.0f, 0.0f, 0.0f);
+    }
+}
+
+__global__ void collide_3d_kernel(
+    Scalar* f_curr, const Scalar* rho_arr,
+    const Scalar* ux_arr, const Scalar* uy_arr, const Scalar* uz_arr,
+    const std::uint8_t* mask, std::size_t n, Scalar wp, Scalar wm) {
+    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= n || mask[idx] != 0) {
+        return;
+    }
+
+    const Scalar rho = rho_arr[idx];
+    const Scalar ux = ux_arr[idx];
+    const Scalar uy = uy_arr[idx];
+    const Scalar uz = uz_arr[idx];
+    const Scalar u_sq_term = 1.0f - 1.5f * (ux * ux + uy * uy + uz * uz);
+
+    const Scalar f0 = f_curr[idx];
+    f_curr[idx] = f0 - wp * (f0 - kW[0] * rho * u_sq_term);
+
+    // Unified TRT/BGK collision over the 9 opposite pairs (i, i + 1).
+    #pragma unroll
+    for (int i = 1; i < kQ; i += 2) {
+        const std::size_t off_i = static_cast<std::size_t>(i) * n + idx;
+        const std::size_t off_o = static_cast<std::size_t>(i + 1) * n + idx;
+        const Scalar fi = f_curr[off_i];
+        const Scalar fo = f_curr[off_o];
+        const Scalar cu = static_cast<Scalar>(kCx[i]) * ux +
+                          static_cast<Scalar>(kCy[i]) * uy +
+                          static_cast<Scalar>(kCz[i]) * uz;
+
+        const Scalar w_rho = kW[i] * rho;
+        const Scalar d_plus = wp * (0.5f * (fi + fo) - w_rho * (u_sq_term + 4.5f * cu * cu));
+        const Scalar d_minus = wm * (0.5f * (fi - fo) - w_rho * (3.0f * cu));
+
+        f_curr[off_i] = fi - d_plus - d_minus;
+        f_curr[off_o] = fo - d_plus + d_minus;
+    }
+}
+
+// Stream opposite pairs and accumulate moments in registers (no f_local[19] spill).
+// Groups face/edge sums before adding f0 to match CPU and avoid float32 upward sum bias.
+__device__ inline void stream_pairs_3d(
+    const Scalar* f_curr, Scalar* f_next, const std::uint8_t* mask, BoundaryCondition bc,
+    std::ptrdiff_t nx, std::ptrdiff_t ny, std::ptrdiff_t nz, std::size_t n,
+    std::ptrdiff_t x, std::ptrdiff_t y, std::ptrdiff_t z, std::size_t idx,
+    Scalar& rho_out, Scalar& jx_out, Scalar& jy_out, Scalar& jz_out) {
+    const Scalar f0 = f_curr[idx];
+    f_next[idx] = f0;
+    Scalar rho_face = 0.0f;
+    Scalar rho_edge = 0.0f;
+    Scalar jx = 0.0f;
+    Scalar jy = 0.0f;
+    Scalar jz = 0.0f;
+
+    #pragma unroll
+    for (int i = 1; i < kQ; i += 2) {
+        const Scalar fi = pull_population_3d(f_curr, mask, bc, nx, ny, nz, n, x, y, z, idx, i);
+        const Scalar fo = pull_population_3d(f_curr, mask, bc, nx, ny, nz, n, x, y, z, idx, i + 1);
+        f_next[static_cast<std::size_t>(i) * n + idx] = fi;
+        f_next[static_cast<std::size_t>(i + 1) * n + idx] = fo;
+        if (i < 7) {
+            rho_face += fi + fo;
+        } else {
+            rho_edge += fi + fo;
+        }
+        const Scalar diff = fi - fo;
+        jx += static_cast<Scalar>(kCx[i]) * diff;
+        jy += static_cast<Scalar>(kCy[i]) * diff;
+        jz += static_cast<Scalar>(kCz[i]) * diff;
+    }
+    rho_out = f0 + (rho_face + rho_edge);
+    jx_out = jx;
+    jy_out = jy;
+    jz_out = jz;
+}
+
+__global__ void stream_and_macro_3d_kernel(
+    const Scalar* f_curr, Scalar* f_next,
+    Scalar* rho_arr, Scalar* ux_arr, Scalar* uy_arr, Scalar* uz_arr,
+    const std::uint8_t* mask, int* d_diverged,
+    std::size_t nx, std::size_t ny, std::size_t nz, BoundaryCondition bc, Scalar rho0) {
+    const std::size_t n = nx * ny * nz;
+    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= n) {
+        return;
+    }
+    if (mask[idx] != 0) {
+        rho_arr[idx] = rho0;
+        ux_arr[idx] = 0.0f;
+        uy_arr[idx] = 0.0f;
+        uz_arr[idx] = 0.0f;
+        return;
+    }
+
+    const std::size_t plane = nx * ny;
+    const auto z = static_cast<std::ptrdiff_t>(idx / plane);
+    const std::size_t rem = idx - static_cast<std::size_t>(z) * plane;
+    const auto y = static_cast<std::ptrdiff_t>(rem / nx);
+    const auto x = static_cast<std::ptrdiff_t>(rem - static_cast<std::size_t>(y) * nx);
+    const auto nx_s = static_cast<std::ptrdiff_t>(nx);
+    const auto ny_s = static_cast<std::ptrdiff_t>(ny);
+    const auto nz_s = static_cast<std::ptrdiff_t>(nz);
+
+    Scalar rho = 0.0f, jx = 0.0f, jy = 0.0f, jz = 0.0f;
+    stream_pairs_3d(f_curr, f_next, mask, bc, nx_s, ny_s, nz_s, n, x, y, z, idx, rho, jx, jy, jz);
+
+    const bool is_channel_io =
+        (bc == BoundaryCondition::ChannelFreeSlip || bc == BoundaryCondition::ChannelNoSlip) &&
+        (x == 0 || x == nx_s - 1);
+    if (!is_channel_io) {
+        finalize_cell_macro_3d(rho, jx, jy, jz, rho_arr, ux_arr, uy_arr, uz_arr, d_diverged, idx);
+    }
+}
+
+} // namespace
+
+void launch_init_equilibrium_3d(const CudaBuffers3D& buf, Scalar rho0, Scalar u_inlet) {
+    init_equilibrium_3d_kernel<<<grid_dim_1d(buf.num_cells, kBlockSize), kBlockSize, 0, buf.stream>>>(
+        buf.d_f_curr, buf.d_rho, buf.d_ux, buf.d_uy, buf.d_uz,
+        buf.d_mask, buf.num_cells, rho0, u_inlet);
+}
+
+void launch_apply_mask_3d(const CudaBuffers3D& buf, Scalar rho0) {
+    apply_mask_3d_kernel<<<grid_dim_1d(buf.num_cells, kBlockSize), kBlockSize, 0, buf.stream>>>(
+        buf.d_f_curr, buf.d_rho, buf.d_ux, buf.d_uy, buf.d_uz,
+        buf.d_mask, buf.d_mask_staging, buf.num_cells, rho0);
+}
+
+void launch_collide_3d(const CudaBuffers3D& buf, Scalar omega_plus, Scalar omega_minus) {
+    collide_3d_kernel<<<grid_dim_1d(buf.num_cells, kBlockSize), kBlockSize, 0, buf.stream>>>(
+        buf.d_f_curr, buf.d_rho, buf.d_ux, buf.d_uy, buf.d_uz,
+        buf.d_mask, buf.num_cells, omega_plus, omega_minus);
+}
+
+void launch_stream_and_macro_3d(
+    const CudaBuffers3D& buf, BoundaryCondition boundary, Scalar rho0) {
+    stream_and_macro_3d_kernel<<<grid_dim_1d(buf.num_cells, kBlockSize), kBlockSize, 0, buf.stream>>>(
+        buf.d_f_curr, buf.d_f_next, buf.d_rho, buf.d_ux, buf.d_uy, buf.d_uz,
+        buf.d_mask, buf.d_diverged, buf.nx, buf.ny, buf.nz, boundary, rho0);
+}
+
+} // namespace aero_rl::cuda::d3q19

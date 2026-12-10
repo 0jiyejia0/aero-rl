@@ -61,18 +61,33 @@ void validate_and_set_mask(ISolver& solver, const py::array& mask) {
     if (!mask.dtype().equal(py::dtype::of<std::uint8_t>())) {
         throw py::type_error("Obstacle mask must have dtype uint8.");
     }
-    if (mask.ndim() != 2) {
-        throw py::value_error("Obstacle mask must be a 2D array with shape (ny, nx).");
-    }
-
     const auto& cfg = solver.config();
-    const auto expected_ny = static_cast<py::ssize_t>(cfg.ny);
     const auto expected_nx = static_cast<py::ssize_t>(cfg.nx);
-    if (mask.shape(0) != expected_ny || mask.shape(1) != expected_nx) {
-        std::ostringstream oss;
-        oss << "Obstacle mask shape mismatch: expected (" << expected_ny << ", " << expected_nx
-            << "), got (" << mask.shape(0) << ", " << mask.shape(1) << ").";
-        throw py::value_error(oss.str());
+    const auto expected_ny = static_cast<py::ssize_t>(cfg.ny);
+    const auto expected_nz = static_cast<py::ssize_t>(cfg.nz);
+
+    if (cfg.nz > 1) {
+        if (mask.ndim() != 3) {
+            throw py::value_error("Obstacle mask must be a 3D array with shape (nz, ny, nx).");
+        }
+        if (mask.shape(0) != expected_nz || mask.shape(1) != expected_ny ||
+            mask.shape(2) != expected_nx) {
+            std::ostringstream oss;
+            oss << "Obstacle mask shape mismatch: expected (" << expected_nz << ", "
+                << expected_ny << ", " << expected_nx << "), got (" << mask.shape(0) << ", "
+                << mask.shape(1) << ", " << mask.shape(2) << ").";
+            throw py::value_error(oss.str());
+        }
+    } else {
+        if (mask.ndim() != 2) {
+            throw py::value_error("Obstacle mask must be a 2D array with shape (ny, nx).");
+        }
+        if (mask.shape(0) != expected_ny || mask.shape(1) != expected_nx) {
+            std::ostringstream oss;
+            oss << "Obstacle mask shape mismatch: expected (" << expected_ny << ", "
+                << expected_nx << "), got (" << mask.shape(0) << ", " << mask.shape(1) << ").";
+            throw py::value_error(oss.str());
+        }
     }
     if ((mask.flags() & py::array::c_style) == 0) {
         throw py::value_error("Obstacle mask must be C-contiguous (row-major).");
@@ -103,8 +118,9 @@ void bind_structs(py::module_& m) {
     py::class_<SolverConfig>(m, "SolverConfig")
         .def(
             py::init([](std::size_t nx, std::size_t ny, Scalar nu, Scalar u_inlet, Scalar rho0,
-                        CollisionModel collision, Scalar trt_magic, BoundaryCondition boundary) {
-                return SolverConfig{nx, ny, nu, u_inlet, rho0, collision, trt_magic, boundary};
+                        CollisionModel collision, Scalar trt_magic, BoundaryCondition boundary,
+                        std::size_t nz) {
+                return SolverConfig{nx, ny, nu, u_inlet, rho0, collision, trt_magic, boundary, nz};
             }),
             py::arg("nx") = defaults.nx,
             py::arg("ny") = defaults.ny,
@@ -113,9 +129,11 @@ void bind_structs(py::module_& m) {
             py::arg("rho0") = defaults.rho0,
             py::arg("collision") = defaults.collision,
             py::arg("trt_magic") = defaults.trt_magic,
-            py::arg("boundary") = defaults.boundary)
+            py::arg("boundary") = defaults.boundary,
+            py::arg("nz") = defaults.nz)
         .def_readwrite("nx", &SolverConfig::nx)
         .def_readwrite("ny", &SolverConfig::ny)
+        .def_readwrite("nz", &SolverConfig::nz)
         .def_readwrite("nu", &SolverConfig::nu)
         .def_readwrite("u_inlet", &SolverConfig::u_inlet)
         .def_readwrite("rho0", &SolverConfig::rho0)
@@ -124,18 +142,21 @@ void bind_structs(py::module_& m) {
         .def_readwrite("boundary", &SolverConfig::boundary)
         .def("__repr__", [](const SolverConfig& cfg) {
             std::ostringstream oss;
-            oss << "SolverConfig(nx=" << cfg.nx << ", ny=" << cfg.ny << ", nu=" << cfg.nu
-                << ", u_inlet=" << cfg.u_inlet << ", rho0=" << cfg.rho0 << ")";
+            oss << "SolverConfig(nx=" << cfg.nx << ", ny=" << cfg.ny << ", nz=" << cfg.nz
+                << ", nu=" << cfg.nu << ", u_inlet=" << cfg.u_inlet << ", rho0=" << cfg.rho0
+                << ")";
             return oss.str();
         });
 
     py::class_<ForceResult>(m, "ForceResult")
-        .def(py::init<double, double>(), py::arg("fx") = 0.0, py::arg("fy") = 0.0)
+        .def(py::init<double, double, double>(),
+             py::arg("fx") = 0.0, py::arg("fy") = 0.0, py::arg("fz") = 0.0)
         .def_readonly("fx", &ForceResult::fx)
         .def_readonly("fy", &ForceResult::fy)
+        .def_readonly("fz", &ForceResult::fz)
         .def("__repr__", [](const ForceResult& f) {
             std::ostringstream oss;
-            oss << "ForceResult(fx=" << f.fx << ", fy=" << f.fy << ")";
+            oss << "ForceResult(fx=" << f.fx << ", fy=" << f.fy << ", fz=" << f.fz << ")";
             return oss.str();
         });
 }
@@ -164,41 +185,54 @@ void bind_device_field_view(py::module_& m) {
         });
 }
 
-void bind_solver(py::module_& m) {
+void bind_solver_views(py::class_<ISolver>& cls) {
     using aero_rl::bindings::DeviceFieldView;
-    py::class_<ISolver>(m, "ISolver")
-        .def("reset", &ISolver::reset)
+    cls.def("density", [](const py::object& self) {
+           return make_readonly_view(self.cast<const ISolver&>().density(), self);
+       })
+        .def("velocity_x", [](const py::object& self) {
+            return make_readonly_view(self.cast<const ISolver&>().velocity_x(), self);
+        })
+        .def("velocity_y", [](const py::object& self) {
+            return make_readonly_view(self.cast<const ISolver&>().velocity_y(), self);
+        })
+        .def("velocity_z", [](const py::object& self) {
+            const auto& s = self.cast<const ISolver&>();
+            if (s.config().nz <= 1) {
+                throw py::value_error(
+                    "velocity_z() is only available for 3D solvers (config.nz >= 4).");
+            }
+            return make_readonly_view(s.velocity_z(), self);
+        })
+        .def("density_device", [](const py::object& self) {
+            const auto& s = self.cast<const ISolver&>();
+            return DeviceFieldView(s.density_device(), s.device_id(), self);
+        })
+        .def("velocity_x_device", [](const py::object& self) {
+            const auto& s = self.cast<const ISolver&>();
+            return DeviceFieldView(s.velocity_x_device(), s.device_id(), self);
+        })
+        .def("velocity_y_device", [](const py::object& self) {
+            const auto& s = self.cast<const ISolver&>();
+            return DeviceFieldView(s.velocity_y_device(), s.device_id(), self);
+        })
+        .def("velocity_z_device", [](const py::object& self) {
+            const auto& s = self.cast<const ISolver&>();
+            if (s.config().nz <= 1) {
+                throw py::value_error(
+                    "velocity_z_device() is only available for 3D solvers (config.nz >= 4).");
+            }
+            return DeviceFieldView(s.velocity_z_device(), s.device_id(), self);
+        });
+}
+
+void bind_solver(py::module_& m) {
+    py::class_<ISolver> cls(m, "ISolver");
+    cls.def("reset", &ISolver::reset)
         .def("set_obstacle_mask", &validate_and_set_mask, py::arg("mask"))
         // Release GIL during pure C++/OpenMP compute so vectorized Python threads scale cleanly.
         .def("step", &ISolver::step, py::arg("n_steps") = 1,
              py::call_guard<py::gil_scoped_release>())
-        .def("density",
-             [](const py::object& self) {
-                 return make_readonly_view(self.cast<const ISolver&>().density(), self);
-             })
-        .def("velocity_x",
-             [](const py::object& self) {
-                 return make_readonly_view(self.cast<const ISolver&>().velocity_x(), self);
-             })
-        .def("velocity_y",
-             [](const py::object& self) {
-                 return make_readonly_view(self.cast<const ISolver&>().velocity_y(), self);
-             })
-        .def("density_device",
-             [](const py::object& self) {
-                 const auto& s = self.cast<const ISolver&>();
-                 return DeviceFieldView(s.density_device(), s.device_id(), self);
-             })
-        .def("velocity_x_device",
-             [](const py::object& self) {
-                 const auto& s = self.cast<const ISolver&>();
-                 return DeviceFieldView(s.velocity_x_device(), s.device_id(), self);
-             })
-        .def("velocity_y_device",
-             [](const py::object& self) {
-                 const auto& s = self.cast<const ISolver&>();
-                 return DeviceFieldView(s.velocity_y_device(), s.device_id(), self);
-             })
         .def("compute_forces", &ISolver::compute_forces,
              py::call_guard<py::gil_scoped_release>())
         .def("total_mass", &ISolver::total_mass)
@@ -207,6 +241,7 @@ void bind_solver(py::module_& m) {
         .def("config", [](const ISolver& solver) { return solver.config(); })
         .def("device", &ISolver::device)
         .def("device_id", &ISolver::device_id);
+    bind_solver_views(cls);
 }
 
 void bind_factory(py::module_& m) {

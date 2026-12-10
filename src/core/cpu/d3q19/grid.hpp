@@ -1,0 +1,117 @@
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <utility>
+#include <vector>
+
+#include "core/solver_interface.hpp"
+
+namespace aero_rl::cpu::d3q19 {
+
+// Standard D3Q19 lattice constants arranged as rest (0) + 9 opposite pairs (i, i + 1):
+//   0: (0,0,0)
+//   Face neighbors:  1/2=(+-1,0,0), 3/4=(0,+-1,0), 5/6=(0,0,+-1)
+//   Edge neighbors:  7/8=(+-1,+-1,0), 9/10=(+-1,-+1,0),
+//                   11/12=(+-1,0,+-1), 13/14=(+-1,0,-+1),
+//                   15/16=(0,+-1,+-1), 17/18=(0,+-1,-+1)
+inline constexpr int kQ = 19;
+inline constexpr std::array<int, kQ> kCx = {
+    0, 1, -1, 0, 0, 0, 0, 1, -1, 1, -1, 1, -1, 1, -1, 0, 0, 0, 0};
+inline constexpr std::array<int, kQ> kCy = {
+    0, 0, 0, 1, -1, 0, 0, 1, -1, -1, 1, 0, 0, 0, 0, 1, -1, 1, -1};
+inline constexpr std::array<int, kQ> kCz = {
+    0, 0, 0, 0, 0, 1, -1, 0, 0, 0, 0, 1, -1, -1, 1, 1, -1, -1, 1};
+inline constexpr std::array<int, kQ> kOpp = {
+    0, 2, 1, 4, 3, 6, 5, 8, 7, 10, 9, 12, 11, 14, 13, 16, 15, 18, 17};
+
+// Specular reflection tables for free-slip lateral walls:
+// kFlipY flips cy -> -cy (keeping cx, cz); kFlipZ flips cz -> -cz (keeping cx, cy).
+// Composing kFlipZ[kFlipY[i]] handles the four y+z longitudinal channel edges exactly.
+inline constexpr std::array<int, kQ> kFlipY = {
+    0, 1, 2, 4, 3, 5, 6, 9, 10, 7, 8, 11, 12, 13, 14, 18, 17, 16, 15};
+inline constexpr std::array<int, kQ> kFlipZ = {
+    0, 1, 2, 3, 4, 6, 5, 7, 8, 9, 10, 13, 14, 11, 12, 17, 18, 15, 16};
+
+inline constexpr std::array<Scalar, kQ> kW = {
+    Scalar{1} / Scalar{3},
+    Scalar{1} / Scalar{18}, Scalar{1} / Scalar{18},
+    Scalar{1} / Scalar{18}, Scalar{1} / Scalar{18},
+    Scalar{1} / Scalar{18}, Scalar{1} / Scalar{18},
+    Scalar{1} / Scalar{36}, Scalar{1} / Scalar{36},
+    Scalar{1} / Scalar{36}, Scalar{1} / Scalar{36},
+    Scalar{1} / Scalar{36}, Scalar{1} / Scalar{36},
+    Scalar{1} / Scalar{36}, Scalar{1} / Scalar{36},
+    Scalar{1} / Scalar{36}, Scalar{1} / Scalar{36},
+    Scalar{1} / Scalar{36}, Scalar{1} / Scalar{36},
+};
+
+// Structure-of-Arrays (SoA) double-buffered 3D grid.
+// C row-major indexing ((z * ny + y) * nx + x) matches NumPy / PyTorch (nz, ny, nx).
+struct CpuGrid3D {
+    std::size_t nx = 0;
+    std::size_t ny = 0;
+    std::size_t nz = 0;
+    std::size_t num_cells = 0;
+
+    std::array<std::vector<Scalar>, kQ> f_curr;
+    std::array<std::vector<Scalar>, kQ> f_next;
+
+    std::vector<Scalar> rho;
+    std::vector<Scalar> ux;
+    std::vector<Scalar> uy;
+    std::vector<Scalar> uz;
+    std::vector<std::uint8_t> mask; // 0 = fluid, 1 = solid obstacle
+
+    void allocate(std::size_t width, std::size_t height, std::size_t depth) {
+        nx = width;
+        ny = height;
+        nz = depth;
+        num_cells = nx * ny * nz;
+
+        for (int i = 0; i < kQ; ++i) {
+            f_curr[i].assign(num_cells, Scalar{0});
+            f_next[i].assign(num_cells, Scalar{0});
+        }
+        rho.assign(num_cells, Scalar{1});
+        ux.assign(num_cells, Scalar{0});
+        uy.assign(num_cells, Scalar{0});
+        uz.assign(num_cells, Scalar{0});
+        mask.assign(num_cells, std::uint8_t{0});
+    }
+
+    [[nodiscard]] std::size_t idx(
+        std::size_t x,
+        std::size_t y,
+        std::size_t z) const noexcept {
+        return (z * ny + y) * nx + x;
+    }
+
+    void swap_buffers() noexcept { std::swap(f_curr, f_next); }
+};
+
+// Maxwell-Boltzmann 2nd-order D3Q19 equilibrium distribution for a single cell.
+inline void set_cell_equilibrium(
+    CpuGrid3D& grid,
+    std::size_t cell_idx,
+    Scalar rho_val,
+    Scalar ux_val,
+    Scalar uy_val,
+    Scalar uz_val) noexcept {
+    const Scalar u_sq = ux_val * ux_val + uy_val * uy_val + uz_val * uz_val;
+    const Scalar base = Scalar{1} - Scalar{1.5f} * u_sq;
+    for (int i = 0; i < kQ; ++i) {
+        const Scalar cu = static_cast<Scalar>(kCx[i]) * ux_val +
+                          static_cast<Scalar>(kCy[i]) * uy_val +
+                          static_cast<Scalar>(kCz[i]) * uz_val;
+        grid.f_curr[i][cell_idx] =
+            kW[i] * rho_val * (base + Scalar{3} * cu + Scalar{4.5f} * cu * cu);
+    }
+    grid.rho[cell_idx] = rho_val;
+    grid.ux[cell_idx] = ux_val;
+    grid.uy[cell_idx] = uy_val;
+    grid.uz[cell_idx] = uz_val;
+}
+
+} // namespace aero_rl::cpu::d3q19

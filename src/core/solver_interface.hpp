@@ -30,7 +30,7 @@ enum class BoundaryCondition : std::uint8_t {
 };
 
 // Lightweight read-only view over a row-major scalar field:
-// 2D index = y * nx + x (matches NumPy shape (ny, nx)); nz = 1 reserved for future 3D.
+// 2D index = y * nx + x (NumPy (ny, nx)); 3D index = (z * ny + y) * nx + x (NumPy (nz, ny, nx)).
 struct FieldView {
     const Scalar* data = nullptr;
     std::size_t nx = 0;
@@ -50,6 +50,7 @@ struct SolverConfig {
     CollisionModel collision = CollisionModel::TRT;
     Scalar trt_magic = 0.25f; // Magic parameter Lambda = (tau_plus - 0.5) * (tau_minus - 0.5)
     BoundaryCondition boundary = BoundaryCondition::ChannelFreeSlip;
+    std::size_t nz = 1;       // Grid depth: nz == 1 selects 2D D2Q9; nz >= 4 selects 3D D3Q19
 };
 
 // Raw hydrodynamic force acting on solid obstacle cells (mask != 0) in lattice units.
@@ -57,6 +58,7 @@ struct SolverConfig {
 struct ForceResult {
     double fx = 0.0; // Drag force along +x
     double fy = 0.0; // Lift force along +y
+    double fz = 0.0; // Spanwise force along +z (always 0.0 for 2D solvers)
 };
 
 class ISolver {
@@ -67,7 +69,7 @@ public:
     // and divergence flag, while preserving the current obstacle mask.
     virtual void reset() = 0;
 
-    // Set obstacle mask as a flat row-major byte buffer (size == nx * ny; 0 = fluid, non-zero = solid).
+    // Set obstacle mask as a flat row-major byte buffer (size == nx * ny * nz; 0 = fluid, non-zero = solid).
     virtual void set_obstacle_mask(const std::uint8_t* mask, std::size_t size) = 0;
 
     // Advance simulation by n_steps LBM iterations without heap allocations.
@@ -75,15 +77,19 @@ public:
     virtual void step(std::size_t n_steps = 1) = 0;
 
     // Read-only zero-copy host views of minimal macroscopic fields.
+    // velocity_z() returns an empty FieldView (data == nullptr, size() == 0) on 2D solvers (nz == 1).
     [[nodiscard]] virtual FieldView density() const noexcept = 0;
     [[nodiscard]] virtual FieldView velocity_x() const noexcept = 0;
     [[nodiscard]] virtual FieldView velocity_y() const noexcept = 0;
+    [[nodiscard]] virtual FieldView velocity_z() const noexcept = 0;
 
     // Read-only native-device views of macroscopic fields (zero D2H copy on GPU).
-    // On CPU, these match density()/velocity_x()/velocity_y(); on CUDA, data points directly to VRAM.
+    // On CPU, these match host views; on CUDA, data points directly to VRAM.
+    // velocity_z_device() returns an empty FieldView (data == nullptr, size() == 0) on 2D solvers.
     [[nodiscard]] virtual FieldView density_device() const noexcept = 0;
     [[nodiscard]] virtual FieldView velocity_x_device() const noexcept = 0;
     [[nodiscard]] virtual FieldView velocity_y_device() const noexcept = 0;
+    [[nodiscard]] virtual FieldView velocity_z_device() const noexcept = 0;
 
     // Compute hydrodynamic force on obstacle cells via the momentum-exchange method.
     // Non-const so implementations can flag divergence on non-finite values or use scratch buffers.

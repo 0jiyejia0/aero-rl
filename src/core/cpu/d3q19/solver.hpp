@@ -1,0 +1,54 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+
+#include "core/cpu/d3q19/grid.hpp"
+#include "core/solver_interface.hpp"
+
+namespace aero_rl::cpu::d3q19 {
+
+class CpuSolver3D final : public ISolver {
+public:
+    explicit CpuSolver3D(const SolverConfig& config);
+
+    void reset() override;
+    void set_obstacle_mask(const std::uint8_t* mask, std::size_t size) override;
+    void step(std::size_t n_steps = 1) override;
+
+    [[nodiscard]] FieldView density() const noexcept override;
+    [[nodiscard]] FieldView velocity_x() const noexcept override;
+    [[nodiscard]] FieldView velocity_y() const noexcept override;
+    [[nodiscard]] FieldView velocity_z() const noexcept override;
+
+    [[nodiscard]] FieldView density_device() const noexcept override { return density(); }
+    [[nodiscard]] FieldView velocity_x_device() const noexcept override { return velocity_x(); }
+    [[nodiscard]] FieldView velocity_y_device() const noexcept override { return velocity_y(); }
+    [[nodiscard]] FieldView velocity_z_device() const noexcept override { return velocity_z(); }
+
+    [[nodiscard]] ForceResult compute_forces() override;
+    [[nodiscard]] double total_mass() const override;
+
+    [[nodiscard]] bool is_diverged() const noexcept override { return diverged_; }
+    [[nodiscard]] std::size_t step_count() const noexcept override { return step_count_; }
+    [[nodiscard]] const SolverConfig& config() const noexcept override { return config_; }
+    [[nodiscard]] DeviceType device() const noexcept override { return DeviceType::CPU; }
+    [[nodiscard]] int device_id() const noexcept override { return 0; }
+    void sync_for_external_stream(std::uintptr_t /*consumer_stream*/ = 0) const override {}
+
+private:
+    void collide_step() noexcept;
+    void update_macroscopic() noexcept;
+
+    SolverConfig config_;
+    CpuGrid3D grid_;
+    Scalar omega_plus_ = Scalar{1};
+    Scalar omega_minus_ = Scalar{1};
+    std::size_t step_count_ = 0;
+    bool diverged_ = false;
+};
+
+[[nodiscard]] std::unique_ptr<ISolver> create_cpu_solver_3d(const SolverConfig& config);
+
+} // namespace aero_rl::cpu::d3q19

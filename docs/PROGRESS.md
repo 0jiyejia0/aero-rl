@@ -4,8 +4,8 @@
 
 ## 1. Current Phase
 
-- **阶段：** Phase 5C-1（零外部依赖 DLPack 零拷贝 GPU Tensor 导出）已完成 → 2D CPU/CUDA 双后端、双环境与零拷贝 GPU Tensor 互操作全线就绪，下一阶段按需开启 **v0.2 / Phase 5C-2（独立 3D D3Q19 求解器）**
-- **当前目标：** 在严守 `src/bindings/` 零 CUDA 头文件依赖与 100% 向后兼容既有 NumPy 只读视图的前提下，打通了 `CUDA VRAM -> DLPack -> PyTorch GPU Tensor` 零 PCIe 往返导出与跨流 Event 同步链路。
+- **阶段：** **v0.2a（独立 3D D3Q19 核心求解器：CPU + 可选 CUDA + 3D pybind11/DLPack + 物理校验与 Benchmark）** 已完成 → 2D D2Q9 与 3D D3Q19 双维度 CPU/CUDA 后端与零拷贝 DLPack 导出全线就绪，下一阶段按需开启 **v0.2b（3D Gymnasium 环境与 3D 渲染）**
+- **当前目标：** 在零破坏现有 2D D2Q9 路径、严守 ADR-006（无维度模板黑魔法）与 `src/bindings/` 零 CUDA 头文件红线的前提下，落地完整 3D D3Q19 CPU/CUDA 双后端、3D `(nz, ny, nx)` 只读零拷贝 NumPy / DLPack GPU 导出及全套物理一致性验证。
 
 ## 2. Completed
 
@@ -25,12 +25,18 @@
   - 新增 `src/bindings/dlpack_bridge.hpp`（内联标准 DLPack C ABI，零外部库与零 CUDA 头文件依赖）与 `DeviceFieldView`（`__dlpack__`、`__dlpack_device__`、`.shape`/`.device`/`.device_id`/`.data_ptr`，PyCapsule `"dltensor"`/`"used_dltensor"` 清理，以及 `Py_IsInitialized()` + `gil_scoped_acquire` 保护的 `deleter`）。
   - `aero-rl` Conda 环境升级至 `torch 2.11.0+cu128`（RTX 4070 Ti SUPER `torch.cuda.is_available() == True`，保持 `pyproject.toml` 零强依赖）；新增 `tests/python/test_dlpack.py` 实测 CPU/CUDA 指针位级一致、自定义流 CNN 前向反向零竞态与 `del solver` 后显存安全。
   - `examples/benchmark_backends.py` 新增观测导出延迟实测：3 通道 `(3, ny, nx)` GPU 观测在 `320×128` / `512×256` / `1024×512` 下由 Pinned Host 往返 `0.210 / 0.436 / 1.501 ms` 降至 DLPack `0.093 / 0.094 / 0.105 ms`（最高 **14.3×** 加速）；`examples/train_ppo.py` 新增 `--device auto|cpu|cuda` 并通过 GPU 端到端冒烟验证。
-- **当前代码与测试状态：** `build/` CTest（4/4）、`build-cuda/` CTest（5/5）、`ruff check python/ tests/ examples/` 与 `pytest tests/python/`（42/42）全部零告警全绿；全部源码与测试文件严格满足单文件 ≤ 300 行、单函数 ≤ 50 行规范。
+- [x] **v0.2a（3D D3Q19 CPU + 可选 CUDA 核心、3D pybind11/DLPack、物理校验与 Benchmark）**：
+  - 统一接口最小扩展：`SolverConfig::nz = 1` 与 `ForceResult::fz = 0.0` 追加至末尾保持 100% 位置参数向后兼容；`factory.cpp` 按 `nz == 1`（2D）/ `nz >= 4`（3D）透明分派并对 `nz ∈ {0, 2, 3}` 抛错；`ISolver` 新增 `velocity_z()` / `velocity_z_device()`（2D 零分配返回空视图，Python 绑定层抛 `ValueError`）。
+  - 独立新建 `src/core/cpu/d3q19/` 与 `src/core/cuda/d3q19/`（ADR-006，零维度模板）：19 速对称配对 SoA 双缓冲、统一 TRT/BGK 9 对碰撞、四外边界（含 `ChannelFreeSlip` `y/z` 侧面与 4 条 `y+z` 棱角复合镜面反射）、Hecht-Harting (2010) 3D Zou-He 速度入口/恒压出口、按权重层级分组求和消除 `float32` 向上舍入偏置、`double` 3D 动量交换 `(fx, fy, fz)` 与质量归约；CUDA 端采用零 `f_local[19]` 寄存器溢出的融合 `stream_and_macro_3d`、4 场 Pinned 懒同步与 Event 跨流同步。
+  - `src/bindings/module.cpp` 适配 3D C 连续 `(nz, ny, nx)` `uint8` 掩码校验与 `velocity_z[_device]()`；零改动复用 `dlpack_bridge.hpp` 3D 分支直接导出 `(nz, ny, nx)` CUDA Tensor 并通过自定义流 `Conv3d` 前向反向零竞态测试。
+  - 物理与一致性验证：新增 `test_3d_physics`（四边界静止流、自由滑移均匀流、周期/封闭腔质量守恒、发散检测与 3D 圆球 `Re=40` `Cd=2.154`、$|F_y|/F_x, |F_z|/F_x \sim 10^{-7}$ 严格对称）、`test_3d_cpu_cuda_parity`（全边界 + 热启动形变 3D CPU/CUDA 四场误差 `~1e-6`、`rel_mass_err ~1e-8`）及 `tests/python/test_3d_solver.py`。
+  - 3D Benchmark（`examples/benchmark_backends.py --dim 3`，RTX 4070 Ti SUPER）：`64×32×32` / `128×64×64` / `192×96×96` 实测 **1,372.5 / 931.6 / 794.9 MLUPS**（最高 **144.5×** vs 1T CPU）；4 通道 `(4, nz, ny, nx)` GPU 观测导出由 `0.369 / 2.404 / 8.283 ms` 降至 DLPack `0.098 / 0.170 / 0.340 ms`（最高 **24.4×** 加速）。
+- **当前代码与测试状态：** `build/` CTest（5/5）、`build-cuda/` CTest（7/7）、`ruff check python/ tests/ examples/` 与 `pytest tests/python/`（48/48）全部零告警全绿；全部源码与测试文件严格满足单文件 ≤ 300 行、单函数 ≤ 50 行规范。
 
 ## 3. Next Up
 
-1. **Phase 5C-2 / v0.2（可选演进）**：基于预留的 `FieldView::nz` 与独立实现路线（ADR-006）探索 3D D3Q19 CPU/CUDA 求解器。
+1. **v0.2b（可选演进）**：基于已就绪的 3D D3Q19 CPU/CUDA 求解器与 3D DLPack 零拷贝导出构建 3D Gymnasium 环境（如 3D 翼型/钝体减阻）与 3D 切片/等值面可视化。
 
 ## 4. Open Questions / Blockers
 
-- 无阻塞；2D CPU/CUDA 求解器、DLPack GPU Tensor 零拷贝导出、双 Gymnasium 环境、CEM/PPO 基线与文档展示已全部就绪。
+- 无阻塞；2D D2Q9 + 3D D3Q19 双维度 CPU/CUDA 求解器、2D/3D DLPack GPU Tensor 零拷贝导出、双 2D Gymnasium 环境、CEM/PPO 基线与文档展示已全部就绪。
