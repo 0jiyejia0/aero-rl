@@ -1,0 +1,49 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+
+#include "core/cuda/buffers.hpp"
+#include "core/solver_interface.hpp"
+
+namespace aero_rl::cuda {
+
+class CudaSolver final : public ISolver {
+public:
+    explicit CudaSolver(const SolverConfig& config);
+
+    void reset() override;
+    void set_obstacle_mask(const std::uint8_t* mask, std::size_t size) override;
+    void step(std::size_t n_steps = 1) override;
+
+    [[nodiscard]] FieldView density() const noexcept override;
+    [[nodiscard]] FieldView velocity_x() const noexcept override;
+    [[nodiscard]] FieldView velocity_y() const noexcept override;
+
+    [[nodiscard]] ForceResult compute_forces() override;
+    [[nodiscard]] double total_mass() const override;
+
+    [[nodiscard]] bool is_diverged() const noexcept override { return diverged_; }
+    [[nodiscard]] std::size_t step_count() const noexcept override { return step_count_; }
+    [[nodiscard]] const SolverConfig& config() const noexcept override { return config_; }
+    [[nodiscard]] DeviceType device() const noexcept override { return DeviceType::CUDA; }
+
+private:
+    void sync_diverged_flag();
+    [[nodiscard]] bool sync_host_fields_if_needed() const noexcept;
+
+    SolverConfig config_;
+    CudaBuffers buffers_;
+    Scalar omega_plus_ = Scalar{1};
+    Scalar omega_minus_ = Scalar{1};
+    std::size_t step_count_ = 0;
+    // Mutable because const noexcept FieldView accessors lazily populate the pinned host cache
+    // and flag divergence on CUDA sync failure without silently returning stale data.
+    mutable bool diverged_ = false;
+    mutable bool host_fields_dirty_ = true;
+};
+
+[[nodiscard]] std::unique_ptr<ISolver> create_cuda_solver(const SolverConfig& config);
+
+} // namespace aero_rl::cuda

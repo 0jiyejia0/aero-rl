@@ -1,0 +1,18 @@
+#pragma once
+
+#include "core/cuda/buffers.hpp"
+#include "core/solver_interface.hpp"
+
+namespace aero_rl::cuda {
+
+// Pure C++-callable kernel launchers defined in kernels.cu and reductions.cu.
+void launch_init_equilibrium(const CudaBuffers& buf, Scalar rho0, Scalar u_inlet);
+void launch_apply_mask(const CudaBuffers& buf, Scalar rho0);
+void launch_collide(const CudaBuffers& buf, Scalar omega_plus, Scalar omega_minus);
+void launch_stream_and_macro(const CudaBuffers& buf, BoundaryCondition boundary, Scalar rho0);
+void launch_channel_inlet_outlet(const CudaBuffers& buf, Scalar u_inlet, Scalar rho0);
+
+void launch_momentum_exchange_forces(const CudaBuffers& buf, BoundaryCondition boundary);
+void launch_total_mass(const CudaBuffers& buf);
+
+} // namespace aero_rl::cuda

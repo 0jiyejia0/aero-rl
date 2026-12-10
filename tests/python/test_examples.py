@@ -1,0 +1,112 @@
+"""Fast smoke tests for Phase 4 example scripts and custom PPO CNN extractor."""
+
+import sys
+from pathlib import Path
+
+import gymnasium as gym
+import numpy as np
+import pytest
+
+from aero_rl import AirfoilParams
+
+EXAMPLES_DIR = Path(__file__).resolve().parents[2] / "examples"
+
+
+def _ensure_examples_on_path() -> None:
+    examples_str = str(EXAMPLES_DIR)
+    if examples_str not in sys.path:
+        sys.path.insert(0, examples_str)
+
+
+def test_steady_airfoil_verification_smoke() -> None:
+    _ensure_examples_on_path()
+    from _eval_utils import evaluate_airfoil_steady
+
+    metrics = evaluate_airfoil_steady(
+        AirfoilParams(m=0.0, p=0.4, t=0.12, alpha_deg=0.0),
+        nx=64,
+        ny=32,
+        chord=12.0,
+        total_steps=160,
+        avg_window=60,
+        render_frame=False,
+    )
+    assert not metrics.diverged
+    assert metrics.cd > 0.0
+    assert abs(metrics.cl) < 0.05
+
+
+def test_cem_demo_smoke_exports_png_and_gif(tmp_path: Path) -> None:
+    _ensure_examples_on_path()
+    import demo_optimize_airfoil
+
+    baseline, optimized, png_path, gif_path = demo_optimize_airfoil.run_demo(
+        objective="lift_to_drag",
+        seed=7,
+        out_dir=tmp_path,
+        n_iters=2,
+        pop_size=3,
+        elite_k=2,
+        nx=64,
+        ny=32,
+        chord=12.0,
+        warmup_steps=25,
+        n_substeps=20,
+        force_avg_window=10,
+        max_steps=3,
+        eval_steps=80,
+        eval_avg_window=30,
+    )
+    assert not baseline.diverged and not optimized.diverged
+    assert png_path.exists() and png_path.stat().st_size > 0
+    assert gif_path.exists() and gif_path.stat().st_size > 0
+
+
+def test_flow_params_extractor_multi_resolution() -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("stable_baselines3")
+    _ensure_examples_on_path()
+    from train_ppo import FlowParamsExtractor
+
+    for ny, nx in ((64, 160), (32, 80)):
+        obs_space = gym.spaces.Dict(
+            {
+                "flow": gym.spaces.Box(-10.0, 10.0, shape=(4, ny, nx), dtype=np.float32),
+                "params": gym.spaces.Box(
+                    low=np.array([0.0, 0.2, 0.08, -15.0], dtype=np.float32),
+                    high=np.array([0.08, 0.6, 0.24, 15.0], dtype=np.float32),
+                    dtype=np.float32,
+                ),
+            }
+        )
+        extractor = FlowParamsExtractor(obs_space, features_dim=96)
+        batch = {
+            "flow": torch.zeros((2, 4, ny, nx), dtype=torch.float32),
+            "params": torch.tensor(
+                [[0.02, 0.4, 0.12, 4.0], [0.06, 0.3, 0.10, 10.0]], dtype=torch.float32
+            ),
+        }
+        out = extractor(batch)
+        assert out.shape == (2, 96)
+        assert torch.all(torch.isfinite(out))
+        out.sum().backward()
+
+
+def test_wake_control_demo_smoke(tmp_path: Path) -> None:
+    _ensure_examples_on_path()
+    import demo_wake_control
+
+    base_m, ctrl_m, _, gif_path = demo_wake_control.run_demo(
+        backend="cpu",
+        seed=3,
+        out_dir=tmp_path,
+        n_iters=1,
+        pop_size=2,
+        elite_k=1,
+        grid=(80, 32, 8.0),
+        env_steps=(30, 20, 10),
+        eval_steps=(40, 20),
+        gif_spec=(3, 5),
+    )
+    assert base_m["cd_mean"] > 0.0 and ctrl_m["cd_mean"] > 0.0
+    assert gif_path.exists() and gif_path.stat().st_size > 0

@@ -1,0 +1,145 @@
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <iostream>
+
+#include "core/solver_interface.hpp"
+#include "test_utils.hpp"
+
+namespace {
+
+int compare_fields(
+    const aero_rl::ISolver& cpu,
+    const aero_rl::ISolver& cuda,
+    float max_field_tol) {
+    const auto c_rho = cpu.density();
+    const auto g_rho = cuda.density();
+    const auto c_ux = cpu.velocity_x();
+    const auto g_ux = cuda.velocity_x();
+    const auto c_uy = cpu.velocity_y();
+    const auto g_uy = cuda.velocity_y();
+
+    float err_rho = 0.0f;
+    float err_ux = 0.0f;
+    float err_uy = 0.0f;
+    for (std::size_t i = 0; i < c_rho.size(); ++i) {
+        err_rho = std::max(err_rho, std::abs(c_rho.data[i] - g_rho.data[i]));
+        err_ux = std::max(err_ux, std::abs(c_ux.data[i] - g_ux.data[i]));
+        err_uy = std::max(err_uy, std::abs(c_uy.data[i] - g_uy.data[i]));
+    }
+
+    const double m_cpu = cpu.total_mass();
+    const double m_cuda = cuda.total_mass();
+    const double rel_mass_err = std::abs(m_cpu - m_cuda) / std::max(std::abs(m_cpu), 1.0);
+
+    std::cout << "  max_err(rho, ux, uy)=(" << err_rho << ", " << err_ux << ", " << err_uy
+              << "), rel_mass_err=" << rel_mass_err << '\n';
+    AERO_CHECK(err_rho < max_field_tol);
+    AERO_CHECK(err_ux < max_field_tol);
+    AERO_CHECK(err_uy < max_field_tol);
+    AERO_CHECK(rel_mass_err < 1e-5);
+    return 0;
+}
+
+int compare_case(
+    const char* name,
+    const aero_rl::SolverConfig& cfg,
+    const std::vector<std::uint8_t>& mask,
+    std::size_t steps) {
+    auto cpu = aero_rl::create_solver("cpu", cfg);
+    auto cuda = aero_rl::create_solver("cuda", cfg);
+    cpu->set_obstacle_mask(mask.data(), mask.size());
+    cuda->set_obstacle_mask(mask.data(), mask.size());
+    cpu->reset();
+    cuda->reset();
+
+    cpu->step(steps);
+    cuda->step(steps);
+    AERO_CHECK(!cpu->is_diverged() && !cuda->is_diverged());
+
+    std::cout << "[Parity] " << name << '\n';
+    if (compare_fields(*cpu, *cuda, 1e-4f) != 0) {
+        return 1;
+    }
+    const auto fc = cpu->compute_forces();
+    const auto fg = cuda->compute_forces();
+    const double dfx = std::abs(fc.fx - fg.fx);
+    const double dfy = std::abs(fc.fy - fg.fy);
+    const double scale = std::max(std::abs(fc.fx), 1e-3);
+    std::cout << "  force CPU=(" << fc.fx << ", " << fc.fy
+              << "), CUDA=(" << fg.fx << ", " << fg.fy << ")\n";
+    AERO_CHECK(dfx < 1e-4 || dfx / scale < 1e-3);
+    AERO_CHECK(dfy < 1e-4 || dfy / scale < 1e-3);
+    return 0;
+}
+
+int verify_warm_start_morph_parity() {
+    aero_rl::SolverConfig cfg;
+    cfg.nx = 80;
+    cfg.ny = 40;
+    cfg.nu = 0.02f;
+    cfg.u_inlet = 0.05f;
+
+    auto cpu = aero_rl::create_solver("cpu", cfg);
+    auto cuda = aero_rl::create_solver("cuda", cfg);
+    const auto mask1 = aero_rl::test::make_cylinder_mask(cfg.nx, cfg.ny, 24.0, 19.5, 4.0);
+    const auto mask2 = aero_rl::test::make_cylinder_mask(cfg.nx, cfg.ny, 25.0, 20.5, 4.5);
+
+    cpu->set_obstacle_mask(mask1.data(), mask1.size());
+    cuda->set_obstacle_mask(mask1.data(), mask1.size());
+    cpu->reset();
+    cuda->reset();
+    cpu->step(120);
+    cuda->step(120);
+
+    // Swap obstacle mask WITHOUT reset() to verify warm-start morphing matches CPU.
+    cpu->set_obstacle_mask(mask2.data(), mask2.size());
+    cuda->set_obstacle_mask(mask2.data(), mask2.size());
+    cpu->step(120);
+    cuda->step(120);
+
+    std::cout << "[Parity] Warm-start obstacle morph\n";
+    if (compare_fields(*cpu, *cuda, 1e-4f) != 0) {
+        return 1;
+    }
+    const auto fc = cpu->compute_forces();
+    const auto fg = cuda->compute_forces();
+    AERO_CHECK(std::abs(fc.fx - fg.fx) < 1e-4);
+    AERO_CHECK(std::abs(fc.fy - fg.fy) < 1e-4);
+    return 0;
+}
+
+} // namespace
+
+int main() {
+    aero_rl::SolverConfig cyl_trt;
+    cyl_trt.nx = 120;
+    cyl_trt.ny = 48;
+    cyl_trt.nu = 0.0125f;
+    cyl_trt.u_inlet = 0.05f;
+    const auto cyl_mask = aero_rl::test::make_cylinder_mask(120, 48, 30.0, 23.5, 5.0);
+    if (compare_case("Cylinder TRT ChannelFreeSlip", cyl_trt, cyl_mask, 400) != 0) return 1;
+
+    auto cyl_bgk = cyl_trt;
+    cyl_bgk.collision = aero_rl::CollisionModel::BGK;
+    if (compare_case("Cylinder BGK ChannelFreeSlip", cyl_bgk, cyl_mask, 400) != 0) return 1;
+
+    auto cyl_noslip = cyl_trt;
+    cyl_noslip.boundary = aero_rl::BoundaryCondition::ChannelNoSlip;
+    if (compare_case("Cylinder TRT ChannelNoSlip", cyl_noslip, cyl_mask, 250) != 0) return 1;
+
+    aero_rl::SolverConfig closed_cfg;
+    closed_cfg.nx = 48;
+    closed_cfg.ny = 32;
+    closed_cfg.nu = 0.04f;
+    closed_cfg.u_inlet = 0.05f;
+    closed_cfg.boundary = aero_rl::BoundaryCondition::ClosedBox;
+    const auto small_mask = aero_rl::test::make_cylinder_mask(48, 32, 20.0, 15.5, 4.5);
+    if (compare_case("ClosedBox TRT", closed_cfg, small_mask, 300) != 0) return 1;
+
+    closed_cfg.boundary = aero_rl::BoundaryCondition::Periodic;
+    if (compare_case("Periodic TRT", closed_cfg, small_mask, 300) != 0) return 1;
+
+    if (verify_warm_start_morph_parity() != 0) return 1;
+    return 0;
+}

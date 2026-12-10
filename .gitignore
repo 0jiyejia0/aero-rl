@@ -1,0 +1,33 @@
+# Build artifacts
+build/
+build-*/
+cmake-build-*/
+_skbuild/
+dist/
+*.egg-info/
+outputs/
+
+# Compiled binaries & libraries
+*.o
+*.obj
+*.a
+*.so
+*.dylib
+*.dll
+*.pyd
+
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+venv/
+
+# Editors & OS files
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store

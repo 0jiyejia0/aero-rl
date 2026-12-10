@@ -1,0 +1,100 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string_view>
+#include <vector>
+
+namespace aero_rl {
+
+// Unified scalar precision for field storage and hot-loop LBM arithmetic.
+// Global scalar reductions (total mass, hydrodynamic forces) use double to avoid drift.
+using Scalar = float;
+
+enum class DeviceType : std::uint8_t {
+    CPU,
+    CUDA,
+};
+
+enum class CollisionModel : std::uint8_t {
+    BGK, // Single-relaxation-time (omega_minus == omega_plus)
+    TRT, // Two-relaxation-time with tunable magic parameter Lambda
+};
+
+enum class BoundaryCondition : std::uint8_t {
+    ChannelFreeSlip, // West velocity inlet, East pressure outlet, top/bottom free-slip
+    ChannelNoSlip,   // West velocity inlet, East pressure outlet, top/bottom no-slip
+    Periodic,        // Periodic wrap on all four outer boundaries
+    ClosedBox,       // Half-way bounce-back no-slip walls on all four outer boundaries
+};
+
+// Lightweight read-only view over a row-major scalar field:
+// 2D index = y * nx + x (matches NumPy shape (ny, nx)); nz = 1 reserved for future 3D.
+struct FieldView {
+    const Scalar* data = nullptr;
+    std::size_t nx = 0;
+    std::size_t ny = 0;
+    std::size_t nz = 1;
+    DeviceType device = DeviceType::CPU;
+
+    [[nodiscard]] std::size_t size() const noexcept { return nx * ny * nz; }
+};
+
+struct SolverConfig {
+    std::size_t nx = 128;
+    std::size_t ny = 64;
+    Scalar nu = 0.02f;       // Lattice kinematic viscosity: nu = (tau_plus - 0.5) / 3
+    Scalar u_inlet = 0.05f;  // Prescribed West inlet velocity in lattice units (Ma << 1)
+    Scalar rho0 = 1.0f;      // Reference fluid density
+    CollisionModel collision = CollisionModel::TRT;
+    Scalar trt_magic = 0.25f; // Magic parameter Lambda = (tau_plus - 0.5) * (tau_minus - 0.5)
+    BoundaryCondition boundary = BoundaryCondition::ChannelFreeSlip;
+};
+
+// Raw hydrodynamic force acting on solid obstacle cells (mask != 0) in lattice units.
+// Dimensionless Cd / Cl normalization is intentionally left to callers who own L_ref.
+struct ForceResult {
+    double fx = 0.0; // Drag force along +x
+    double fy = 0.0; // Lift force along +y
+};
+
+class ISolver {
+public:
+    virtual ~ISolver() = default;
+
+    // Reset fluid state to uniform equilibrium (rho0, u_inlet, 0), reset step counter
+    // and divergence flag, while preserving the current obstacle mask.
+    virtual void reset() = 0;
+
+    // Set obstacle mask as a flat row-major byte buffer (size == nx * ny; 0 = fluid, non-zero = solid).
+    virtual void set_obstacle_mask(const std::uint8_t* mask, std::size_t size) = 0;
+
+    // Advance simulation by n_steps LBM iterations without heap allocations.
+    // Exits early if divergence is detected.
+    virtual void step(std::size_t n_steps = 1) = 0;
+
+    // Read-only zero-copy views of minimal macroscopic fields.
+    [[nodiscard]] virtual FieldView density() const noexcept = 0;
+    [[nodiscard]] virtual FieldView velocity_x() const noexcept = 0;
+    [[nodiscard]] virtual FieldView velocity_y() const noexcept = 0;
+
+    // Compute hydrodynamic force on obstacle cells via the momentum-exchange method.
+    // Non-const so implementations can flag divergence on non-finite values or use scratch buffers.
+    [[nodiscard]] virtual ForceResult compute_forces() = 0;
+
+    // Global diagnostics and solver metadata.
+    [[nodiscard]] virtual double total_mass() const = 0;
+    [[nodiscard]] virtual bool is_diverged() const noexcept = 0;
+    [[nodiscard]] virtual std::size_t step_count() const noexcept = 0;
+    [[nodiscard]] virtual const SolverConfig& config() const noexcept = 0;
+    [[nodiscard]] virtual DeviceType device() const noexcept = 0;
+};
+
+[[nodiscard]] std::vector<std::string_view> available_backends();
+
+[[nodiscard]] std::unique_ptr<ISolver> create_solver(
+    std::string_view backend,
+    const SolverConfig& config);
+
+} // namespace aero_rl

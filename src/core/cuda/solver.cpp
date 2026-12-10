@@ -1,0 +1,212 @@
+#include "core/cuda/solver.hpp"
+
+#include <cmath>
+#include <cstdio>
+#include <stdexcept>
+
+#include <cuda_runtime_api.h>
+
+#include "core/cuda/cuda_utils.hpp"
+#include "core/cuda/kernels.cuh"
+
+namespace aero_rl::cuda {
+
+namespace {
+
+// Check device divergence flag every 64 steps (and at end of step()) for early exit with <1% overhead.
+constexpr std::size_t kDivergeCheckInterval = 64;
+
+void validate_config(const SolverConfig& cfg) {
+    if (cfg.nx < 4 || cfg.ny < 4) {
+        throw std::invalid_argument("Grid dimensions must satisfy nx >= 4 and ny >= 4.");
+    }
+    if (!std::isfinite(cfg.nu) || cfg.nu <= Scalar{0}) {
+        throw std::invalid_argument("Kinematic viscosity nu must be finite and > 0.");
+    }
+    if (!std::isfinite(cfg.rho0) || cfg.rho0 <= Scalar{0}) {
+        throw std::invalid_argument("Reference density rho0 must be finite and > 0.");
+    }
+    if (!std::isfinite(cfg.u_inlet) || std::abs(cfg.u_inlet) >= Scalar{1}) {
+        throw std::invalid_argument("Inlet velocity u_inlet must be finite with |u_inlet| < 1.");
+    }
+    if (cfg.collision == CollisionModel::TRT &&
+        (!std::isfinite(cfg.trt_magic) || cfg.trt_magic <= Scalar{0})) {
+        throw std::invalid_argument("TRT magic parameter trt_magic must be finite and > 0.");
+    }
+}
+
+} // namespace
+
+CudaSolver::CudaSolver(const SolverConfig& config) : config_(config) {
+    validate_config(config_);
+
+    const Scalar tau_plus = Scalar{3} * config_.nu + Scalar{0.5f};
+    omega_plus_ = Scalar{1} / tau_plus;
+    if (config_.collision == CollisionModel::TRT) {
+        const Scalar tau_minus = config_.trt_magic / (Scalar{3} * config_.nu) + Scalar{0.5f};
+        omega_minus_ = Scalar{1} / tau_minus;
+    } else {
+        omega_minus_ = omega_plus_;
+    }
+
+    buffers_.allocate(config_.nx, config_.ny);
+    reset();
+}
+
+void CudaSolver::reset() {
+    AERO_CUDA_CHECK(cudaMemsetAsync(buffers_.d_diverged, 0, sizeof(int), buffers_.stream));
+    launch_init_equilibrium(buffers_, config_.rho0, config_.u_inlet);
+    AERO_CUDA_CHECK(cudaGetLastError());
+    AERO_CUDA_CHECK(cudaStreamSynchronize(buffers_.stream));
+    step_count_ = 0;
+    diverged_ = false;
+    host_fields_dirty_ = true;
+}
+
+void CudaSolver::set_obstacle_mask(const std::uint8_t* mask, std::size_t size) {
+    if (mask == nullptr) {
+        throw std::invalid_argument("Obstacle mask pointer must not be null.");
+    }
+    if (size != buffers_.num_cells) {
+        throw std::invalid_argument("Obstacle mask size must equal nx * ny.");
+    }
+
+    AERO_CUDA_CHECK(cudaMemcpyAsync(
+        buffers_.d_mask_staging, mask, size * sizeof(std::uint8_t),
+        cudaMemcpyHostToDevice, buffers_.stream));
+    launch_apply_mask(buffers_, config_.rho0);
+    AERO_CUDA_CHECK(cudaGetLastError());
+    // Sync before returning so the caller can safely reuse or free the input host mask buffer.
+    AERO_CUDA_CHECK(cudaStreamSynchronize(buffers_.stream));
+    host_fields_dirty_ = true;
+}
+
+void CudaSolver::sync_diverged_flag() {
+    AERO_CUDA_CHECK(cudaGetLastError());
+    AERO_CUDA_CHECK(cudaMemcpyAsync(
+        buffers_.h_diverged, buffers_.d_diverged, sizeof(int),
+        cudaMemcpyDeviceToHost, buffers_.stream));
+    AERO_CUDA_CHECK(cudaStreamSynchronize(buffers_.stream));
+    if (*buffers_.h_diverged != 0) {
+        diverged_ = true;
+    }
+}
+
+void CudaSolver::step(std::size_t n_steps) {
+    if (diverged_ || n_steps == 0) {
+        return;
+    }
+    const bool is_channel = (config_.boundary == BoundaryCondition::ChannelFreeSlip ||
+                             config_.boundary == BoundaryCondition::ChannelNoSlip);
+    std::size_t since_check = 0;
+
+    for (std::size_t s = 0; s < n_steps; ++s) {
+        launch_collide(buffers_, omega_plus_, omega_minus_);
+        launch_stream_and_macro(buffers_, config_.boundary, config_.rho0);
+        if (is_channel) {
+            launch_channel_inlet_outlet(buffers_, config_.u_inlet, config_.rho0);
+        }
+        buffers_.swap_populations();
+        ++step_count_;
+        ++since_check;
+
+        if (since_check >= kDivergeCheckInterval) {
+            sync_diverged_flag();
+            since_check = 0;
+            if (diverged_) {
+                break;
+            }
+        }
+    }
+    if (!diverged_ && since_check > 0) {
+        sync_diverged_flag();
+    }
+    host_fields_dirty_ = true;
+}
+
+bool CudaSolver::sync_host_fields_if_needed() const noexcept {
+    if (!host_fields_dirty_) {
+        return true;
+    }
+    const std::size_t bytes = buffers_.num_cells * sizeof(Scalar);
+    cudaError_t err = cudaMemcpyAsync(
+        buffers_.h_rho, buffers_.d_rho, bytes, cudaMemcpyDeviceToHost, buffers_.stream);
+    if (err == cudaSuccess) {
+        err = cudaMemcpyAsync(
+            buffers_.h_ux, buffers_.d_ux, bytes, cudaMemcpyDeviceToHost, buffers_.stream);
+    }
+    if (err == cudaSuccess) {
+        err = cudaMemcpyAsync(
+            buffers_.h_uy, buffers_.d_uy, bytes, cudaMemcpyDeviceToHost, buffers_.stream);
+    }
+    if (err == cudaSuccess) {
+        err = cudaStreamSynchronize(buffers_.stream);
+    }
+    if (err != cudaSuccess) {
+        std::fprintf(stderr, "aero_rl CUDA lazy field sync failed: %s\n", cudaGetErrorString(err));
+        diverged_ = true;
+        return false;
+    }
+    host_fields_dirty_ = false;
+    return true;
+}
+
+FieldView CudaSolver::density() const noexcept {
+    if (!sync_host_fields_if_needed()) {
+        return FieldView{nullptr, buffers_.nx, buffers_.ny, 1, DeviceType::CPU};
+    }
+    return FieldView{buffers_.h_rho, buffers_.nx, buffers_.ny, 1, DeviceType::CPU};
+}
+
+FieldView CudaSolver::velocity_x() const noexcept {
+    if (!sync_host_fields_if_needed()) {
+        return FieldView{nullptr, buffers_.nx, buffers_.ny, 1, DeviceType::CPU};
+    }
+    return FieldView{buffers_.h_ux, buffers_.nx, buffers_.ny, 1, DeviceType::CPU};
+}
+
+FieldView CudaSolver::velocity_y() const noexcept {
+    if (!sync_host_fields_if_needed()) {
+        return FieldView{nullptr, buffers_.nx, buffers_.ny, 1, DeviceType::CPU};
+    }
+    return FieldView{buffers_.h_uy, buffers_.nx, buffers_.ny, 1, DeviceType::CPU};
+}
+
+ForceResult CudaSolver::compute_forces() {
+    if (diverged_ || step_count_ == 0) {
+        return ForceResult{0.0, 0.0};
+    }
+    AERO_CUDA_CHECK(
+        cudaMemsetAsync(buffers_.d_force_accum, 0, 2 * sizeof(double), buffers_.stream));
+    launch_momentum_exchange_forces(buffers_, config_.boundary);
+    AERO_CUDA_CHECK(cudaGetLastError());
+    AERO_CUDA_CHECK(cudaMemcpyAsync(
+        buffers_.h_force_accum, buffers_.d_force_accum, 2 * sizeof(double),
+        cudaMemcpyDeviceToHost, buffers_.stream));
+    AERO_CUDA_CHECK(cudaStreamSynchronize(buffers_.stream));
+
+    const double fx = buffers_.h_force_accum[0];
+    const double fy = buffers_.h_force_accum[1];
+    if (!std::isfinite(fx) || !std::isfinite(fy)) {
+        diverged_ = true;
+        return ForceResult{0.0, 0.0};
+    }
+    return ForceResult{fx, fy};
+}
+
+double CudaSolver::total_mass() const {
+    AERO_CUDA_CHECK(cudaMemsetAsync(buffers_.d_mass_accum, 0, sizeof(double), buffers_.stream));
+    launch_total_mass(buffers_);
+    AERO_CUDA_CHECK(cudaGetLastError());
+    AERO_CUDA_CHECK(cudaMemcpyAsync(
+        buffers_.h_mass_accum, buffers_.d_mass_accum, sizeof(double),
+        cudaMemcpyDeviceToHost, buffers_.stream));
+    AERO_CUDA_CHECK(cudaStreamSynchronize(buffers_.stream));
+    return *buffers_.h_mass_accum;
+}
+
+std::unique_ptr<ISolver> create_cuda_solver(const SolverConfig& config) {
+    return std::make_unique<CudaSolver>(config);
+}
+
+} // namespace aero_rl::cuda
