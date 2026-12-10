@@ -1,4 +1,4 @@
-#include "core/cpu/boundaries.hpp"
+#include "core/cpu/d2q9/boundaries.hpp"
 
 #include <cstddef>
 

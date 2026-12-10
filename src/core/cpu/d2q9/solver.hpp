@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <memory>
 
-#include "core/cpu/grid.hpp"
+#include "core/cpu/d2q9/grid.hpp"
 #include "core/solver_interface.hpp"
 
 namespace aero_rl::cpu {

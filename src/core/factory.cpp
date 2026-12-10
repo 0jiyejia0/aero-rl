@@ -4,11 +4,11 @@
 #include <string>
 #include <vector>
 
+#include "core/cpu/d2q9/solver.hpp"
 #include "core/cpu/d3q19/solver.hpp"
-#include "core/cpu/solver.hpp"
 #ifdef AERO_RL_ENABLE_CUDA
+#include "core/cuda/d2q9/solver.hpp"
 #include "core/cuda/d3q19/solver.hpp"
-#include "core/cuda/solver.hpp"
 #endif
 
 namespace aero_rl {

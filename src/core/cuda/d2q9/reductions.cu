@@ -1,4 +1,4 @@
-#include "core/cuda/kernels.cuh"
+#include "core/cuda/d2q9/kernels.cuh"
 
 #include <cstddef>
 #include <cstdint>
@@ -6,7 +6,7 @@
 #include <cuda_runtime.h>
 
 #include "core/cuda/cuda_utils.hpp"
-#include "core/cuda/device_ops.cuh"
+#include "core/cuda/d2q9/device_ops.cuh"
 
 namespace aero_rl::cuda {
 

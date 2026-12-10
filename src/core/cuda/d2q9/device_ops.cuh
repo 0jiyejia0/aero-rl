@@ -5,7 +5,7 @@
 
 #include <cuda_runtime.h>
 
-#include "core/cuda/buffers.hpp"
+#include "core/cuda/d2q9/buffers.hpp"
 #include "core/solver_interface.hpp"
 
 namespace aero_rl::cuda {

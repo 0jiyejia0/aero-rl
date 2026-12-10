@@ -110,3 +110,24 @@ def test_wake_control_demo_smoke(tmp_path: Path) -> None:
     )
     assert base_m["cd_mean"] > 0.0 and ctrl_m["cd_mean"] > 0.0
     assert gif_path.exists() and gif_path.stat().st_size > 0
+
+
+def test_wing3d_opt_demo_smoke(tmp_path: Path) -> None:
+    _ensure_examples_on_path()
+    import demo_wing3d_opt
+
+    base_m, opt_m, _, gif_path = demo_wing3d_opt.run_demo(
+        backend="cpu",
+        seed=3,
+        out_dir=tmp_path,
+        n_iters=1,
+        pop_size=2,
+        elite_k=1,
+        grid=(48, 24, 24, 10.0, 12.0),
+        env_steps=(20, 15, 10),
+        eval_steps=(30, 15),
+        gif_spec=(2, 10),
+    )
+    assert base_m["cd"] > 0.0 and opt_m["cd"] > 0.0
+    assert abs(base_m["cs"]) < 1e-3 and abs(opt_m["cs"]) < 1e-3
+    assert gif_path.exists() and gif_path.stat().st_size > 0

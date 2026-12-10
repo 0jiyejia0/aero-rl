@@ -28,6 +28,9 @@ rl = [
     "stable-baselines3>=2.4",
     "torch>=2.2",
 ]
+viz3d = [
+    "pyvista>=0.44",
+]
 
 [tool.scikit-build]
 wheel.packages = ["python/aero_rl"]

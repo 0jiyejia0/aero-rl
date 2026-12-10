@@ -1,10 +1,28 @@
 # aero-rl
 
-> **Status:** 2D D2Q9 + 3D D3Q19 CPU & Optional CUDA LBM + Dual 2D CFD-RL Environments + Zero-Copy 2D/3D DLPack GPU Export Complete — pure C++23 CPU core (`ENABLE_CUDA=OFF` default), optional CUDA backends (**4,289 MLUPS** 2D / **1,373 MLUPS** 3D on RTX 4070 Ti SUPER), zero-copy NumPy & DLPack GPU Tensor bindings (up to **14.3×** 2D / **24.4×** 3D faster observation export), two Gymnasium CFD environments (`AirfoilOptEnv` & `WakeControlEnv`), and end-to-end CEM / PPO demos are all live and verified.
+> **Status:** **v0.2 Complete** — 2D D2Q9 + 3D D3Q19 CPU & Optional CUDA LBM (**4,289 MLUPS** 2D / **1,373 MLUPS** 3D on RTX 4070 Ti SUPER), zero-copy NumPy & 2D/3D DLPack GPU Tensor bindings (up to **14.3×** 2D / **24.4×** 3D faster observation export), three Gymnasium CFD-RL environments (`Wing3DOptEnv`, `WakeControlEnv`, `AirfoilOptEnv`), orthogonal 3D tri-view visualization, and end-to-end CEM / PPO demos are all live and verified.
 
 A lightweight **C++23 / Python Computational Fluid Dynamics (CFD) environment for Reinforcement Learning**, built on the Lattice Boltzmann Method (LBM) and exposed as a standard [Gymnasium](https://gymnasium.farama.org/) interface.
 
-## Demo 1: High-Resolution 2D Kármán Vortex Street Suppression (`WakeControlEnv`, `Re = 100`)
+## Demo 1: 3D Finite-Span Wing Optimization & Wingtip Vortices (`Wing3DOptEnv`)
+
+![3D Finite-Span Wing Perspective Showcase (ParaView / PyVista)](docs/assets/wing3d_showcase_3d.gif)
+
+*(Fixed 45° isometric ParaView-style 3D perspective render via optional `[viz3d]` `PyVista` on a `128 × 64 × 64`, `Re = 100` CUDA D3Q19 run: smooth analytical CAD wing skin, nested red/blue $\omega_x$ wingtip vortex tubes, and seamless-loop animated flow-tracer comets; `Cl/Cd = +0.92`, `Cs = -3.8e-7`.)*
+
+![3D Finite-Span Wing Tri-View Optimization](docs/assets/wing3d_optimization.gif)
+
+### Cold-Start 3D Verification (`96 × 48 × 48`, `c = 18`, `b = 26`, `AR = 1.44`, `Re = 80`, 2,000 LBM steps, 400-step trailing avg)
+
+| Policy | 3D Wing Params `(m, α, twist, λ)` | $C_d$ | $C_l$ | $C_l / C_d$ | Spanwise $C_s$ |
+|---|---|---:|---:|---:|---:|
+| **Baseline (NACA 0016 Straight)** | `(0.000, +0.0°, +0.0°, 1.00)` | `0.5599` | `0.0000` | `0.0000` | `+6.4e-08` |
+| **Random Search (48 evals)** | `(0.011, +14.0°, +7.5°, 0.67)` | `0.6715` | `+0.4193` | `+0.6244` | `+4.3e-08` |
+| **CEM (`demo_wing3d_opt.py`)** | `(0.044, +14.6°, +6.1°, 0.80)` | `0.6791` | `+0.4481` | **`+0.6599`** | `-1.2e-07` |
+
+*(Constant-area taper parameterization keeps $S_{\text{ref}} = b \cdot \bar{c}$ invariant to prevent area-shrinkage reward hacking; bottom-right YZ wake slice reveals the counter-rotating 3D wingtip vortex pair; runs end-to-end in ~23 s on RTX 4070 Ti SUPER CUDA.)*
+
+## Demo 2: High-Resolution 2D Kármán Vortex Street Suppression (`WakeControlEnv`, `Re = 100`)
 
 ![2D Cylinder Karman Vortex Street Suppression](docs/assets/wake_control.gif)
 
@@ -17,7 +35,7 @@ A lightweight **C++23 / Python Computational Fluid Dynamics (CFD) environment fo
 
 *(Total drag includes both the main cylinder and splitter plate via momentum exchange, preventing reward hacking; runs in ~57 s end-to-end on RTX 4070 Ti SUPER CUDA.)*
 
-## Demo 2: 2D NACA Airfoil Optimization (`AirfoilOptEnv`, `Re = 100`)
+## Demo 3: 2D NACA Airfoil Optimization (`AirfoilOptEnv`, `Re = 100`)
 
 ![2D Airfoil Vorticity Optimization](docs/assets/airfoil_optimization.gif)
 
@@ -92,7 +110,7 @@ obs_3d_gpu = torch.stack([
 - **Pluggable CPU & Optional CUDA Backends:** Default build (`ENABLE_CUDA=OFF`) requires zero CUDA Toolkit/drivers. Enabling `-DENABLE_CUDA=ON` compiles both 2D (`src/core/cuda/`) and 3D (`src/core/cuda/d3q19/`) GPU backends with flat SoA device buffers, register-fused stream+macroscopic kernels, GPU `double` reductions, and pinned host lazy staging.
 - **Zero-Copy Python & 2D/3D DLPack GPU Interop (`src/bindings/`):** Minimal `pybind11` glue (`aero_rl._core`, includes ONLY `solver_interface.hpp`, zero CUDA headers) exposing host NumPy read-only views (`(ny, nx)` / `(nz, ny, nx)`) plus zero-external-dependency DLPack device views (`*_device()`, compatible with `torch.from_dlpack` and `np.from_dlpack`) using CUDA Event stream ordering and GIL-safe lifetime management.
 - **Parallel-Safe & Numerically Guarded:** Zero global mutable state (safe for `SubprocVecEnv` and per-instance CUDA streams), Release-safe divergence detection (`is_diverged()`), and lazy-imported rendering (`matplotlib`/`PIL` never loaded on `import aero_rl`).
-- **Two Ready-to-Run CFD-RL Environments & Baselines:** `AirfoilOptEnv` (NACA 4-digit shape optimization with CEM & SB3 PPO + custom lightweight CNN) and `WakeControlEnv` (high-res `320 × 128` Kármán vortex street suppression with strided force sampling).
+- **Three Ready-to-Run CFD-RL Environments & Baselines:** `Wing3DOptEnv` (3D finite-span wing optimization with compact 3-slice Gym observations + optional 3D DLPack `flow_gpu_tensor()` and orthogonal XY/XZ/YZ tri-view rendering), `WakeControlEnv` (high-res `320 × 128` Kármán vortex street suppression), and `AirfoilOptEnv` (2D NACA 4-digit optimization with CEM & SB3 PPO + custom lightweight CNN).
 
 ## Architecture
 
@@ -102,13 +120,17 @@ aero-rl/
 │   ├── core/                     # Pure C++23 LBM core (zero Python / 3rd-party deps)
 │   │   ├── solver_interface.hpp  # ISolver, FieldView, available_backends(), create_solver()
 │   │   ├── factory.cpp           # Backend & dimension dispatch ("cpu"/"cuda", 2D nz=1 / 3D nz>=4)
-│   │   ├── cpu/                  # Default CPU 2D D2Q9 backend + cpu/d3q19/ 3D D3Q19 backend
-│   │   └── cuda/                 # Optional CUDA 2D D2Q9 + cuda/d3q19/ 3D D3Q19 (-DENABLE_CUDA=ON)
+│   │   ├── cpu/
+│   │   │   ├── d2q9/             # Default CPU 2D D2Q9 backend (grid, boundaries, forces, solver)
+│   │   │   └── d3q19/            # Default CPU 3D D3Q19 backend (grid, boundaries, forces, solver)
+│   │   └── cuda/                 # Optional CUDA backends (-DENABLE_CUDA=ON) + shared cuda_utils.hpp
+│   │       ├── d2q9/             # CUDA 2D D2Q9 backend (SoA buffers, fused kernels, reductions)
+│   │       └── d3q19/            # CUDA 3D D3Q19 backend (SoA buffers, fused kernels, reductions)
 │   └── bindings/
 │       ├── dlpack_bridge.hpp     # Zero-external-dep DLPack C ABI & DeviceFieldView (zero CUDA headers)
 │       └── module.cpp            # Thin pybind11 zero-copy layer (depends ONLY on solver_interface.hpp)
-├── python/aero_rl/               # AirfoilOptEnv, WakeControlEnv, NACA4/cylinder/splitter geometry, render
-├── examples/                     # Airfoil CEM & PPO demos, Karman wake control demo, MLUPS benchmark
+├── python/aero_rl/               # 2D & 3D envs (AirfoilOptEnv, WakeControlEnv, Wing3DOptEnv), geometry & tri-view render
+├── examples/                     # 3D wing CEM demo, Karman wake control, 2D airfoil CEM/PPO, 2D/3D MLUPS benchmark
 ├── tests/                        # CTest (physics/conservation/CPU-CUDA parity) & Pytest (bindings, envs)
 └── docs/                         # Progress board, ADRs, and README visual assets
 ```
@@ -127,13 +149,18 @@ pip install --no-build-isolation -e ".[dev]" \
   -Ccmake.define.ENABLE_CUDA=ON \
   -Ccmake.define.CMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc
 
-# 2. Run zero-PyTorch demos (airfoil optimization & high-res Karman wake suppression)
-python examples/demo_optimize_airfoil.py --objective lift_to_drag --out-dir outputs/demo
+# 2. Run zero-PyTorch demos (3D finite-span wing, 2D Karman wake suppression, 2D airfoil)
+python examples/demo_wing3d_opt.py --backend auto --out-dir outputs/wing3d
 python examples/demo_wake_control.py --backend auto --out-dir outputs/wake
+python examples/demo_optimize_airfoil.py --objective lift_to_drag --out-dir outputs/demo
 
 # 3. (Optional) Install RL extras and run multi-process SB3 PPO with custom lightweight CNN
 pip install -e ".[rl]"   # Or install CPU/CUDA PyTorch wheel first for your hardware
 python examples/train_ppo.py --device auto --n-envs 4 --total-timesteps 2048 --out-dir outputs/ppo
+
+# 3b. (Optional) Install 3D perspective showcase extra (PyVista) and render orbiting 3D wing GIF
+pip install "pyvista>=0.44"   # or: pip install -e ".[viz3d]"
+python examples/render_wing3d_showcase.py --backend auto --out docs/assets/wing3d_showcase_3d.gif
 
 # 4. Run 2D & 3D CPU vs. CUDA throughput (MLUPS) and DLPack export latency benchmarks
 python examples/benchmark_backends.py
@@ -161,7 +188,7 @@ ruff check python/ tests/ examples/ && pytest tests/python/
 - [x] **Phase 5A — Second CFD-RL Task (`WakeControlEnv`):** High-res `320 × 128` Kármán vortex street suppression via detached splitter plate (`Cd -13.9%`, `Cl_rms -58.0%`) with zero changes to `src/core/` or `src/bindings/`
 - [x] **Phase 5C-1 — Zero-Copy DLPack GPU Tensor Export:** Pure C ABI `dlpack_bridge.hpp` (`*_device()`, CUDA Event cross-stream sync, GIL-safe deleter), `torch.from_dlpack` GPU VRAM export (**14.3×** faster at `1024 × 512`), and `--device auto|cpu|cuda` PPO support
 - [x] **v0.2a — 3D D3Q19 Core Solver (CPU + CUDA + 3D DLPack):** Standalone `cpu/d3q19/` and `cuda/d3q19/` backends (`nz >= 4`, zero dimension templates), Hecht-Harting 3D Zou-He BCs, `~1e-6` CPU/CUDA parity, **1,373 MLUPS** (`144.5×` vs 1T CPU), and **24.4×** faster 4-channel `(4, nz, ny, nx)` DLPack GPU export
-- [ ] **v0.2b — 3D Gymnasium Environment & 3D Rendering:** 3D aerodynamic RL task and slice/isosurface visualization building on the v0.2a core
+- [x] **v0.2b — 3D Gymnasium Environment, Orthogonal Tri-View & ParaView 3D Showcase:** Standalone `geometry_3d.py` (`sphere_mask`, constant-area `wing3d_mask`), `render_3d.py` (XY/XZ/YZ tri-view), `Wing3DOptEnv` (compact 3-slice observations + 3D DLPack `flow_gpu_tensor()`), GPU CEM demo (`Cl/Cd = +0.660`, `Cs ~ 1e-7`), symmetric `src/core/{cpu,cuda}/{d2q9,d3q19}/` layout, and optional `[viz3d]` PyVista animated 3D flow-tracer showcase (`render_wing3d_showcase.py`)
 
 ## Documentation
 

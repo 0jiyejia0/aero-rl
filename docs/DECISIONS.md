@@ -73,3 +73,13 @@
 - **决策：** 遵循 ADR-006，在独立子目录 `src/core/cpu/d3q19/` 与 `src/core/cuda/d3q19/` 实现 D3Q19 求解器（零维度模板）；`SolverConfig::nz = 1` 与 `ForceResult::fz = 0.0` 追加至结构体与 Python 构造参数末尾，`factory.cpp` 按 `nz == 1` (2D) / `nz >= 4` (3D) 透明分派；`ISolver::velocity_z[_device]()` 在 2D 返回空视图零分配并在 Python 绑定层抛 `ValueError`；3D 通道进出口采用 Hecht & Harting (2010) 3D Zou-He 配合半步侧壁（`ChannelFreeSlip` 顺序复合 `kFlipY`/`kFlipZ` 处理 `y/z` 面与 4 条 `y+z` 棱角）；宏观密度与边界求和采用同量级权重分组（面/棱分量先求和再加 $f_0$）并在 CUDA `stream_and_macro_3d` 逐对累加至寄存器（避免 `f_local[19]` 寄存器溢出）。
 - **原因：** 独立目录保持 2D 代码路径零侵入且全部文件/函数严格控制在 300/50 行内；Hecht-Harting 精确保持均匀流且无 Ladd 入口阻塞背压速度漂移，单格局部即可融合 GPU 宏量更新；权重分组求和消除 19 项 `float32` 顺序累加的向上 1-ULP 偏置，使静止流达到精确零速度且 CPU/CUDA 四场一致性达 `~1e-6`、圆球 `Re=40` `y/z` 对称误差 `~1e-7`。
 - **边界：** `src/bindings/` 仍严禁 include 任何具体后端或 CUDA 头文件，`dlpack_bridge.hpp` 零改动复用 `(nz, ny, nx)` 分支；3D BGK 在 Hecht-Harting 入口下的线性稳定下限约 $\tau \approx 0.545$，低粘流优先使用默认 TRT（$\Lambda = 0.25$，已验证至 $\tau = 0.515$ 仍稳定）。
+
+### ADR-015: v0.2b 3D 有限展长机翼等面积参数化、三正交切片观测与 3D DLPack 双轨接口
+- **决策：** 零改动 `src/core/` 与 `src/bindings/`，独立新建 `geometry_3d.py`、`render_3d.py`、`wing3d_env.py`；`Wing3DParams` 控制 4 维 `(m, alpha_deg, twist_deg, taper_ratio)`，采用等面积梢根比参数化（$c_{\text{root}} = \frac{2\bar{c}}{1+\lambda}, c_{\text{tip}} = \lambda c_{\text{root}}$）并返回离散投影面积 `planform_area` 归一化 `cd/cl/cs`；`Wing3DOptEnv` 的 Gym `observation_space` 采用全分辨率三正交切片 `Dict`（`xy_mid` / `xz_mid` / `yz_wake` / `params`，单步 ~221 KB），同时提供延迟导入 `torch` 的 `flow_gpu_tensor()` 经 3D DLPack 零拷贝直出完整 `(4, nz, ny, nx)` GPU Tensor。
+- **原因：** 等面积梢根比使 $S_{\text{ref}} = b \cdot \bar{c}$ 与名义 $Re$ 恒定，彻底杜绝 RL 在 `drag` 模式下靠缩小机翼面积作弊，且位级 `z` 对称保证 $C_s \sim 10^{-7}$；三正交切片相比完整 3D 体（4.42 MB/步）缩减 20× 内存占用以适配标准 Gym/ReplayBuffer，同时完整保留展中剖面、俯视梯形平面与下游 YZ 翼尖涡对信息，GPU-native 3D CNN 则可通过 `flow_gpu_tensor()` 零 PCIe 往返直取完整体数据。
+- **边界：** `render_3d.py` 严守零整场 3D 拷贝与函数内延迟导入 `matplotlib`，`flow_gpu_tensor()` 严守函数内延迟导入 `torch`（确保 `import aero_rl` 零绘图与深度学习库依赖），`Wing3DOptEnv` 全部物理参数更新在 `float64` 中裁剪并复用 `force_sample_stride` 降低 GPU 同步开销。
+
+### ADR-016: v0.2.0 对称 `d2q9/` / `d3q19/` 核心目录结构与可选 `[viz3d]` PyVista 展示隔离
+- **决策：** 将 `src/core/cpu/` 与 `src/core/cuda/` 下的 2D 实现迁入 `d2q9/` 子目录，与 `d3q19/` 平级并列，仅将维度无关的 `src/core/cuda/cuda_utils.hpp` 保留在顶层共享；3D 透视渲染工具 `pyvista>=0.44` 隔离在 `pyproject.toml` 独立可选组 `[project.optional-dependencies] viz3d`，仅在 `examples/render_wing3d_showcase.py` 内延迟导入。
+- **原因：** 对称目录结构与 ADR-006（独立实现 2D/3D、拒绝维度模板黑魔法）在源码树上完全一致，新贡献者一眼看清 2D/3D 边界；将体积较大的 VTK/PyVista 栈隔离在 `[viz3d]` 避免污染核心、`dev` 与 `rl` 安装，同时提供 ParaView 级 3D 机翼与翼尖涡展示能力。
+- **边界：** 目录整理不改变任何公开头文件与物理算法，`src/bindings/` 仍严格只 `#include "core/solver_interface.hpp"`；`render_wing3d_showcase.py` 使用与 `wing3d_mask()` 一致的解析 NACA 参数曲面叠加 LBM 三维流场，仅服务展示渲染，不影响仿真掩码与气动力计算。

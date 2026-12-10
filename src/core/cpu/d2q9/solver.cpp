@@ -1,4 +1,4 @@
-#include "core/cpu/solver.hpp"
+#include "core/cpu/d2q9/solver.hpp"
 
 #include <array>
 #include <cmath>
@@ -6,8 +6,8 @@
 #include <stdexcept>
 #include <utility>
 
-#include "core/cpu/boundaries.hpp"
-#include "core/cpu/forces.hpp"
+#include "core/cpu/d2q9/boundaries.hpp"
+#include "core/cpu/d2q9/forces.hpp"
 
 namespace aero_rl::cpu {
 

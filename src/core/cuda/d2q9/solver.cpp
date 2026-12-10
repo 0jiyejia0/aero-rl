@@ -1,4 +1,4 @@
-#include "core/cuda/solver.hpp"
+#include "core/cuda/d2q9/solver.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -7,7 +7,7 @@
 #include <cuda_runtime_api.h>
 
 #include "core/cuda/cuda_utils.hpp"
-#include "core/cuda/kernels.cuh"
+#include "core/cuda/d2q9/kernels.cuh"
 
 namespace aero_rl::cuda {
 

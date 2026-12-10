@@ -14,9 +14,9 @@ include(CTest)
 
 add_library(aero_rl_core STATIC
     src/core/factory.cpp
-    src/core/cpu/boundaries.cpp
-    src/core/cpu/forces.cpp
-    src/core/cpu/solver.cpp
+    src/core/cpu/d2q9/boundaries.cpp
+    src/core/cpu/d2q9/forces.cpp
+    src/core/cpu/d2q9/solver.cpp
     src/core/cpu/d3q19/boundaries.cpp
     src/core/cpu/d3q19/forces.cpp
     src/core/cpu/d3q19/solver.cpp
@@ -57,10 +57,10 @@ if(ENABLE_CUDA)
     find_package(CUDAToolkit REQUIRED)
 
     target_sources(aero_rl_core PRIVATE
-        src/core/cuda/boundaries.cu
-        src/core/cuda/kernels.cu
-        src/core/cuda/reductions.cu
-        src/core/cuda/solver.cpp
+        src/core/cuda/d2q9/boundaries.cu
+        src/core/cuda/d2q9/kernels.cu
+        src/core/cuda/d2q9/reductions.cu
+        src/core/cuda/d2q9/solver.cpp
         src/core/cuda/d3q19/boundaries.cu
         src/core/cuda/d3q19/kernels.cu
         src/core/cuda/d3q19/reductions.cu

@@ -1,4 +1,4 @@
-"""aero-rl: Lightweight C++23 / Python 2D LBM CFD environment for Reinforcement Learning."""
+"""aero-rl: Lightweight C++23 / Python 2D & 3D LBM CFD environment for Reinforcement Learning."""
 
 from aero_rl._core import (
     BoundaryCondition,
@@ -19,8 +19,17 @@ from aero_rl.geometry import (
     cylinder_splitter_mask,
     naca4_mask,
 )
+from aero_rl.geometry_3d import Wing3DParams, sphere_mask, wing3d_mask
 from aero_rl.render import compute_vorticity, render_flow_frame, save_gif
+from aero_rl.render_3d import (
+    compute_slice_speed_xz,
+    compute_slice_vorticity_xy,
+    compute_slice_vorticity_yz,
+    render_3d_comparison_frame,
+    render_3d_triview_frame,
+)
 from aero_rl.wake_env import WakeControlEnv
+from aero_rl.wing3d_env import Wing3DOptEnv
 
 __version__ = "0.1.0"
 
@@ -36,13 +45,22 @@ __all__ = [
     "SolverConfig",
     "SplitterParams",
     "WakeControlEnv",
+    "Wing3DOptEnv",
+    "Wing3DParams",
     "__version__",
     "available_backends",
+    "compute_slice_speed_xz",
+    "compute_slice_vorticity_xy",
+    "compute_slice_vorticity_yz",
     "compute_vorticity",
     "create_solver",
     "cylinder_mask",
     "cylinder_splitter_mask",
     "naca4_mask",
+    "render_3d_comparison_frame",
+    "render_3d_triview_frame",
     "render_flow_frame",
     "save_gif",
+    "sphere_mask",
+    "wing3d_mask",
 ]

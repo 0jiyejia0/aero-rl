@@ -1,4 +1,4 @@
-#include "core/cpu/forces.hpp"
+#include "core/cpu/d2q9/forces.hpp"
 
 #include <cmath>
 #include <cstddef>
