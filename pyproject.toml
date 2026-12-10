@@ -7,6 +7,8 @@ name = "aero-rl"
 version = "0.1.0"
 description = "Lightweight C++23 / Python 2D LBM CFD environment for Reinforcement Learning"
 readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "Jialin Chen" }]
 requires-python = ">=3.11"
 dependencies = [
     "numpy>=1.26",
