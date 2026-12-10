@@ -92,6 +92,37 @@ int verify_factory_and_validation() {
     return 0;
 }
 
+int verify_device_views(
+    const aero_rl::ISolver& s1,
+    const aero_rl::ISolver& s2,
+    std::string_view backend) {
+    const auto expected_dev =
+        (backend == "cuda") ? aero_rl::DeviceType::CUDA : aero_rl::DeviceType::CPU;
+    AERO_CHECK(s1.device() == expected_dev);
+    AERO_CHECK(s1.device_id() >= 0);
+    if (backend == "cpu") {
+        AERO_CHECK(s1.device_id() == 0);
+    }
+
+    const auto v1 = s1.velocity_x();
+    const auto d1 = s1.velocity_x_device();
+    const auto d2 = s2.velocity_x_device();
+    AERO_CHECK(d1.nx == s1.config().nx && d1.ny == s1.config().ny && d1.nz == 1);
+    AERO_CHECK(d1.device == expected_dev && d2.device == expected_dev);
+    AERO_CHECK(d1.data != nullptr && d2.data != nullptr && d1.data != d2.data);
+    AERO_CHECK(s1.density_device().device == expected_dev);
+    AERO_CHECK(s1.velocity_y_device().device == expected_dev);
+    if (backend == "cpu") {
+        AERO_CHECK(d1.data == v1.data);
+    } else {
+        AERO_CHECK(d1.data != v1.data);
+    }
+    s1.sync_for_external_stream(0);
+    s1.sync_for_external_stream(1);
+    s1.sync_for_external_stream(2);
+    return 0;
+}
+
 int verify_instance_isolation_and_views(std::string_view backend) {
     aero_rl::SolverConfig cfg;
     cfg.nx = 32;
@@ -101,10 +132,6 @@ int verify_instance_isolation_and_views(std::string_view backend) {
 
     auto s1 = aero_rl::create_solver(backend, cfg);
     auto s2 = aero_rl::create_solver(backend, cfg);
-
-    const auto expected_dev =
-        (backend == "cuda") ? aero_rl::DeviceType::CUDA : aero_rl::DeviceType::CPU;
-    AERO_CHECK(s1->device() == expected_dev);
 
     const auto mask = aero_rl::test::make_cylinder_mask(cfg.nx, cfg.ny, 10.0, 9.5, 3.0);
     s1->set_obstacle_mask(mask.data(), mask.size());
@@ -120,6 +147,9 @@ int verify_instance_isolation_and_views(std::string_view backend) {
     AERO_CHECK(v1.device == aero_rl::DeviceType::CPU);
     AERO_CHECK(v1.data != nullptr && v2.data != nullptr && v1.data != v2.data);
 
+    if (verify_device_views(*s1, *s2, backend) != 0) {
+        return 1;
+    }
     AERO_CHECK(s1->compute_forces().fx > 0.0);
     AERO_CHECK(s2->compute_forces().fx == 0.0);
     return 0;

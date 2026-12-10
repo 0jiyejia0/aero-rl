@@ -3,6 +3,7 @@
 from aero_rl._core import (
     BoundaryCondition,
     CollisionModel,
+    DeviceFieldView,
     DeviceType,
     ForceResult,
     ISolver,
@@ -28,6 +29,7 @@ __all__ = [
     "AirfoilParams",
     "BoundaryCondition",
     "CollisionModel",
+    "DeviceFieldView",
     "DeviceType",
     "ForceResult",
     "ISolver",

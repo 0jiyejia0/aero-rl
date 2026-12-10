@@ -109,6 +109,31 @@ int verify_warm_start_morph_parity() {
     return 0;
 }
 
+int verify_cuda_device_views_stability() {
+    aero_rl::SolverConfig cfg;
+    cfg.nx = 32;
+    cfg.ny = 16;
+    auto cuda = aero_rl::create_solver("cuda", cfg);
+    const auto rho_before = cuda->density_device();
+    const auto ux_before = cuda->velocity_x_device();
+    const auto uy_before = cuda->velocity_y_device();
+    AERO_CHECK(rho_before.device == aero_rl::DeviceType::CUDA);
+    AERO_CHECK(ux_before.device == aero_rl::DeviceType::CUDA);
+    AERO_CHECK(uy_before.device == aero_rl::DeviceType::CUDA);
+    AERO_CHECK(cuda->device_id() >= 0);
+
+    cuda->step(20);
+    cuda->sync_for_external_stream(1);
+    cuda->sync_for_external_stream(2);
+    cuda->sync_for_external_stream(0);
+
+    // Pre-allocated VRAM addresses must stay fixed across step() for zero-copy DLPack export.
+    AERO_CHECK(cuda->density_device().data == rho_before.data);
+    AERO_CHECK(cuda->velocity_x_device().data == ux_before.data);
+    AERO_CHECK(cuda->velocity_y_device().data == uy_before.data);
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -141,5 +166,6 @@ int main() {
     if (compare_case("Periodic TRT", closed_cfg, small_mask, 300) != 0) return 1;
 
     if (verify_warm_start_morph_parity() != 0) return 1;
+    if (verify_cuda_device_views_stability() != 0) return 1;
     return 0;
 }

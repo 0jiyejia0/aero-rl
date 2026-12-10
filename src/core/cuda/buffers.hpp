@@ -41,6 +41,8 @@ struct CudaBuffers {
     double* h_mass_accum = nullptr;
 
     cudaStream_t stream = nullptr;
+    cudaEvent_t sync_event = nullptr;
+    int device_id = 0;
 
     CudaBuffers() = default;
     CudaBuffers(const CudaBuffers&) = delete;
@@ -56,7 +58,9 @@ struct CudaBuffers {
         const std::size_t pop_count = static_cast<std::size_t>(kQ) * num_cells;
 
         try {
+            AERO_CUDA_CHECK(cudaGetDevice(&device_id));
             AERO_CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+            AERO_CUDA_CHECK(cudaEventCreateWithFlags(&sync_event, cudaEventDisableTiming));
             alloc_device(d_f_curr, pop_count);
             alloc_device(d_f_next, pop_count);
             alloc_device(d_rho, num_cells);
@@ -108,10 +112,15 @@ struct CudaBuffers {
         free_pinned_nothrow(h_force_accum);
         free_pinned_nothrow(h_mass_accum);
 
+        if (sync_event != nullptr) {
+            (void)cudaEventDestroy(sync_event);
+            sync_event = nullptr;
+        }
         if (stream != nullptr) {
             (void)cudaStreamDestroy(stream);
             stream = nullptr;
         }
+        device_id = 0;
         nx = 0;
         ny = 0;
         num_cells = 0;

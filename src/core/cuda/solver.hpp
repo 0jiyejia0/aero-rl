@@ -21,6 +21,10 @@ public:
     [[nodiscard]] FieldView velocity_x() const noexcept override;
     [[nodiscard]] FieldView velocity_y() const noexcept override;
 
+    [[nodiscard]] FieldView density_device() const noexcept override;
+    [[nodiscard]] FieldView velocity_x_device() const noexcept override;
+    [[nodiscard]] FieldView velocity_y_device() const noexcept override;
+
     [[nodiscard]] ForceResult compute_forces() override;
     [[nodiscard]] double total_mass() const override;
 
@@ -28,6 +32,8 @@ public:
     [[nodiscard]] std::size_t step_count() const noexcept override { return step_count_; }
     [[nodiscard]] const SolverConfig& config() const noexcept override { return config_; }
     [[nodiscard]] DeviceType device() const noexcept override { return DeviceType::CUDA; }
+    [[nodiscard]] int device_id() const noexcept override { return buffers_.device_id; }
+    void sync_for_external_stream(std::uintptr_t consumer_stream = 0) const override;
 
 private:
     void sync_diverged_flag();

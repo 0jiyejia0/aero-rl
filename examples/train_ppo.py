@@ -153,7 +153,7 @@ def train_ppo(args: argparse.Namespace) -> Path:
     model = PPO(
         "MultiInputPolicy", vec_env, policy_kwargs=policy_kwargs,
         learning_rate=3e-4, n_steps=args.n_steps, batch_size=args.batch_size,
-        n_epochs=5, gamma=0.99, seed=args.seed, device="cpu", verbose=1,
+        n_epochs=5, gamma=0.99, seed=args.seed, device=args.device, verbose=1,
     )
     model.learn(total_timesteps=args.total_timesteps)
     vec_env.close()
@@ -171,6 +171,7 @@ def train_ppo(args: argparse.Namespace) -> Path:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Train SB3 PPO with custom CNN on AirfoilOptEnv.")
     parser.add_argument("--objective", choices=["lift_to_drag", "drag"], default="lift_to_drag")
+    parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--n-envs", type=int, default=4)
     parser.add_argument("--total-timesteps", type=int, default=2048)

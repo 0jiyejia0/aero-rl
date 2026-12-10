@@ -172,6 +172,41 @@ FieldView CudaSolver::velocity_y() const noexcept {
     return FieldView{buffers_.h_uy, buffers_.nx, buffers_.ny, 1, DeviceType::CPU};
 }
 
+FieldView CudaSolver::density_device() const noexcept {
+    return FieldView{buffers_.d_rho, buffers_.nx, buffers_.ny, 1, DeviceType::CUDA};
+}
+
+FieldView CudaSolver::velocity_x_device() const noexcept {
+    return FieldView{buffers_.d_ux, buffers_.nx, buffers_.ny, 1, DeviceType::CUDA};
+}
+
+FieldView CudaSolver::velocity_y_device() const noexcept {
+    return FieldView{buffers_.d_uy, buffers_.nx, buffers_.ny, 1, DeviceType::CUDA};
+}
+
+void CudaSolver::sync_for_external_stream(std::uintptr_t consumer_stream) const {
+    if (consumer_stream == 0) {
+        AERO_CUDA_CHECK(cudaStreamSynchronize(buffers_.stream));
+        return;
+    }
+    // Map DLPack stream conventions (1=legacy, 2=per-thread, >2=raw cudaStream_t) onto a
+    // device-side Event wait so our non-blocking solver stream finishes before the consumer
+    // stream reads VRAM, without stalling the host CPU.
+    cudaStream_t target = nullptr;
+    if (consumer_stream == 1) {
+        target = cudaStreamLegacy;
+    } else if (consumer_stream == 2) {
+        target = cudaStreamPerThread;
+    } else {
+        target = reinterpret_cast<cudaStream_t>(consumer_stream);
+    }
+    if (target == buffers_.stream) {
+        return;
+    }
+    AERO_CUDA_CHECK(cudaEventRecord(buffers_.sync_event, buffers_.stream));
+    AERO_CUDA_CHECK(cudaStreamWaitEvent(target, buffers_.sync_event, 0));
+}
+
 ForceResult CudaSolver::compute_forces() {
     if (diverged_ || step_count_ == 0) {
         return ForceResult{0.0, 0.0};

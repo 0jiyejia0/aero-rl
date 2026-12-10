@@ -74,10 +74,16 @@ public:
     // Exits early if divergence is detected.
     virtual void step(std::size_t n_steps = 1) = 0;
 
-    // Read-only zero-copy views of minimal macroscopic fields.
+    // Read-only zero-copy host views of minimal macroscopic fields.
     [[nodiscard]] virtual FieldView density() const noexcept = 0;
     [[nodiscard]] virtual FieldView velocity_x() const noexcept = 0;
     [[nodiscard]] virtual FieldView velocity_y() const noexcept = 0;
+
+    // Read-only native-device views of macroscopic fields (zero D2H copy on GPU).
+    // On CPU, these match density()/velocity_x()/velocity_y(); on CUDA, data points directly to VRAM.
+    [[nodiscard]] virtual FieldView density_device() const noexcept = 0;
+    [[nodiscard]] virtual FieldView velocity_x_device() const noexcept = 0;
+    [[nodiscard]] virtual FieldView velocity_y_device() const noexcept = 0;
 
     // Compute hydrodynamic force on obstacle cells via the momentum-exchange method.
     // Non-const so implementations can flag divergence on non-finite values or use scratch buffers.
@@ -89,6 +95,16 @@ public:
     [[nodiscard]] virtual std::size_t step_count() const noexcept = 0;
     [[nodiscard]] virtual const SolverConfig& config() const noexcept = 0;
     [[nodiscard]] virtual DeviceType device() const noexcept = 0;
+    [[nodiscard]] virtual int device_id() const noexcept = 0;
+
+    // Synchronize pending solver work for an external consumer stream (e.g., DLPack / PyTorch).
+    // Uses a pure C++ integer handle to keep CUDA types strictly isolated inside src/core/cuda/:
+    //   0  -> host-side synchronize (cudaStreamSynchronize)
+    //   1  -> GPU-side event wait on CUDA legacy default stream (cudaStreamLegacy)
+    //   2  -> GPU-side event wait on CUDA per-thread default stream (cudaStreamPerThread)
+    //   >2 -> GPU-side event wait on raw cudaStream_t handle (zero host stall)
+    // No-op on CPU.
+    virtual void sync_for_external_stream(std::uintptr_t consumer_stream = 0) const = 0;
 };
 
 [[nodiscard]] std::vector<std::string_view> available_backends();

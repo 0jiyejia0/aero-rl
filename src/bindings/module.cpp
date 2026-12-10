@@ -9,6 +9,7 @@
 #include <pybind11/pybind11.h>
 
 // STRICT ARCHITECTURE BOUNDARY: bindings depend ONLY on solver_interface.hpp.
+#include "bindings/dlpack_bridge.hpp"
 #include "core/solver_interface.hpp"
 
 namespace py = pybind11;
@@ -139,7 +140,32 @@ void bind_structs(py::module_& m) {
         });
 }
 
+void bind_device_field_view(py::module_& m) {
+    using aero_rl::bindings::DeviceFieldView;
+    py::class_<DeviceFieldView>(m, "DeviceFieldView")
+        .def_property_readonly("shape", &DeviceFieldView::shape)
+        .def_property_readonly("device", &DeviceFieldView::device)
+        .def_property_readonly("device_id", &DeviceFieldView::device_id)
+        .def_property_readonly("data_ptr", &DeviceFieldView::data_ptr)
+        .def("__dlpack_device__", &DeviceFieldView::dlpack_device)
+        .def("__dlpack__", &DeviceFieldView::dlpack,
+             py::kw_only(),
+             py::arg("stream") = py::none(),
+             py::arg("max_version") = py::none(),
+             py::arg("dl_device") = py::none(),
+             py::arg("copy") = py::none())
+        .def("__repr__", [](const DeviceFieldView& v) {
+            std::ostringstream oss;
+            oss << "DeviceFieldView(device="
+                << (v.device() == DeviceType::CUDA ? "CUDA" : "CPU")
+                << ", device_id=" << v.device_id()
+                << ", shape=" << py::str(v.shape()).cast<std::string>() << ")";
+            return oss.str();
+        });
+}
+
 void bind_solver(py::module_& m) {
+    using aero_rl::bindings::DeviceFieldView;
     py::class_<ISolver>(m, "ISolver")
         .def("reset", &ISolver::reset)
         .def("set_obstacle_mask", &validate_and_set_mask, py::arg("mask"))
@@ -158,13 +184,29 @@ void bind_solver(py::module_& m) {
              [](const py::object& self) {
                  return make_readonly_view(self.cast<const ISolver&>().velocity_y(), self);
              })
+        .def("density_device",
+             [](const py::object& self) {
+                 const auto& s = self.cast<const ISolver&>();
+                 return DeviceFieldView(s.density_device(), s.device_id(), self);
+             })
+        .def("velocity_x_device",
+             [](const py::object& self) {
+                 const auto& s = self.cast<const ISolver&>();
+                 return DeviceFieldView(s.velocity_x_device(), s.device_id(), self);
+             })
+        .def("velocity_y_device",
+             [](const py::object& self) {
+                 const auto& s = self.cast<const ISolver&>();
+                 return DeviceFieldView(s.velocity_y_device(), s.device_id(), self);
+             })
         .def("compute_forces", &ISolver::compute_forces,
              py::call_guard<py::gil_scoped_release>())
         .def("total_mass", &ISolver::total_mass)
         .def("is_diverged", &ISolver::is_diverged)
         .def("step_count", &ISolver::step_count)
         .def("config", [](const ISolver& solver) { return solver.config(); })
-        .def("device", &ISolver::device);
+        .def("device", &ISolver::device)
+        .def("device_id", &ISolver::device_id);
 }
 
 void bind_factory(py::module_& m) {
@@ -200,6 +242,7 @@ PYBIND11_MODULE(_core, m) {
     m.doc() = "Thin pybind11 zero-copy bindings for aero_rl C++23 LBM core.";
     bind_enums(m);
     bind_structs(m);
+    bind_device_field_view(m);
     bind_solver(m);
     bind_factory(m);
 }

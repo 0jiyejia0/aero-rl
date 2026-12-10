@@ -4,8 +4,8 @@
 
 ## 1. Current Phase
 
-- **阶段：** Phase 5A（第二 CFD-RL 场景：高分辨率 2D 圆柱卡门涡街抑制控制 `WakeControlEnv`）已完成 → 2D CPU/CUDA 双后端与双环境闭环全线收官，后续按需推进 **Phase 5C（3D D3Q19 / DLPack GPU 导出）**
-- **当前目标：** 在零改动 `src/core/` 与 `src/bindings/` 的前提下验证了架构通用性，完成了 `WakeControlEnv`、高分辨率 GPU 抑涡 Demo 与全套 C++/CUDA/Python 验证。
+- **阶段：** Phase 5C-1（零外部依赖 DLPack 零拷贝 GPU Tensor 导出）已完成 → 2D CPU/CUDA 双后端、双环境与零拷贝 GPU Tensor 互操作全线就绪，下一阶段按需开启 **v0.2 / Phase 5C-2（独立 3D D3Q19 求解器）**
+- **当前目标：** 在严守 `src/bindings/` 零 CUDA 头文件依赖与 100% 向后兼容既有 NumPy 只读视图的前提下，打通了 `CUDA VRAM -> DLPack -> PyTorch GPU Tensor` 零 PCIe 往返导出与跨流 Event 同步链路。
 
 ## 2. Completed
 
@@ -20,12 +20,17 @@
   - `python/aero_rl/geometry.py` 新增 `SplitterParams` 与 `cylinder_splitter_mask`（强制与主圆柱零重叠与边界安全边距校验）。
   - 独立新建 `python/aero_rl/wake_env.py`（`WakeControlEnv`，默认 `320 × 128`、`D = 20`、`Re = 100`、`+0.5` 轻微偏心触发涡街、`force_sample_stride = 5` 尾窗采样计算系统总 `cd_mean` 与 `cl_rms`，`reward = -(cd_mean + 2.0 * cl_rms)`），CPU 与 CUDA 均通过 `check_env`。
   - 新增 `tests/python/test_wake_env.py`（覆盖几何守卫、CPU/CUDA `check_env`、独立观测内存、发散保护与无控制高分辨率涡街起振校验）与 `examples/demo_wake_control.py`（RTX 4070 Ti SUPER 56.8 s 实跑：冷启动 15,000 步复核 `Cd` 降 **-13.9%**、`Cl_rms` 降 **-58.0%**，导出 1.4 MB 上下对照涡量 GIF `docs/assets/wake_control.gif` 并挂入 `README.md`）。
-- **当前代码与测试状态：** `build/` CTest（4/4）、`build-cuda/` CTest（5/5）、`ruff check python/ tests/ examples/` 与 `pytest tests/python/`（37/37）全部零告警全绿；全部源码与测试文件严格满足单文件 ≤ 300 行、单函数 ≤ 50 行规范。
+- [x] **Phase 5C-1（零外部依赖 DLPack 零拷贝 GPU Tensor 导出）**：
+  - `ISolver` 最小扩展：`density_device()` / `velocity_x_device()` / `velocity_y_device()`、`device_id()` 与纯 C++ 整型句柄 `sync_for_external_stream(std::uintptr_t)`；CUDA 后端在 `CudaBuffers` 预创建无计时 `cudaEvent_t`，用 `cudaEventRecord` + `cudaStreamWaitEvent` 实现非阻塞流与 PyTorch 默认流/自定义流间的纯 GPU 侧无阻塞排序。
+  - 新增 `src/bindings/dlpack_bridge.hpp`（内联标准 DLPack C ABI，零外部库与零 CUDA 头文件依赖）与 `DeviceFieldView`（`__dlpack__`、`__dlpack_device__`、`.shape`/`.device`/`.device_id`/`.data_ptr`，PyCapsule `"dltensor"`/`"used_dltensor"` 清理，以及 `Py_IsInitialized()` + `gil_scoped_acquire` 保护的 `deleter`）。
+  - `aero-rl` Conda 环境升级至 `torch 2.11.0+cu128`（RTX 4070 Ti SUPER `torch.cuda.is_available() == True`，保持 `pyproject.toml` 零强依赖）；新增 `tests/python/test_dlpack.py` 实测 CPU/CUDA 指针位级一致、自定义流 CNN 前向反向零竞态与 `del solver` 后显存安全。
+  - `examples/benchmark_backends.py` 新增观测导出延迟实测：3 通道 `(3, ny, nx)` GPU 观测在 `320×128` / `512×256` / `1024×512` 下由 Pinned Host 往返 `0.210 / 0.436 / 1.501 ms` 降至 DLPack `0.093 / 0.094 / 0.105 ms`（最高 **14.3×** 加速）；`examples/train_ppo.py` 新增 `--device auto|cpu|cuda` 并通过 GPU 端到端冒烟验证。
+- **当前代码与测试状态：** `build/` CTest（4/4）、`build-cuda/` CTest（5/5）、`ruff check python/ tests/ examples/` 与 `pytest tests/python/`（42/42）全部零告警全绿；全部源码与测试文件严格满足单文件 ≤ 300 行、单函数 ≤ 50 行规范。
 
 ## 3. Next Up
 
-1. **Phase 5C（可选演进）**：基于预留的 `FieldView::nz` 与独立实现路线（ADR-006）探索 3D D3Q19 求解器，或为 GPU RL 训练端新增 DLPack 零拷贝 `torch.Tensor` 导出。
+1. **Phase 5C-2 / v0.2（可选演进）**：基于预留的 `FieldView::nz` 与独立实现路线（ADR-006）探索 3D D3Q19 CPU/CUDA 求解器。
 
 ## 4. Open Questions / Blockers
 
-- 无阻塞；2D CPU/CUDA 求解器、双 Gymnasium 环境、CEM/PPO 基线与文档展示已全部就绪。
+- 无阻塞；2D CPU/CUDA 求解器、DLPack GPU Tensor 零拷贝导出、双 Gymnasium 环境、CEM/PPO 基线与文档展示已全部就绪。

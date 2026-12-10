@@ -21,6 +21,10 @@ public:
     [[nodiscard]] FieldView velocity_x() const noexcept override;
     [[nodiscard]] FieldView velocity_y() const noexcept override;
 
+    [[nodiscard]] FieldView density_device() const noexcept override { return density(); }
+    [[nodiscard]] FieldView velocity_x_device() const noexcept override { return velocity_x(); }
+    [[nodiscard]] FieldView velocity_y_device() const noexcept override { return velocity_y(); }
+
     [[nodiscard]] ForceResult compute_forces() override;
     [[nodiscard]] double total_mass() const override;
 
@@ -28,6 +32,8 @@ public:
     [[nodiscard]] std::size_t step_count() const noexcept override { return step_count_; }
     [[nodiscard]] const SolverConfig& config() const noexcept override { return config_; }
     [[nodiscard]] DeviceType device() const noexcept override { return DeviceType::CPU; }
+    [[nodiscard]] int device_id() const noexcept override { return 0; }
+    void sync_for_external_stream(std::uintptr_t /*consumer_stream*/ = 0) const override {}
 
 private:
     void collide_step() noexcept;

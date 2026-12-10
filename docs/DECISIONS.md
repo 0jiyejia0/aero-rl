@@ -63,3 +63,8 @@
 - **决策：** 独立新建 `python/aero_rl/wake_env.py`（不向接近 300 行的 `env.py` 追加代码，零改动 `src/core/` 与 `src/bindings/`）；控制机构选用 3 维下游可调分离板（`gap_ratio ∈ [0.15, 2.50]`、`length_ratio ∈ [0.50, 3.00]`、`angle_deg ∈ [-15°, 15°]`），主圆柱设 `+0.5` 轻微偏心在默认 `320 × 128`（`D = 20`、`Re = 100`）下稳定起振；尾窗受力按 `force_sample_stride = 5` 间隔采样估算系统总 `cd_mean` 与 `cl_rms`，联合奖励 `-(cd_mean + 2.0 * cl_rms)`。
 - **原因：** 先导 GPU 实测显示双小圆柱会显著拉高总阻力，而下游分离板能同步实现总减阻（`-13.9%`）与大幅抑振（`Cl_rms -58.0%`）且最优解在参数内部；间隔采样减少 5 倍 GPU 同步次数并覆盖完整涡脱落周期；C++ 动量交换统计系统总受力天然防止 RL 作弊。
 - **边界：** `cylinder_splitter_mask` 显式禁止分离板与主圆柱像素重叠及越出外边界安全边距；`WakeControlEnv` 与 `AirfoilOptEnv` 共享统一的独立所有权 `Dict({"flow", "params"})` 观测契约与 `float64` 参数边界裁剪。
+
+### ADR-013: Phase 5C-1 零外部依赖 DLPack 导出、Event 跨流同步与 GIL 安全释放
+- **决策：** `ISolver` 新增零 D2H 拷贝的原生设备视图 `density_device()` / `velocity_x_device()` / `velocity_y_device()`、`device_id()` 以及接收 `std::uintptr_t` 的 `sync_for_external_stream()`；`src/bindings/dlpack_bridge.hpp` 直接内联标准 DLPack v0 C ABI（零第三方头文件），通过 `DeviceFieldView` 暴露 `__dlpack__` / `__dlpack_device__`；CUDA 端使用预分配 `cudaEvent_t`（`cudaEventDisableTiming`）在非阻塞求解流与外部消费流（`1=legacy`、`2=per-thread`、`>2=cudaStream_t`）间建立纯 GPU 侧依赖；`DLManagedTensor::deleter` 必须先检查 `Py_IsInitialized()` 并获取 `py::gil_scoped_acquire` 再 `Py_DECREF(owner)`。
+- **原因：** 以纯 C++ 整型透传流句柄让 `src/bindings/` 继续严守零 `<cuda_runtime_api.h>` 红线；`cudaStreamNonBlocking` 不与默认流隐式同步，显式 Event 等待可在零主机停顿下彻底杜绝 PyTorch 读到未完成显存的竞态；PyTorch ATen 可能在无 GIL 线程或退出阶段销毁 Tensor，GIL 守卫可避免崩溃，同时保留未消费 `"dltensor"` PyCapsule 析构器防泄漏。
+- **边界：** 100% 保持既有 `density()` / `velocity_x()` / `velocity_y()` 只读 NumPy 视图不变；`DeviceFieldView` 为零拷贝视图（传 `copy=True` 或跨设备 `dl_device` 抛 `BufferError`，CUDA 下传 `stream=0` 或 `< -1` 按 DLPack 规范抛 `ValueError`），上层若需跨 `step()` 持久快照应显式 `.clone()` 或 `torch.stack()`。
