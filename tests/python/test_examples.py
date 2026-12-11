@@ -131,3 +131,79 @@ def test_wing3d_opt_demo_smoke(tmp_path: Path) -> None:
     assert base_m["cd"] > 0.0 and opt_m["cd"] > 0.0
     assert abs(base_m["cs"]) < 1e-3 and abs(opt_m["cs"]) < 1e-3
     assert gif_path.exists() and gif_path.stat().st_size > 0
+
+
+def test_cylinder_afc_demo_smoke(tmp_path: Path) -> None:
+    _ensure_examples_on_path()
+    import demo_cylinder_afc
+
+    bench, unc_m, ctl_m, gif_path = demo_cylinder_afc.run_demo(
+        backend="cpu",
+        seed=3,
+        out_dir=tmp_path,
+        n_iters=1,
+        pop_size=2,
+        elite_k=1,
+        grid=(80, 32, 8.0),
+        sponge=(8, 0.4),
+        warmup_steps=30,
+        bench_steps=30,
+        train_steps=3,
+        eval_steps=4,
+        n_substeps=10,
+        ramp_chunks=2,
+        capture_every=2,
+        eval_phases=(0,),
+        export_gif=True,
+    )
+    assert bench["cd_mean"] > 0.0 and unc_m["cd_mean"] > 0.0 and ctl_m["cd_mean"] > 0.0
+    assert gif_path is not None and gif_path.exists() and gif_path.stat().st_size > 0
+
+
+def test_train_and_benchmark_afc_smoke(tmp_path: Path) -> None:
+    pytest.importorskip("torch")
+    pytest.importorskip("stable_baselines3")
+    _ensure_examples_on_path()
+    import json
+
+    import benchmark_afc
+    import train_afc
+
+    tiny_cfg = dict(
+        backend="cpu",
+        device="cpu",
+        reynolds=60.0,
+        smagorinsky_cs=0.0,
+        total_timesteps=12,
+        eval_interval=6,
+        eval_phases=(0, 4),
+        grid=(80, 32, 8.0),
+        sponge=(8, 0.4),
+        warmup_steps=20,
+        n_substeps=10,
+        ramp_chunks=2,
+        max_steps=3,
+        verbose=0,
+    )
+    # Verify all three SB3 algorithms (PPO, SAC, TD3) and JSON output via train_afc.
+    for algo in ("ppo", "sac", "td3"):
+        res = train_afc.run_train_afc(algo=algo, seed=0, out_dir=tmp_path / algo, **tiny_cfg)
+        json_path = tmp_path / algo / f"{algo}_seed0.json"
+        assert json_path.exists()
+        loaded = json.loads(json_path.read_text(encoding="utf-8"))
+        assert loaded["algo"] == algo
+        assert len(loaded["learning_curve"]) >= 2
+        assert np.isfinite(res["eval_4phase"]["mean_return"])
+
+    # Verify multi-seed aggregation and PNG export via benchmark_afc.
+    fig_path = tmp_path / "afc_bench.png"
+    summary, saved_fig = benchmark_afc.run_benchmark(
+        algos=("ppo", "sac"),
+        seeds=(0, 1),
+        out_dir=tmp_path / "bench",
+        fig_path=fig_path,
+        include_cem=False,
+        **tiny_cfg,
+    )
+    assert set(summary["algorithms"].keys()) == {"ppo", "sac"}
+    assert saved_fig.exists() and saved_fig.stat().st_size > 0

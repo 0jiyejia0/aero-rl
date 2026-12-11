@@ -1,10 +1,51 @@
 # aero-rl
 
-> **Status:** **v0.2 Complete** — 2D D2Q9 + 3D D3Q19 CPU & Optional CUDA LBM (**4,289 MLUPS** 2D / **1,373 MLUPS** 3D on RTX 4070 Ti SUPER), zero-copy NumPy & 2D/3D DLPack GPU Tensor bindings (up to **14.3×** 2D / **24.4×** 3D faster observation export), three Gymnasium CFD-RL environments (`Wing3DOptEnv`, `WakeControlEnv`, `AirfoilOptEnv`), orthogonal 3D tri-view visualization, and end-to-end CEM / PPO demos are all live and verified.
+> **Status:** **v0.3.0 Complete** — 2D D2Q9 + 3D D3Q19 CPU & Optional CUDA LBM (**4,289 MLUPS** 2D / **1,373 MLUPS** 3D on RTX 4070 Ti SUPER) with register-only Smagorinsky LES, symmetric 2D/3D Ladd moving-wall/synthetic-jet BCs, quadratic sponge outlet, device-side Welford force aggregation, sub-millisecond VRAM D2D state snapshots, zero-copy NumPy & 2D/3D DLPack GPU Tensor bindings (up to **14.3×** 2D / **24.4×** 3D faster export), four Gymnasium CFD-RL environments (`CylinderAFCEnv`, `Wing3DOptEnv`, `WakeControlEnv`, `AirfoilOptEnv`), a multi-algorithm multi-seed deep RL benchmark suite (PPO / SAC / TD3), and high-$Re$ LES turbulent active flow control are all live and verified.
 
 A lightweight **C++23 / Python Computational Fluid Dynamics (CFD) environment for Reinforcement Learning**, built on the Lattice Boltzmann Method (LBM) and exposed as a standard [Gymnasium](https://gymnasium.farama.org/) interface.
 
-## Demo 1: 3D Finite-Span Wing Optimization & Wingtip Vortices (`Wing3DOptEnv`)
+## Demo 1: Closed-Loop Active Flow Control with Synthetic Jets (`CylinderAFCEnv`, `Re = 100`)
+
+![2D Cylinder Closed-Loop Synthetic-Jet Active Flow Control](docs/assets/cylinder_afc.gif)
+
+### Uncontrolled Benchmark & Multi-Phase Closed-Loop Verification (`320 × 128`, `D = 20`, `Re = 100`, `sponge=(32, 0.5)`)
+
+Uncontrolled zero-padded FFT benchmark (`8,000` LBM steps): **$St = 0.1914$** ($T = 1306.1$ steps, blockage $D/H = 15.6\%$), $C_{d,\text{mean}} = 1.7569$, $C_{l,\text{rms}} = 0.3644$. A 13-parameter zero-bias antisymmetric probe-feedback policy $a_t = \tanh(\mathbf{w}^\top \phi(o_t))$ trained in **51.5 s** on RTX 4070 Ti SUPER CUDA (using **0.05 ms** VRAM D2D snapshot resets, zero PyTorch) generalizes across all 4 quadrants of the vortex-shedding cycle:
+
+| Initial Phase Offset | Uncontrolled $C_d \to$ Controlled $C_d$ | Drag Change | Uncontrolled $C_{l,\text{rms}} \to$ Controlled $C_{l,\text{rms}}$ | Lift RMS Change |
+|---|---:|---:|---:|---:|
+| **`+0` steps (train phase)** | `1.7678` $\to$ **`1.5853`** | **`-10.32%`** | `0.3491` $\to$ **`0.1116`** | **`-68.02%`** |
+| **`+300` steps (unseen)** | `1.7714` $\to$ **`1.5960`** | **`-9.90%`** | `0.3403` $\to$ **`0.1427`** | **`-58.06%`** |
+| **`+600` steps (unseen)** | `1.7550` $\to$ **`1.5754`** | **`-10.23%`** | `0.3512` $\to$ **`0.1143`** | **`-67.46%`** |
+| **`+900` steps (unseen)** | `1.7739` $\to$ **`1.5963`** | **`-10.01%`** | `0.3448` $\to$ **`0.1358`** | **`-60.62%`** |
+
+*(Symmetric $\pm 90^\circ$ Ladd zero-net-mass-flux synthetic jets include exact momentum-exchange jet reaction thrust to prevent reward hacking; steady-state RMS actuation is only $|a|_{\text{rms}} = 0.189$, elongating the recirculation bubble and suppressing shedding.)*
+
+### Multi-Algorithm Multi-Seed Deep RL Benchmark (`examples/benchmark_afc.py`, `Re = 100`, 3 seeds × 12,000 env steps)
+
+![Multi-Algorithm Multi-Seed AFC Benchmark (PPO / SAC / TD3 vs CEM)](docs/assets/afc_benchmark_summary.png)
+
+All three deep RL algorithms train with `randomize_phase=True` (0.05 ms VRAM snapshot hot-resets across full shedding cycle) on raw 397-D dimensionless probe observations (`history_len=2`) and are evaluated deterministically across 4 evenly spaced shedding phases `(0, 325, 650, 975)` (RTX 4070 Ti SUPER CUDA):
+
+| Algorithm | 4-Phase Return | Drag Reduction (%) | Lift RMS Suppression (%) | Control Effort $\|a\|_{\text{rms}}$ | Wall Time (s) |
+|---|---:|---:|---:|---:|---:|
+| **PPO** (`MlpPolicy`, 128×128) | `+10.28 ± 0.40` | **`+10.15 ± 0.13`** | `+51.12 ± 4.33` | `0.311 ± 0.051` | **`77.5 ± 1.5`** |
+| **SAC** (`MlpPolicy`, 128×128) | **`+10.49 ± 0.10`** | `+9.06 ± 0.08` | `+57.63 ± 1.83` | **`0.151 ± 0.001`** | `161.6 ± 4.1` |
+| **TD3** (`MlpPolicy`, 128×128) | `+9.91 ± 0.19` | `+8.53 ± 0.18` | **`+58.03 ± 2.50`** | `0.180 ± 0.015` | `111.7 ± 1.4` |
+| **CEM (13-D Symmetry Prior, v0.3c)** | `+11.30` | `+10.20` | `+64.69` | `0.209` | `~48.0` |
+
+### High-$Re$ Smagorinsky LES Turbulent Active Flow Control (`Re = 800`, `smagorinsky_cs = 0.14`, SAC)
+
+![High-Re Smagorinsky LES Turbulent Cylinder Active Flow Control](docs/assets/cylinder_afc_les.gif)
+
+Without Smagorinsky LES (`smagorinsky_cs = 0`), `Re = 800` diverges at step `1,160`. With register-level LES (`smagorinsky_cs = 0.14`, `sponge=(32, 0.5)`, uncontrolled $St = 0.2402$, $T = 1041$ steps, $C_d = 2.260$, $C_{l,\text{rms}} = 1.029$), **SAC** trains for `14,000` steps in **197.3 s** with zero divergences and achieves strong 4-phase turbulent drag & lift suppression across `(0, 260, 520, 780)`:
+
+| Configuration (`Re = 800`, LES $C_s = 0.14$) | 4-Phase Return | 4-Phase Mean $C_d$ | Drag Change | 4-Phase Mean $C_{l,\text{rms}}$ | Lift RMS Change |
+|---|---:|---:|---:|---:|---:|
+| **Uncontrolled LES** | `-33.99` | `2.2596` | — | `1.0287` | — |
+| **SAC ZNMF AFC (`train_afc.py`, 14k steps)** | **`+8.35`** | **`1.6942`** | **`-25.03%`** | **`0.8497`** | **`-17.25%`** |
+
+## Demo 2: 3D Finite-Span Wing Optimization & Wingtip Vortices (`Wing3DOptEnv`)
 
 ![3D Finite-Span Wing Perspective Showcase (ParaView / PyVista)](docs/assets/wing3d_showcase_3d.gif)
 
@@ -22,7 +63,7 @@ A lightweight **C++23 / Python Computational Fluid Dynamics (CFD) environment fo
 
 *(Constant-area taper parameterization keeps $S_{\text{ref}} = b \cdot \bar{c}$ invariant to prevent area-shrinkage reward hacking; bottom-right YZ wake slice reveals the counter-rotating 3D wingtip vortex pair; runs end-to-end in ~23 s on RTX 4070 Ti SUPER CUDA.)*
 
-## Demo 2: High-Resolution 2D Kármán Vortex Street Suppression (`WakeControlEnv`, `Re = 100`)
+## Demo 3: High-Resolution 2D Kármán Vortex Street Suppression (`WakeControlEnv`, `Re = 100`)
 
 ![2D Cylinder Karman Vortex Street Suppression](docs/assets/wake_control.gif)
 
@@ -35,7 +76,7 @@ A lightweight **C++23 / Python Computational Fluid Dynamics (CFD) environment fo
 
 *(Total drag includes both the main cylinder and splitter plate via momentum exchange, preventing reward hacking; runs in ~57 s end-to-end on RTX 4070 Ti SUPER CUDA.)*
 
-## Demo 3: 2D NACA Airfoil Optimization (`AirfoilOptEnv`, `Re = 100`)
+## Demo 4: 2D NACA Airfoil Optimization (`AirfoilOptEnv`, `Re = 100`)
 
 ![2D Airfoil Vorticity Optimization](docs/assets/airfoil_optimization.gif)
 
@@ -106,11 +147,11 @@ obs_3d_gpu = torch.stack([
 
 ## Highlights
 
-- **Zero-Dependency C++23 2D & 3D LBM Core (`src/core/`):** Pure C++23 D2Q9 (`nz == 1`) and standalone D3Q19 (`nz >= 4`, zero dimension templates per ADR-006) solvers using SoA memory layout, pre-allocated double buffering (zero heap allocations in `step()`), unified TRT/BGK collision, Zou-He / Hecht-Harting inlet/outlet, half-way bounce-back, and `double` momentum-exchange forces `(fx, fy, fz)`.
-- **Pluggable CPU & Optional CUDA Backends:** Default build (`ENABLE_CUDA=OFF`) requires zero CUDA Toolkit/drivers. Enabling `-DENABLE_CUDA=ON` compiles both 2D (`src/core/cuda/`) and 3D (`src/core/cuda/d3q19/`) GPU backends with flat SoA device buffers, register-fused stream+macroscopic kernels, GPU `double` reductions, and pinned host lazy staging.
+- **Zero-Dependency C++23 2D & 3D LBM Core (`src/core/`):** Pure C++23 D2Q9 (`nz == 1`) and standalone D3Q19 (`nz >= 4`, zero dimension templates per ADR-006) solvers using SoA memory layout, pre-allocated double buffering (zero heap allocations in `step()`), unified TRT/BGK collision, register-only Smagorinsky LES (`smagorinsky_cs`), quadratic east sponge outlet (`sponge_width`, `sponge_strength`), sparse Ladd moving-wall / synthetic-jet BCs with momentum-exchange reaction force, Zou-He / Hecht-Harting inlet/outlet, device-side Welford `step_and_sample_forces()`, and lazy single-slot VRAM D2D state snapshots (`save_snapshot` / `restore_snapshot`).
+- **Pluggable CPU & Optional CUDA Backends:** Default build (`ENABLE_CUDA=OFF`) requires zero CUDA Toolkit/drivers. Enabling `-DENABLE_CUDA=ON` compiles both 2D (`src/core/cuda/d2q9/`) and 3D (`src/core/cuda/d3q19/`) GPU backends with flat SoA device buffers, zero-spill fused kernels, GPU `double` reductions, and pinned host lazy staging.
 - **Zero-Copy Python & 2D/3D DLPack GPU Interop (`src/bindings/`):** Minimal `pybind11` glue (`aero_rl._core`, includes ONLY `solver_interface.hpp`, zero CUDA headers) exposing host NumPy read-only views (`(ny, nx)` / `(nz, ny, nx)`) plus zero-external-dependency DLPack device views (`*_device()`, compatible with `torch.from_dlpack` and `np.from_dlpack`) using CUDA Event stream ordering and GIL-safe lifetime management.
-- **Parallel-Safe & Numerically Guarded:** Zero global mutable state (safe for `SubprocVecEnv` and per-instance CUDA streams), Release-safe divergence detection (`is_diverged()`), and lazy-imported rendering (`matplotlib`/`PIL` never loaded on `import aero_rl`).
-- **Three Ready-to-Run CFD-RL Environments & Baselines:** `Wing3DOptEnv` (3D finite-span wing optimization with compact 3-slice Gym observations + optional 3D DLPack `flow_gpu_tensor()` and orthogonal XY/XZ/YZ tri-view rendering), `WakeControlEnv` (high-res `320 × 128` Kármán vortex street suppression), and `AirfoilOptEnv` (2D NACA 4-digit optimization with CEM & SB3 PPO + custom lightweight CNN).
+- **Parallel-Safe & Numerically Guarded:** Zero global mutable state (safe for `SubprocVecEnv` and per-instance CUDA streams), Release-safe divergence detection (`is_diverged()`), and lazy-imported rendering (`matplotlib`/`PIL`/`torch` never loaded on `import aero_rl`).
+- **Four Ready-to-Run CFD-RL Environments & Baselines:** `CylinderAFCEnv` (Rabault-style closed-loop $\pm 90^\circ$ ZNMF synthetic-jet active flow control with `ProbeArray` / `full_field` observations, 0.05 ms VRAM snapshot hot-resets, and 2D DLPack `flow_gpu_tensor()`), `Wing3DOptEnv` (3D finite-span wing optimization with compact 3-slice observations + 3D DLPack `flow_gpu_tensor()` and orthogonal XY/XZ/YZ tri-view rendering), `WakeControlEnv` (high-res `320 × 128` passive splitter-plate wake suppression), and `AirfoilOptEnv` (2D NACA 4-digit optimization with CEM & SB3 PPO + custom lightweight CNN).
 
 ## Architecture
 
@@ -128,9 +169,10 @@ aero-rl/
 │   │       └── d3q19/            # CUDA 3D D3Q19 backend (SoA buffers, fused kernels, reductions)
 │   └── bindings/
 │       ├── dlpack_bridge.hpp     # Zero-external-dep DLPack C ABI & DeviceFieldView (zero CUDA headers)
+│       ├── wall_velocity_bridge.hpp # Sparse 1D index / (K,2)/(K,3) moving-wall validation bridge
 │       └── module.cpp            # Thin pybind11 zero-copy layer (depends ONLY on solver_interface.hpp)
-├── python/aero_rl/               # 2D & 3D envs (AirfoilOptEnv, WakeControlEnv, Wing3DOptEnv), geometry & tri-view render
-├── examples/                     # 3D wing CEM demo, Karman wake control, 2D airfoil CEM/PPO, 2D/3D MLUPS benchmark
+├── python/aero_rl/               # 2D & 3D envs (CylinderAFCEnv, AirfoilOptEnv, WakeControlEnv, Wing3DOptEnv), probes, geometry & render
+├── examples/                     # Closed-loop cylinder AFC, 3D wing CEM, Karman wake control, 2D airfoil CEM/PPO, MLUPS benchmarks
 ├── tests/                        # CTest (physics/conservation/CPU-CUDA parity) & Pytest (bindings, envs)
 └── docs/                         # Progress board, ADRs, and README visual assets
 ```
@@ -149,13 +191,18 @@ pip install --no-build-isolation -e ".[dev]" \
   -Ccmake.define.ENABLE_CUDA=ON \
   -Ccmake.define.CMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc
 
-# 2. Run zero-PyTorch demos (3D finite-span wing, 2D Karman wake suppression, 2D airfoil)
+# 2. Run zero-PyTorch demos (closed-loop cylinder AFC, 3D wing, 2D wake splitter, 2D airfoil)
+python examples/demo_cylinder_afc.py --backend auto --out-dir outputs/afc
 python examples/demo_wing3d_opt.py --backend auto --out-dir outputs/wing3d
 python examples/demo_wake_control.py --backend auto --out-dir outputs/wake
 python examples/demo_optimize_airfoil.py --objective lift_to_drag --out-dir outputs/demo
 
-# 3. (Optional) Install RL extras and run multi-process SB3 PPO with custom lightweight CNN
+# 3. (Optional) Install RL extras and run SB3 deep RL training / multi-seed AFC benchmarks
 pip install -e ".[rl]"   # Or install CPU/CUDA PyTorch wheel first for your hardware
+python examples/train_afc.py --algo sac --reynolds 100 --backend auto --out-dir outputs/afc_sac
+python examples/train_afc.py --algo sac --reynolds 800 --smagorinsky-cs 0.14 --warmup-steps 10000 \
+  --eval-phases 0 260 520 780 --total-timesteps 14000 --save-gif outputs/afc_les.gif
+python examples/benchmark_afc.py --algos ppo sac td3 --seeds 0 1 2 --total-timesteps 12000
 python examples/train_ppo.py --device auto --n-envs 4 --total-timesteps 2048 --out-dir outputs/ppo
 
 # 3b. (Optional) Install 3D perspective showcase extra (PyVista) and render orbiting 3D wing GIF
@@ -189,6 +236,10 @@ ruff check python/ tests/ examples/ && pytest tests/python/
 - [x] **Phase 5C-1 — Zero-Copy DLPack GPU Tensor Export:** Pure C ABI `dlpack_bridge.hpp` (`*_device()`, CUDA Event cross-stream sync, GIL-safe deleter), `torch.from_dlpack` GPU VRAM export (**14.3×** faster at `1024 × 512`), and `--device auto|cpu|cuda` PPO support
 - [x] **v0.2a — 3D D3Q19 Core Solver (CPU + CUDA + 3D DLPack):** Standalone `cpu/d3q19/` and `cuda/d3q19/` backends (`nz >= 4`, zero dimension templates), Hecht-Harting 3D Zou-He BCs, `~1e-6` CPU/CUDA parity, **1,373 MLUPS** (`144.5×` vs 1T CPU), and **24.4×** faster 4-channel `(4, nz, ny, nx)` DLPack GPU export
 - [x] **v0.2b — 3D Gymnasium Environment, Orthogonal Tri-View & ParaView 3D Showcase:** Standalone `geometry_3d.py` (`sphere_mask`, constant-area `wing3d_mask`), `render_3d.py` (XY/XZ/YZ tri-view), `Wing3DOptEnv` (compact 3-slice observations + 3D DLPack `flow_gpu_tensor()`), GPU CEM demo (`Cl/Cd = +0.660`, `Cs ~ 1e-7`), symmetric `src/core/{cpu,cuda}/{d2q9,d3q19}/` layout, and optional `[viz3d]` PyVista animated 3D flow-tracer showcase (`render_wing3d_showcase.py`)
+- [x] **v0.3a — Smagorinsky LES (2D+3D, CPU+CUDA) & Device-Side Force Aggregation:** Zero-extra-memory register-level Smagorinsky LES (`smagorinsky_cs`, rationalized TRT update, 0-byte spill on CUDA, stabilizes `Re=1600` 2D / `Re=800` 3D), zero-allocation `step_and_sample_forces()` / `ForceStats` with GPU Welford kernel (`2.00×` faster sampling), and project version sync to `0.3.0`
+- [x] **v0.3b — 2D+3D Moving Wall / Synthetic Jets, Sponge Outlet & VRAM Snapshots:** Symmetric Ladd moving-wall & momentum-exchange correction (`set_wall_velocity_cells`, verified on 2D/3D Couette, Magnus lift, and ZNMF conservation), quadratic east sponge layer (`sponge_width`, `sponge_strength`), and lazy single-slot VRAM D2D state snapshots (`0.05 ms` 2D / `0.31 ms` 3D restore)
+- [x] **v0.3c — Reusable Flow Probes & Closed-Loop Active Flow Control (`CylinderAFCEnv`):** Zero-copy dimensionless `ProbeArray` / `cylinder_wake_probes` / `ProbeHistoryBuffer`, `CylinderAFCEnv` ($\pm 90^\circ$ discrete ZNMF jets, ramped actuation, VRAM snapshot hot-resets, `probes`/`full_field` observations + 2D DLPack `flow_gpu_tensor()`), and zero-PyTorch closed-loop CEM demo (`St=0.1914`, `Cd -10.32%`, `Cl_rms -68.02%`, verified across 4 shedding phases)
+- [x] **v0.3d (`v0.3.0` Release) — Deep RL Multi-Algo Benchmark & High-$Re$ LES AFC Showcase:** Unified SB3 `ppo`/`sac`/`td3` trainer (`examples/train_afc.py`) and 3-algo × 3-seed benchmark suite (`examples/benchmark_afc.py`, `Re=100`: PPO `Cd -10.15%`, SAC return `+10.49` / `|a|=0.151`, TD3 `Cl_rms -58.03%`), plus end-to-end `Re=800` Smagorinsky LES (`Cs=0.14`) SAC turbulent AFC (`Cd -25.03%`, `Cl_rms -17.25%`, zero divergence) and publication-ready visuals (`afc_benchmark_summary.png`, `cylinder_afc_les.gif`)
 
 ## Documentation
 

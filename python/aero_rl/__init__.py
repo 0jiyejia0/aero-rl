@@ -12,6 +12,7 @@ from aero_rl._core import (
     available_backends,
     create_solver,
 )
+from aero_rl.cylinder_afc_env import CylinderAFCEnv
 from aero_rl.env import AirfoilOptEnv
 from aero_rl.geometry import (
     AirfoilParams,
@@ -21,7 +22,8 @@ from aero_rl.geometry import (
     naca4_mask,
 )
 from aero_rl.geometry_3d import Wing3DParams, sphere_mask, wing3d_mask
-from aero_rl.render import compute_vorticity, render_flow_frame, save_gif
+from aero_rl.probes import ProbeArray, ProbeHistoryBuffer, cylinder_wake_probes
+from aero_rl.render import compute_vorticity, render_afc_frame, render_flow_frame, save_gif
 from aero_rl.render_3d import (
     compute_slice_speed_xz,
     compute_slice_vorticity_xy,
@@ -39,11 +41,14 @@ __all__ = [
     "AirfoilParams",
     "BoundaryCondition",
     "CollisionModel",
+    "CylinderAFCEnv",
     "DeviceFieldView",
     "DeviceType",
     "ForceResult",
     "ForceStats",
     "ISolver",
+    "ProbeArray",
+    "ProbeHistoryBuffer",
     "SolverConfig",
     "SplitterParams",
     "WakeControlEnv",
@@ -58,9 +63,11 @@ __all__ = [
     "create_solver",
     "cylinder_mask",
     "cylinder_splitter_mask",
+    "cylinder_wake_probes",
     "naca4_mask",
     "render_3d_comparison_frame",
     "render_3d_triview_frame",
+    "render_afc_frame",
     "render_flow_frame",
     "save_gif",
     "sphere_mask",

@@ -1,0 +1,151 @@
+"""Unit tests for ProbeArray, cylinder_wake_probes, and ProbeHistoryBuffer."""
+
+import numpy as np
+import pytest
+
+from aero_rl import (
+    BoundaryCondition,
+    ProbeArray,
+    ProbeHistoryBuffer,
+    SolverConfig,
+    create_solver,
+    cylinder_mask,
+    cylinder_wake_probes,
+)
+
+
+def test_probe_array_validation_errors() -> None:
+    mask = np.zeros((16, 24), dtype=np.uint8)
+    mask[8, 10] = 1
+
+    with pytest.raises(ValueError, match="integer dtype"):
+        ProbeArray(np.array([[4.0, 5.0]]), nx=24, ny=16)
+
+    with pytest.raises(ValueError, match="non-empty"):
+        ProbeArray(np.empty((0, 2), dtype=np.int64), nx=24, ny=16)
+
+    with pytest.raises(ValueError, match="margin=0"):
+        ProbeArray([(16, 5)], nx=24, ny=16, fields=("pressure",))
+
+    with pytest.raises(ValueError, match="margin=1"):
+        ProbeArray([(0, 5)], nx=24, ny=16, fields=("vorticity",))
+
+    with pytest.raises(ValueError, match="solid obstacle"):
+        ProbeArray([(8, 10), (4, 5)], nx=24, ny=16, mask=mask)
+
+    with pytest.raises(ValueError, match="Duplicate"):
+        ProbeArray([(4, 5)], nx=24, ny=16, fields=("ux", "ux"))
+
+    with pytest.raises(ValueError, match="Unknown probe field"):
+        ProbeArray([(4, 5)], nx=24, ny=16, fields=("temperature",))  # type: ignore[arg-type]
+
+
+def test_probe_array_analytic_sampling_and_readonly_coords() -> None:
+    ny, nx = 20, 30
+    rho0 = 1.0
+    u_inlet = 0.08
+    char_length = 10.0
+
+    yy, xx = np.meshgrid(
+        np.arange(ny, dtype=np.float32), np.arange(nx, dtype=np.float32), indexing="ij"
+    )
+    # Linear velocity field: ux = 0.002 * y, uy = 0.005 * x => vorticity = duy/dx - dux/dy = 0.003.
+    rho = (rho0 + 0.001 * xx - 0.0005 * yy).astype(np.float32)
+    ux = (0.002 * yy).astype(np.float32)
+    uy = (0.005 * xx).astype(np.float32)
+
+    coords = [(5, 7), (12, 18), (8, 15)]
+    probes = ProbeArray(
+        coords=coords,
+        nx=nx,
+        ny=ny,
+        fields=("pressure", "ux", "uy", "vorticity"),
+        rho0=rho0,
+        u_inlet=u_inlet,
+        char_length=char_length,
+    )
+    assert probes.n_probes == 3
+    assert probes.n_channels == 4
+    assert probes.n_features == 12
+    assert not probes.coords.flags.writeable
+
+    vals = probes.sample(rho, ux, uy)
+    assert vals.dtype == np.float32
+    assert vals.shape == (12,)
+
+    q_inf = 0.5 * rho0 * u_inlet * u_inlet
+    for idx, (y, x) in enumerate(coords):
+        expected_p = ((rho[y, x] - rho0) / 3.0) / q_inf
+        expected_ux = ux[y, x] / u_inlet
+        expected_uy = uy[y, x] / u_inlet
+        expected_vort = 0.003 * (char_length / u_inlet)
+        assert vals[idx] == pytest.approx(expected_p, rel=1e-5, abs=1e-6)
+        assert vals[3 + idx] == pytest.approx(expected_ux, rel=1e-5, abs=1e-6)
+        assert vals[6 + idx] == pytest.approx(expected_uy, rel=1e-5, abs=1e-6)
+        assert vals[9 + idx] == pytest.approx(expected_vort, rel=1e-4, abs=1e-5)
+
+
+def test_probe_array_zero_copy_solver_sampling() -> None:
+    cfg = SolverConfig(
+        nx=48, ny=24, nu=0.02, u_inlet=0.06, rho0=1.0, boundary=BoundaryCondition.ChannelFreeSlip
+    )
+    solver = create_solver("cpu", cfg)
+    solver.step(10)
+
+    probes = ProbeArray([(6, 12), (18, 30)], nx=48, ny=24, u_inlet=0.06)
+    s1 = probes.sample_solver(solver)
+    s2 = probes.sample(solver.density(), solver.velocity_x(), solver.velocity_y())
+    np.testing.assert_array_equal(s1, s2)
+    assert np.all(np.isfinite(s1))
+
+
+def test_cylinder_wake_probes_mirror_symmetry_and_filtering() -> None:
+    nx, ny, diameter = 320, 128, 20.0
+    cx, cy = 0.20 * nx, 0.5 * (ny - 1)
+    sponge_width = 32
+    mask = cylinder_mask(nx, ny, cx, cy, 0.5 * diameter)
+    x_max = nx - sponge_width - 2
+
+    coords = cylinder_wake_probes(nx, ny, cx, cy, diameter, mask=mask, margin=1, x_max=x_max)
+    assert coords.ndim == 2 and coords.shape[1] == 2
+    assert coords.shape[0] == 66
+    assert coords.shape[0] % 2 == 0
+    # Every probe must be strictly inside active fluid region outside sponge and solid.
+    ys, xs = coords[:, 0], coords[:, 1]
+    assert np.all((ys >= 1) & (ys < ny - 1))
+    assert np.all((xs >= 1) & (xs <= x_max))
+    assert np.all(mask[ys, xs] == 0)
+
+    # Consecutive entries form exact top/bottom vertical mirror pairs around cy = 63.5.
+    top = coords[0::2]
+    bot = coords[1::2]
+    np.testing.assert_array_equal(top[:, 1], bot[:, 1])
+    np.testing.assert_array_equal(top[:, 0] + bot[:, 0], ny - 1)
+    assert np.all(top[:, 0] > bot[:, 0])
+
+
+def test_probe_history_buffer_tiling_order_and_ownership() -> None:
+    buf = ProbeHistoryBuffer(n_features=3, history_len=3)
+    with pytest.raises(RuntimeError, match="reset"):
+        buf.current()
+
+    f0 = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+    out0 = buf.reset(f0)
+    assert out0.dtype == np.float32
+    np.testing.assert_array_equal(out0, np.array([1, 2, 3, 1, 2, 3, 1, 2, 3], dtype=np.float32))
+
+    # Mutating returned array must not corrupt internal history buffer.
+    out0[:] = -999.0
+    np.testing.assert_array_equal(
+        buf.current(), np.array([1, 2, 3, 1, 2, 3, 1, 2, 3], dtype=np.float32)
+    )
+
+    f1 = np.array([4.0, 5.0, 6.0], dtype=np.float32)
+    f2 = np.array([7.0, 8.0, 9.0], dtype=np.float32)
+    out1 = buf.push(f1)
+    out2 = buf.push(f2)
+    np.testing.assert_array_equal(out1, np.array([1, 2, 3, 1, 2, 3, 4, 5, 6], dtype=np.float32))
+    np.testing.assert_array_equal(out2, np.array([1, 2, 3, 4, 5, 6, 7, 8, 9], dtype=np.float32))
+
+    with pytest.raises(ValueError, match="Expected frame shape"):
+        buf.push(np.zeros(4, dtype=np.float32))
