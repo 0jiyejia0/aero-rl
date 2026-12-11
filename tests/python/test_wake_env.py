@@ -138,10 +138,17 @@ def test_wake_env_divergence_terminates_safely() -> None:
 
 def test_uncontrolled_karman_vortex_shedding_onset() -> None:
     has_cuda = "cuda" in available_backends()
-    backend = "cuda" if has_cuda else "cpu"
-    nx, ny, d = (320, 128, 20.0) if has_cuda else (160, 64, 12.0)
-    warmup, sample = (10000, 2000) if has_cuda else (4500, 1200)
-    u_inlet, reynolds = 0.08, 100.0 if has_cuda else 120.0
+    u_inlet = 0.08
+    if has_cuda:
+        backend = "cuda"
+        nx, ny, d = 320, 128, 20.0
+        warmup, sample = 10000, 2000
+        reynolds = 100.0
+    else:
+        backend = "cpu"
+        nx, ny, d = 160, 64, 12.0
+        warmup, sample = 4500, 1200
+        reynolds = 120.0
 
     cfg = SolverConfig(
         nx=nx, ny=ny, nu=(u_inlet * d) / reynolds, u_inlet=u_inlet, rho0=1.0,

@@ -225,9 +225,9 @@ def cylinder_splitter_mask(
     # Transform grid coordinates into plate-local frame pivoted at its leading edge (x_le, cy).
     dx = x - (cx + radius + params.gap_ratio * diameter)
     dy = y - cy
-    cos_a, sin_a = float(np.cos(np.deg2rad(params.angle_deg))), float(
-        np.sin(np.deg2rad(params.angle_deg))
-    )
+    angle = np.deg2rad(params.angle_deg)
+    cos_a = float(np.cos(angle))
+    sin_a = float(np.sin(angle))
     xi = dx * cos_a + dy * sin_a
     eta = -dx * sin_a + dy * cos_a
 

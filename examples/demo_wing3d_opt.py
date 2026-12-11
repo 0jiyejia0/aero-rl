@@ -48,7 +48,8 @@ def _eval_episode(
     obs, _ = env.reset(seed=seed)
     rewards: list[float] = []
     info: dict[str, object] = {}
-    terminated, truncated = False, False
+    terminated = False
+    truncated = False
     while not (terminated or truncated):
         obs, reward, terminated, truncated, info = env.step(_tracking_action(obs, target))
         rewards.append(float(reward))
@@ -66,9 +67,12 @@ def run_cem_wing3d(
 ) -> tuple[Wing3DParams, float]:
     """Search optimal 4D 3D finite-span wing geometry via Cross-Entropy Method (CEM)."""
     rng = np.random.default_rng(seed)
-    low, high = env.observation_space["params"].low, env.observation_space["params"].high
-    mean, std = np.zeros(4, dtype=np.float64), np.full(4, 0.85, dtype=np.float64)
-    best_score, best_params = -np.inf, Wing3DParams()
+    low = env.observation_space["params"].low
+    high = env.observation_space["params"].high
+    mean = np.zeros(4, dtype=np.float64)
+    std = np.full(4, 0.85, dtype=np.float64)
+    best_score = -np.inf
+    best_params = Wing3DParams()
 
     for it in range(n_iters):
         candidates = (
@@ -98,8 +102,10 @@ def run_cem_wing3d(
 def run_random_wing3d(env: Wing3DOptEnv, n_evals: int, seed: int) -> tuple[Wing3DParams, float]:
     """Evaluate a uniform random 3D wing baseline with the same evaluation budget as CEM."""
     rng = np.random.default_rng(seed + 10_000)
-    low, high = env.observation_space["params"].low, env.observation_space["params"].high
-    best_score, best_params = -np.inf, Wing3DParams()
+    low = env.observation_space["params"].low
+    high = env.observation_space["params"].high
+    best_score = -np.inf
+    best_params = Wing3DParams()
     for idx in range(n_evals):
         target = _decode_target(rng.uniform(-1.0, 1.0, size=4), low, high)
         score, final_p = _eval_episode(env, target, seed=seed + idx)
@@ -110,16 +116,26 @@ def run_random_wing3d(env: Wing3DOptEnv, n_evals: int, seed: int) -> tuple[Wing3
 
 
 def evaluate_wing3d_cold_start(
-    backend: str, params: Wing3DParams,
+    backend: str,
+    params: Wing3DParams,
     grid: tuple[int, int, int, float, float],
-    u_inlet: float, reynolds: float,
-    warmup_steps: int, sample_steps: int, stride: int = 5,
+    u_inlet: float,
+    reynolds: float,
+    warmup_steps: int,
+    sample_steps: int,
+    stride: int = 5,
 ) -> tuple[ISolver, NDArray[np.uint8], dict[str, float]]:
     """Run independent cold-start 3D simulation and return steady metrics + solver."""
     nx, ny, nz, mean_chord, span = grid
     cfg = SolverConfig(
-        nx=nx, ny=ny, nz=nz, nu=(u_inlet * mean_chord) / reynolds, u_inlet=u_inlet, rho0=1.0,
-        collision=CollisionModel.TRT, trt_magic=0.25,
+        nx=nx,
+        ny=ny,
+        nz=nz,
+        nu=(u_inlet * mean_chord) / reynolds,
+        u_inlet=u_inlet,
+        rho0=1.0,
+        collision=CollisionModel.TRT,
+        trt_magic=0.25,
         boundary=BoundaryCondition.ChannelFreeSlip,
     )
     solver = create_solver(backend, cfg)
@@ -130,7 +146,9 @@ def evaluate_wing3d_cold_start(
 
     q_inf = 0.5 * (u_inlet**2) * area
     n_samples = max(1, sample_steps // stride)
-    fx_sum, fy_sum, fz_sum = 0.0, 0.0, 0.0
+    fx_sum = 0.0
+    fy_sum = 0.0
+    fz_sum = 0.0
     for _ in range(n_samples):
         solver.step(stride)
         f = solver.compute_forces()
@@ -141,22 +159,36 @@ def evaluate_wing3d_cold_start(
     cd = (fx_sum * inv_n) / q_inf
     cl = (fy_sum * inv_n) / q_inf
     cs = (fz_sum * inv_n) / q_inf
-    return solver, mask, {
-        "cd": cd, "cl": cl, "cs": cs, "lift_to_drag": cl / max(cd, 0.05), "area": area,
+    metrics = {
+        "cd": cd,
+        "cl": cl,
+        "cs": cs,
+        "lift_to_drag": cl / max(cd, 0.05),
+        "area": area,
     }
+    return solver, mask, metrics
 
 
 def _export_wing3d_gif(
-    s_base: ISolver, m_base: NDArray[np.uint8],
-    s_opt: ISolver, m_opt: NDArray[np.uint8],
-    base_m: dict[str, float], opt_m: dict[str, float],
-    best_p: Wing3DParams, x_wake: int,
-    gif_path: Path, n_frames: int, steps_per_frame: int,
+    s_base: ISolver,
+    m_base: NDArray[np.uint8],
+    s_opt: ISolver,
+    m_opt: NDArray[np.uint8],
+    base_m: dict[str, float],
+    opt_m: dict[str, float],
+    best_p: Wing3DParams,
+    x_wake: int,
+    gif_path: Path,
+    n_frames: int,
+    steps_per_frame: int,
 ) -> Path:
     # Anchor shared color scales to steady optimized state so GIF frames do not flicker.
-    ux_o, uy_o, uz_o = s_opt.velocity_x(), s_opt.velocity_y(), s_opt.velocity_z()
+    ux_o = s_opt.velocity_x()
+    uy_o = s_opt.velocity_y()
+    uz_o = s_opt.velocity_z()
     nz, ny, _ = ux_o.shape
-    zi, yi = nz // 2, ny // 2
+    zi = nz // 2
+    yi = ny // 2
     wz = compute_slice_vorticity_xy(ux_o, uy_o, m_opt, zi)
     spd = compute_slice_speed_xz(ux_o, uy_o, uz_o, m_opt, yi)
     wx = compute_slice_vorticity_yz(uy_o, uz_o, m_opt, x_wake)
@@ -168,10 +200,11 @@ def _export_wing3d_gif(
         max(float(np.percentile(cross_spd, 99.0)), 1e-3) * 14.0,
     )
 
+    base_cl = 0.0 if abs(base_m["cl"]) < 1e-4 else base_m["cl"]
     base_ld = 0.0 if abs(base_m["lift_to_drag"]) < 1e-4 else base_m["lift_to_drag"]
     top_lbl = (
         f"Baseline Straight Wing (NACA 0016, Re=80)  |  "
-        f"Cd={base_m['cd']:.3f},  Cl={0.0 if abs(base_m['cl']) < 1e-4 else base_m['cl']:+.3f},  "
+        f"Cd={base_m['cd']:.3f},  Cl={base_cl:+.3f},  "
         f"Cl/Cd={base_ld:+.2f}"
     )
     bot_lbl = (
@@ -206,14 +239,55 @@ def _print_summary(label: str, p: Wing3DParams, m: dict[str, float]) -> None:
     )
 
 
-def _verify_and_export(
-    resolved: str, best_cem: Wing3DParams, best_rnd: Wing3DParams,
-    grid: tuple[int, int, int, float, float], u_inlet: float, reynolds: float,
-    eval_steps: tuple[int, int], gif_spec: tuple[int, int], out_dir: str | Path,
-) -> tuple[dict[str, float], dict[str, float], Path]:
-    nx, _, _, mean_chord, _ = grid
+def run_demo(
+    backend: str = "auto",
+    seed: int = 42,
+    out_dir: str | Path = "docs/assets",
+    n_iters: int = 4,
+    pop_size: int = 12,
+    elite_k: int = 3,
+    grid: tuple[int, int, int, float, float] = (96, 48, 48, 18.0, 26.0),
+    u_inlet: float = 0.06,
+    reynolds: float = 80.0,
+    env_steps: tuple[int, int, int] = (350, 250, 100),
+    eval_steps: tuple[int, int] = (1600, 400),
+    gif_spec: tuple[int, int] = (24, 65),
+) -> tuple[dict[str, float], dict[str, float], Wing3DParams, Path]:
+    """Run CEM vs. Random 3D wing optimization, cold-start verification, and tri-view GIF export."""
+    t0 = time.perf_counter()
+    nx, ny, nz, mean_chord, span = grid
+    warmup, n_sub, avg_win = env_steps
     eval_warm, eval_samp = eval_steps
     n_frames, spf = gif_spec
+    if backend == "auto":
+        resolved = "cuda" if "cuda" in available_backends() else "cpu"
+    else:
+        resolved = backend
+    print(
+        f"Wing3DOptEnv demo on backend={resolved!r} "
+        f"({nx}x{ny}x{nz}, c={mean_chord}, b={span}, Re={reynolds})"
+    )
+
+    env = Wing3DOptEnv(
+        nx=nx,
+        ny=ny,
+        nz=nz,
+        mean_chord=mean_chord,
+        span=span,
+        u_inlet=u_inlet,
+        reynolds=reynolds,
+        backend=resolved,
+        warmup_steps=warmup,
+        n_substeps=n_sub,
+        force_avg_window=avg_win,
+        force_sample_stride=5,
+        max_steps=6,
+        randomize_init=False,
+    )
+    best_cem, _ = run_cem_wing3d(env, n_iters, pop_size, elite_k, seed)
+    best_rnd, _ = run_random_wing3d(env, n_iters * pop_size, seed)
+    env.close()
+
     base_p = Wing3DParams()
     s_base, m_base, base_m = evaluate_wing3d_cold_start(
         resolved, base_p, grid, u_inlet, reynolds, eval_warm, eval_samp
@@ -230,44 +304,17 @@ def _verify_and_export(
 
     x_wake = min(nx - 3, max(2, int(round(0.28 * nx + 1.5 * mean_chord))))
     gif_path = _export_wing3d_gif(
-        s_base, m_base, s_opt, m_opt, base_m, opt_m, best_cem, x_wake,
-        Path(out_dir) / "wing3d_optimization.gif", n_frames, spf,
-    )
-    return base_m, opt_m, gif_path
-
-
-def run_demo(
-    backend: str = "auto", seed: int = 42, out_dir: str | Path = "docs/assets",
-    n_iters: int = 4, pop_size: int = 12, elite_k: int = 3,
-    grid: tuple[int, int, int, float, float] = (96, 48, 48, 18.0, 26.0),
-    u_inlet: float = 0.06, reynolds: float = 80.0,
-    env_steps: tuple[int, int, int] = (350, 250, 100),
-    eval_steps: tuple[int, int] = (1600, 400), gif_spec: tuple[int, int] = (24, 65),
-) -> tuple[dict[str, float], dict[str, float], Wing3DParams, Path]:
-    """Run CEM vs. Random 3D wing optimization, cold-start verification, and tri-view GIF export."""
-    t0 = time.perf_counter()
-    nx, ny, nz, mean_chord, span = grid
-    warmup, n_sub, avg_win = env_steps
-    resolved = (
-        ("cuda" if "cuda" in available_backends() else "cpu") if backend == "auto" else backend
-    )
-    print(
-        f"Wing3DOptEnv demo on backend={resolved!r} "
-        f"({nx}x{ny}x{nz}, c={mean_chord}, b={span}, Re={reynolds})"
-    )
-
-    env = Wing3DOptEnv(
-        nx=nx, ny=ny, nz=nz, mean_chord=mean_chord, span=span,
-        u_inlet=u_inlet, reynolds=reynolds, backend=resolved,
-        warmup_steps=warmup, n_substeps=n_sub, force_avg_window=avg_win,
-        force_sample_stride=5, max_steps=6, randomize_init=False,
-    )
-    best_cem, _ = run_cem_wing3d(env, n_iters, pop_size, elite_k, seed)
-    best_rnd, _ = run_random_wing3d(env, n_iters * pop_size, seed)
-    env.close()
-
-    base_m, opt_m, gif_path = _verify_and_export(
-        resolved, best_cem, best_rnd, grid, u_inlet, reynolds, eval_steps, gif_spec, out_dir
+        s_base,
+        m_base,
+        s_opt,
+        m_opt,
+        base_m,
+        opt_m,
+        best_cem,
+        x_wake,
+        Path(out_dir) / "wing3d_optimization.gif",
+        n_frames,
+        spf,
     )
     print(f"Done in {time.perf_counter() - t0:.1f}s -> {gif_path}")
     return base_m, opt_m, best_cem, gif_path
@@ -290,7 +337,12 @@ def parse_args() -> argparse.Namespace:
 if __name__ == "__main__":
     a = parse_args()
     run_demo(
-        backend=a.backend, seed=a.seed, out_dir=a.out_dir, n_iters=a.iters,
-        pop_size=a.pop_size, elite_k=a.elite_k,
-        eval_steps=(a.eval_warmup, a.eval_sample), gif_spec=(a.gif_frames, 65),
+        backend=a.backend,
+        seed=a.seed,
+        out_dir=a.out_dir,
+        n_iters=a.iters,
+        pop_size=a.pop_size,
+        elite_k=a.elite_k,
+        eval_steps=(a.eval_warmup, a.eval_sample),
+        gif_spec=(a.gif_frames, 65),
     )

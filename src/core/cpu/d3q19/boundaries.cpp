@@ -6,37 +6,6 @@ namespace aero_rl::cpu::d3q19 {
 
 namespace {
 
-// Resolve out-of-bounds y/z lateral walls in channel modes (no-slip or half-way free-slip).
-Scalar pull_channel_lateral(
-    const CpuGrid3D& grid,
-    BoundaryCondition boundary,
-    std::ptrdiff_t sx,
-    std::ptrdiff_t y,
-    std::ptrdiff_t z,
-    std::ptrdiff_t sy,
-    std::ptrdiff_t sz,
-    std::size_t dst,
-    int i) noexcept {
-    if (boundary == BoundaryCondition::ChannelNoSlip) {
-        return grid.f_curr[kOpp[i]][dst];
-    }
-    // Half-way specular free-slip on y/z lateral faces and double reflection on y+z edges.
-    const auto nx = static_cast<std::ptrdiff_t>(grid.nx);
-    const auto ny = static_cast<std::ptrdiff_t>(grid.ny);
-    const auto nz = static_cast<std::ptrdiff_t>(grid.nz);
-    int pull_dir = i;
-    if (sy < 0 || sy >= ny) {
-        sy = y;
-        pull_dir = kFlipY[pull_dir];
-    }
-    if (sz < 0 || sz >= nz) {
-        sz = z;
-        pull_dir = kFlipZ[pull_dir];
-    }
-    const auto slip_src = static_cast<std::size_t>((sz * ny + sy) * nx + sx);
-    return (grid.mask[slip_src] != 0) ? grid.f_curr[kOpp[i]][dst] : grid.f_curr[pull_dir][slip_src];
-}
-
 // Pull one population arriving at fluid cell (x, y, z) along direction i from upstream neighbor.
 // Handles solid obstacles via half-way bounce-back and outer walls according to boundary mode.
 Scalar pull_population(
@@ -63,11 +32,28 @@ Scalar pull_population(
             return grid.f_curr[kOpp[i]][dst];
         }
     } else {
+        // Channel modes: West/East out-of-bounds entries are overwritten by Hecht-Harting BCs.
         if (sx < 0 || sx >= nx) {
-            return grid.f_curr[i][dst]; // Overwritten by Hecht-Harting West/East BCs
+            return grid.f_curr[i][dst];
         }
         if (sy < 0 || sy >= ny || sz < 0 || sz >= nz) {
-            return pull_channel_lateral(grid, boundary, sx, y, z, sy, sz, dst, i);
+            if (boundary == BoundaryCondition::ChannelNoSlip) {
+                return grid.f_curr[kOpp[i]][dst];
+            }
+            // Half-way specular free-slip on y/z lateral faces and double reflection on y+z edges.
+            int pull_dir = i;
+            if (sy < 0 || sy >= ny) {
+                sy = y;
+                pull_dir = kFlipY[pull_dir];
+            }
+            if (sz < 0 || sz >= nz) {
+                sz = z;
+                pull_dir = kFlipZ[pull_dir];
+            }
+            const auto slip_src = static_cast<std::size_t>((sz * ny + sy) * nx + sx);
+            return (grid.mask[slip_src] != 0)
+                       ? grid.f_curr[kOpp[i]][dst]
+                       : grid.f_curr[pull_dir][slip_src];
         }
     }
 

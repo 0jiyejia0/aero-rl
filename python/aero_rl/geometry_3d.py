@@ -120,8 +120,13 @@ def sphere_mask(
 
 
 def _validate_wing_inputs(
-    mean_chord: float, span: float, x_pivot: float, y_pivot: float,
-    z_center: float, thickness: float, sweep_deg: float,
+    mean_chord: float,
+    span: float,
+    x_pivot: float,
+    y_pivot: float,
+    z_center: float,
+    thickness: float,
+    sweep_deg: float,
 ) -> None:
     vals = (mean_chord, span, x_pivot, y_pivot, z_center, thickness, sweep_deg)
     if not all(np.isfinite(v) for v in vals):
@@ -137,16 +142,24 @@ def _validate_wing_inputs(
 
 
 def _eval_wing_stations(
-    nx: int, ny: int, chord_z: NDArray[np.float64], x_qc_z: NDArray[np.float64],
-    alpha_z: NDArray[np.float64], y_pivot: float, camber: float, thickness: float,
+    nx: int,
+    ny: int,
+    chord_z: NDArray[np.float64],
+    x_qc_z: NDArray[np.float64],
+    alpha_z: NDArray[np.float64],
+    y_pivot: float,
+    camber: float,
+    thickness: float,
 ) -> NDArray[np.bool_]:
-    cos_a, sin_a = np.cos(alpha_z)[:, None, None], np.sin(alpha_z)[:, None, None]
+    cos_a = np.cos(alpha_z)[:, None, None]
+    sin_a = np.sin(alpha_z)[:, None, None]
     x = np.arange(nx, dtype=np.float64)[None, None, :]
     y = np.arange(ny, dtype=np.float64)[None, :, None]
     dx = x - x_qc_z[:, None, None]
     dy = y - y_pivot
     c3 = chord_z[:, None, None]
 
+    # Inverse rotation mapping world (dx, dy) into wing-local chord coordinates (x_bar, y_bar).
     x_bar = (0.25 * c3 + dx * cos_a - dy * sin_a) / c3
     y_bar = (dx * sin_a + dy * cos_a) / c3
     y_c, y_t = _naca4_profile(np.clip(x_bar, 0.0, 1.0), camber, WING_CAMBER_POS, thickness)

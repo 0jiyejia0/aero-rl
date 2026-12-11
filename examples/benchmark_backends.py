@@ -37,7 +37,9 @@ def _format_grid(nx: int, ny: int, nz: int) -> str:
 def _make_obstacle_mask(nx: int, ny: int, nz: int) -> NDArray[np.uint8]:
     if nz == 1:
         return cylinder_mask(nx, ny, cx=0.25 * nx, cy=0.5 * (ny - 1), radius=max(3.0, 0.1 * ny))
-    cx, cy, cz = 0.25 * nx, 0.5 * (ny - 1), 0.5 * (nz - 1)
+    cx = 0.25 * nx
+    cy = 0.5 * (ny - 1)
+    cz = 0.5 * (nz - 1)
     radius = max(3.0, 0.12 * min(ny, nz))
     zz, yy, xx = np.ogrid[:nz, :ny, :nx]
     mask = ((xx - cx) ** 2 + (yy - cy) ** 2 + (zz - cz) ** 2) <= radius**2
@@ -166,9 +168,9 @@ def benchmark_export_latency(
 
     _time_export_ms(solver, 5, _export_via_host)
     _time_export_ms(solver, 5, _export_via_dlpack)
-    return _time_export_ms(solver, iters, _export_via_host), _time_export_ms(
-        solver, iters, _export_via_dlpack
-    )
+    ms_host = _time_export_ms(solver, iters, _export_via_host)
+    ms_dlpack = _time_export_ms(solver, iters, _export_via_dlpack)
+    return ms_host, ms_dlpack
 
 
 def _run_export_benchmark(
@@ -228,11 +230,18 @@ def _run_throughput_benchmark(
         nx, ny, nz = _parse_grid(spec, dim)
         cells = nx * ny * nz
         # Scale steps down on very large grids for CPU so the full table finishes promptly.
-        cpu_1t_steps = max(8, steps // 10) if cells >= 1_000_000 else (
-            max(20, steps // 4) if cells >= 400_000 else steps
-        )
-        cpu_omp_steps = max(20, steps // 3) if cells >= 1_000_000 else steps
-        cpu_1t_warmup = min(warmup, 5) if cells >= 1_000_000 else warmup
+        if cells >= 1_000_000:
+            cpu_1t_steps = max(8, steps // 10)
+            cpu_omp_steps = max(20, steps // 3)
+            cpu_1t_warmup = min(warmup, 5)
+        elif cells >= 400_000:
+            cpu_1t_steps = max(20, steps // 4)
+            cpu_omp_steps = steps
+            cpu_1t_warmup = warmup
+        else:
+            cpu_1t_steps = steps
+            cpu_omp_steps = steps
+            cpu_1t_warmup = warmup
         m_1t = benchmark_in_subprocess("cpu", nx, ny, nz, cpu_1t_warmup, cpu_1t_steps, 1)
         m_omp = benchmark_in_subprocess("cpu", nx, ny, nz, warmup, cpu_omp_steps, None)
         gpu_steps = max(steps, 600 if dim == 2 else 200)
@@ -243,8 +252,10 @@ def _run_throughput_benchmark(
 
 def main() -> None:
     args = parse_args()
-    warmup = args.warmup if args.warmup is not None else (20 if args.dim == 3 else 50)
-    steps = args.steps if args.steps is not None else (120 if args.dim == 3 else 400)
+    default_warmup = 20 if args.dim == 3 else 50
+    default_steps = 120 if args.dim == 3 else 400
+    warmup = default_warmup if args.warmup is None else args.warmup
+    steps = default_steps if args.steps is None else args.steps
     if args.single is not None:
         backend, grid_spec = args.single
         nx, ny, nz = _parse_grid(grid_spec)

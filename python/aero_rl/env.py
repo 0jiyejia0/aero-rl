@@ -88,23 +88,43 @@ class AirfoilOptEnv(gym.Env[dict[str, NDArray[np.float32]], NDArray[np.float32]]
     ) -> None:
         super().__init__()
         _validate_env_args(
-            chord, u_inlet, reynolds, objective,
-            warmup_steps, n_substeps, force_avg_window, max_steps, render_mode,
+            chord=chord,
+            u_inlet=u_inlet,
+            reynolds=reynolds,
+            objective=objective,
+            warmup_steps=warmup_steps,
+            n_substeps=n_substeps,
+            force_avg_window=force_avg_window,
+            max_steps=max_steps,
+            render_mode=render_mode,
         )
-        self._nx, self._ny = nx, ny
-        self._chord, self._u_inlet, self._rho0 = float(chord), float(u_inlet), 1.0
+        self._nx = nx
+        self._ny = ny
+        self._chord = float(chord)
+        self._u_inlet = float(u_inlet)
+        self._rho0 = 1.0
         self._objective: Objective = objective
-        self._warmup_steps, self._n_substeps = warmup_steps, n_substeps
-        self._force_avg_window, self._max_steps = force_avg_window, max_steps
-        self._reset_flow_on_step, self._randomize_init = reset_flow_on_step, randomize_init
-        self.render_mode, self._render_field = render_mode, render_field
+        self._warmup_steps = warmup_steps
+        self._n_substeps = n_substeps
+        self._force_avg_window = force_avg_window
+        self._max_steps = max_steps
+        self._reset_flow_on_step = reset_flow_on_step
+        self._randomize_init = randomize_init
+        self.render_mode = render_mode
+        self._render_field = render_field
 
         # Pivot at quarter-chord horizontally and exact vertical centerline for symmetry.
-        self._x_pivot, self._y_pivot = 0.30 * nx, 0.5 * (ny - 1)
+        self._x_pivot = 0.30 * nx
+        self._y_pivot = 0.5 * (ny - 1)
         nu = (self._u_inlet * self._chord) / float(reynolds)
         cfg = SolverConfig(
-            nx=nx, ny=ny, nu=nu, u_inlet=self._u_inlet, rho0=self._rho0,
-            collision=CollisionModel.TRT, trt_magic=0.25,
+            nx=nx,
+            ny=ny,
+            nu=nu,
+            u_inlet=self._u_inlet,
+            rho0=self._rho0,
+            collision=CollisionModel.TRT,
+            trt_magic=0.25,
             boundary=BoundaryCondition.ChannelFreeSlip,
         )
         self._solver = create_solver(backend, cfg)
@@ -220,7 +240,12 @@ class AirfoilOptEnv(gym.Env[dict[str, NDArray[np.float32]], NDArray[np.float32]]
         return {"flow": flow, "params": self._params_vec()}
 
     def _build_info(
-        self, fx: float, fy: float, cd: float, cl: float, diverged: bool
+        self,
+        fx: float,
+        fy: float,
+        cd: float,
+        cl: float,
+        diverged: bool,
     ) -> dict[str, Any]:
         return {
             "cd": float(cd),

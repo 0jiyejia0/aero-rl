@@ -75,24 +75,45 @@ class WakeControlEnv(gym.Env[dict[str, NDArray[np.float32]], NDArray[np.float32]
     ) -> None:
         super().__init__()
         _validate_wake_args(
-            diameter, u_inlet, reynolds, w_lift, warmup_steps,
-            n_substeps, force_avg_window, force_sample_stride, max_steps, render_mode,
+            diameter=diameter,
+            u_inlet=u_inlet,
+            reynolds=reynolds,
+            w_lift=w_lift,
+            warmup_steps=warmup_steps,
+            n_substeps=n_substeps,
+            force_avg_window=force_avg_window,
+            force_sample_stride=force_sample_stride,
+            max_steps=max_steps,
+            render_mode=render_mode,
         )
-        self._nx, self._ny = nx, ny
-        self._diameter, self._u_inlet, self._rho0 = float(diameter), float(u_inlet), 1.0
+        self._nx = nx
+        self._ny = ny
+        self._diameter = float(diameter)
+        self._u_inlet = float(u_inlet)
+        self._rho0 = 1.0
         self._w_lift = float(w_lift)
-        self._warmup_steps, self._n_substeps = warmup_steps, n_substeps
-        self._force_avg_window, self._force_sample_stride = force_avg_window, force_sample_stride
+        self._warmup_steps = warmup_steps
+        self._n_substeps = n_substeps
+        self._force_avg_window = force_avg_window
+        self._force_sample_stride = force_sample_stride
         self._max_steps = max_steps
-        self._reset_flow_on_step, self._randomize_init = reset_flow_on_step, randomize_init
-        self.render_mode, self._render_field = render_mode, render_field
+        self._reset_flow_on_step = reset_flow_on_step
+        self._randomize_init = randomize_init
+        self.render_mode = render_mode
+        self._render_field = render_field
 
         # Slight +0.5 vertical offset breaks exact symmetry to trigger clean Karman shedding.
-        self._cx, self._cy = 0.20 * nx, 0.5 * (ny - 1) + 0.5
+        self._cx = 0.20 * nx
+        self._cy = 0.5 * (ny - 1) + 0.5
+        nu = (self._u_inlet * self._diameter) / float(reynolds)
         cfg = SolverConfig(
-            nx=nx, ny=ny, nu=(self._u_inlet * self._diameter) / float(reynolds),
-            u_inlet=self._u_inlet, rho0=self._rho0,
-            collision=CollisionModel.TRT, trt_magic=0.25,
+            nx=nx,
+            ny=ny,
+            nu=nu,
+            u_inlet=self._u_inlet,
+            rho0=self._rho0,
+            collision=CollisionModel.TRT,
+            trt_magic=0.25,
             boundary=BoundaryCondition.ChannelFreeSlip,
         )
         self._solver = create_solver(backend, cfg)
@@ -161,21 +182,28 @@ class WakeControlEnv(gym.Env[dict[str, NDArray[np.float32]], NDArray[np.float32]
             if self._solver.is_diverged():
                 return 0.0, 0.0, 0.0
             force = self._solver.compute_forces()
-            fx_samples[idx], fy_samples[idx] = force.fx, force.fy
+            fx_samples[idx] = force.fx
+            fy_samples[idx] = force.fy
 
-        fx_mean, fy_mean = float(fx_samples.mean()), float(fy_samples.mean())
+        fx_mean = float(fx_samples.mean())
+        fy_mean = float(fy_samples.mean())
         fy_rms = float(np.sqrt(np.mean((fy_samples - fy_mean) ** 2)))
         return fx_mean, fy_mean, fy_rms
 
     def _compute_aero_and_reward(
-        self, fx_mean: float, fy_mean: float, fy_rms: float
+        self,
+        fx_mean: float,
+        fy_mean: float,
+        fy_rms: float,
     ) -> tuple[float, float, float, float, bool]:
         vals = (fx_mean, fy_mean, fy_rms)
         if self._solver.is_diverged() or not all(np.isfinite(v) for v in vals):
             return 0.0, 0.0, 0.0, _DIVERGENCE_PENALTY, True
 
         q_inf = 0.5 * self._rho0 * (self._u_inlet**2) * self._diameter
-        cd_mean, cl_mean, cl_rms = fx_mean / q_inf, fy_mean / q_inf, fy_rms / q_inf
+        cd_mean = fx_mean / q_inf
+        cl_mean = fy_mean / q_inf
+        cl_rms = fy_rms / q_inf
         if not (np.isfinite(cd_mean) and np.isfinite(cl_mean) and np.isfinite(cl_rms)):
             return 0.0, 0.0, 0.0, _DIVERGENCE_PENALTY, True
 
@@ -185,7 +213,9 @@ class WakeControlEnv(gym.Env[dict[str, NDArray[np.float32]], NDArray[np.float32]
 
     def _build_observation(self) -> dict[str, NDArray[np.float32]]:
         # Copy zero-copy C++ views directly into a newly owned array to prevent buffer aliasing.
-        rho, ux, uy = self._solver.density(), self._solver.velocity_x(), self._solver.velocity_y()
+        rho = self._solver.density()
+        ux = self._solver.velocity_x()
+        uy = self._solver.velocity_y()
         flow = np.empty((4, self._ny, self._nx), dtype=np.float32)
         inv_u = np.float32(1.0 / self._u_inlet)
         flow[0] = rho - np.float32(self._rho0)
@@ -198,7 +228,13 @@ class WakeControlEnv(gym.Env[dict[str, NDArray[np.float32]], NDArray[np.float32]
         return {"flow": flow, "params": self._params_vec()}
 
     def _build_info(
-        self, fx_m: float, fy_m: float, cd_m: float, cl_m: float, cl_rms: float, diverged: bool
+        self,
+        fx_m: float,
+        fy_m: float,
+        cd_m: float,
+        cl_m: float,
+        cl_rms: float,
+        diverged: bool,
     ) -> dict[str, Any]:
         return {
             "cd_mean": float(cd_m),
@@ -216,7 +252,10 @@ class WakeControlEnv(gym.Env[dict[str, NDArray[np.float32]], NDArray[np.float32]
         }
 
     def reset(
-        self, *, seed: int | None = None, options: dict[str, Any] | None = None
+        self,
+        *,
+        seed: int | None = None,
+        options: dict[str, Any] | None = None,
     ) -> tuple[dict[str, NDArray[np.float32]], dict[str, Any]]:
         super().reset(seed=seed)
         self._ep_step = 0
@@ -238,7 +277,8 @@ class WakeControlEnv(gym.Env[dict[str, NDArray[np.float32]], NDArray[np.float32]
         act = np.clip(act, -1.0, 1.0)
 
         # Clip updated parameters in float64 to avoid float32 rounding outside physical bounds.
-        p, d = self._params, _MAX_ACTION_DELTA
+        p = self._params
+        d = _MAX_ACTION_DELTA
         gap = float(np.clip(p.gap_ratio + float(act[0]) * d[0], MIN_SPLITTER_GAP, MAX_SPLITTER_GAP))
         length = float(
             np.clip(p.length_ratio + float(act[1]) * d[1], MIN_SPLITTER_LENGTH, MAX_SPLITTER_LENGTH)
@@ -264,6 +304,8 @@ class WakeControlEnv(gym.Env[dict[str, NDArray[np.float32]], NDArray[np.float32]
         if self._mask is None:
             raise RuntimeError("Environment must be reset() before calling render().")
         return render_flow_frame(
-            self._solver.velocity_x(), self._solver.velocity_y(), self._mask,
+            self._solver.velocity_x(),
+            self._solver.velocity_y(),
+            self._mask,
             field=self._render_field,
         )

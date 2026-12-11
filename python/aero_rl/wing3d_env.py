@@ -31,9 +31,17 @@ _MAX_ACTION_DELTA = np.array([0.02, 4.0, 3.0, 0.15], dtype=np.float64)
 
 
 def _validate_wing3d_args(
-    mean_chord: float, span: float, u_inlet: float, reynolds: float,
-    objective: str, warmup_steps: int, n_substeps: int,
-    force_avg_window: int, force_sample_stride: int, max_steps: int, render_mode: str | None,
+    mean_chord: float,
+    span: float,
+    u_inlet: float,
+    reynolds: float,
+    objective: str,
+    warmup_steps: int,
+    n_substeps: int,
+    force_avg_window: int,
+    force_sample_stride: int,
+    max_steps: int,
+    render_mode: str | None,
 ) -> None:
     if objective not in ("lift_to_drag", "drag"):
         raise ValueError(f"Unknown objective {objective!r}; expected 'lift_to_drag' or 'drag'.")
@@ -56,38 +64,72 @@ class Wing3DOptEnv(gym.Env[dict[str, NDArray[np.float32]], NDArray[np.float32]])
 
     def __init__(
         self,
-        nx: int = 96, ny: int = 48, nz: int = 48,
-        mean_chord: float = 18.0, span: float = 26.0,
-        u_inlet: float = 0.06, reynolds: float = 80.0,
-        objective: Objective3D = "lift_to_drag", backend: str = "cpu",
-        warmup_steps: int = 400, n_substeps: int = 250,
-        force_avg_window: int = 100, force_sample_stride: int = 5,
-        max_steps: int = 12, thickness: float = DEFAULT_WING_THICKNESS,
-        reset_flow_on_step: bool = False, randomize_init: bool = True,
+        nx: int = 96,
+        ny: int = 48,
+        nz: int = 48,
+        mean_chord: float = 18.0,
+        span: float = 26.0,
+        u_inlet: float = 0.06,
+        reynolds: float = 80.0,
+        objective: Objective3D = "lift_to_drag",
+        backend: str = "cpu",
+        warmup_steps: int = 400,
+        n_substeps: int = 250,
+        force_avg_window: int = 100,
+        force_sample_stride: int = 5,
+        max_steps: int = 12,
+        thickness: float = DEFAULT_WING_THICKNESS,
+        reset_flow_on_step: bool = False,
+        randomize_init: bool = True,
         render_mode: Literal["rgb_array"] | None = None,
     ) -> None:
         super().__init__()
         _validate_wing3d_args(
-            mean_chord, span, u_inlet, reynolds, objective, warmup_steps,
-            n_substeps, force_avg_window, force_sample_stride, max_steps, render_mode,
+            mean_chord=mean_chord,
+            span=span,
+            u_inlet=u_inlet,
+            reynolds=reynolds,
+            objective=objective,
+            warmup_steps=warmup_steps,
+            n_substeps=n_substeps,
+            force_avg_window=force_avg_window,
+            force_sample_stride=force_sample_stride,
+            max_steps=max_steps,
+            render_mode=render_mode,
         )
-        self._nx, self._ny, self._nz = nx, ny, nz
-        self._mean_chord, self._span = float(mean_chord), float(span)
-        self._u_inlet, self._rho0, self._thickness = float(u_inlet), 1.0, float(thickness)
+        self._nx = nx
+        self._ny = ny
+        self._nz = nz
+        self._mean_chord = float(mean_chord)
+        self._span = float(span)
+        self._u_inlet = float(u_inlet)
+        self._rho0 = 1.0
+        self._thickness = float(thickness)
         self._objective: Objective3D = objective
-        self._warmup_steps, self._n_substeps = warmup_steps, n_substeps
-        self._force_avg_window, self._force_sample_stride = force_avg_window, force_sample_stride
+        self._warmup_steps = warmup_steps
+        self._n_substeps = n_substeps
+        self._force_avg_window = force_avg_window
+        self._force_sample_stride = force_sample_stride
         self._max_steps = max_steps
-        self._reset_flow_on_step, self._randomize_init = reset_flow_on_step, randomize_init
+        self._reset_flow_on_step = reset_flow_on_step
+        self._randomize_init = randomize_init
         self.render_mode = render_mode
 
-        self._x_pivot, self._y_pivot = 0.28 * nx, 0.5 * (ny - 1)
-        self._z_mid, self._y_mid = nz // 2, ny // 2
+        self._x_pivot = 0.28 * nx
+        self._y_pivot = 0.5 * (ny - 1)
+        self._z_mid = nz // 2
+        self._y_mid = ny // 2
         self._x_wake = min(nx - 3, max(2, int(round(self._x_pivot + 1.5 * self._mean_chord))))
+        nu = (self._u_inlet * self._mean_chord) / float(reynolds)
         cfg = SolverConfig(
-            nx=nx, ny=ny, nz=nz, nu=(self._u_inlet * self._mean_chord) / float(reynolds),
-            u_inlet=self._u_inlet, rho0=self._rho0,
-            collision=CollisionModel.TRT, trt_magic=0.25,
+            nx=nx,
+            ny=ny,
+            nz=nz,
+            nu=nu,
+            u_inlet=self._u_inlet,
+            rho0=self._rho0,
+            collision=CollisionModel.TRT,
+            trt_magic=0.25,
             boundary=BoundaryCondition.ChannelFreeSlip,
         )
         self._solver = create_solver(backend, cfg)
@@ -121,8 +163,10 @@ class Wing3DOptEnv(gym.Env[dict[str, NDArray[np.float32]], NDArray[np.float32]])
             return Wing3DParams()
         rng = self.np_random
         return Wing3DParams(
-            m=float(rng.uniform(0.0, 0.04)), alpha_deg=float(rng.uniform(-6.0, 6.0)),
-            twist_deg=float(rng.uniform(-4.0, 4.0)), taper_ratio=float(rng.uniform(0.65, 1.0)),
+            m=float(rng.uniform(0.0, 0.04)),
+            alpha_deg=float(rng.uniform(-6.0, 6.0)),
+            twist_deg=float(rng.uniform(-4.0, 4.0)),
+            taper_ratio=float(rng.uniform(0.65, 1.0)),
         )
 
     def _params_vec(self) -> NDArray[np.float32]:
@@ -140,6 +184,7 @@ class Wing3DOptEnv(gym.Env[dict[str, NDArray[np.float32]], NDArray[np.float32]])
             self._solver.reset()
 
     def _advance_and_sample_forces(self, total_steps: int) -> tuple[float, float, float]:
+        # Settle initial transients before strided trailing-window averaging (limits GPU syncs).
         n_samples = self._force_avg_window // self._force_sample_stride
         settling = total_steps - n_samples * self._force_sample_stride
         if settling > 0:
@@ -147,29 +192,43 @@ class Wing3DOptEnv(gym.Env[dict[str, NDArray[np.float32]], NDArray[np.float32]])
         if self._solver.is_diverged():
             return 0.0, 0.0, 0.0
 
-        fx_sum, fy_sum, fz_sum = 0.0, 0.0, 0.0
+        fx_sum = 0.0
+        fy_sum = 0.0
+        fz_sum = 0.0
         for _ in range(n_samples):
             self._solver.step(self._force_sample_stride)
             if self._solver.is_diverged():
                 return 0.0, 0.0, 0.0
             f = self._solver.compute_forces()
-            fx_sum, fy_sum, fz_sum = fx_sum + f.fx, fy_sum + f.fy, fz_sum + f.fz
+            fx_sum += f.fx
+            fy_sum += f.fy
+            fz_sum += f.fz
+
         inv_n = 1.0 / float(n_samples)
         return fx_sum * inv_n, fy_sum * inv_n, fz_sum * inv_n
 
     def _compute_aero_and_reward(
-        self, fx: float, fy: float, fz: float
+        self,
+        fx: float,
+        fy: float,
+        fz: float,
     ) -> tuple[float, float, float, float, bool]:
         if self._solver.is_diverged() or not all(np.isfinite(v) for v in (fx, fy, fz)):
             return 0.0, 0.0, 0.0, _DIVERGENCE_PENALTY, True
 
         q_inf = 0.5 * self._rho0 * (self._u_inlet**2) * self._planform_area
-        cd, cl, cs = fx / q_inf, fy / q_inf, fz / q_inf
+        cd = fx / q_inf
+        cl = fy / q_inf
+        cs = fz / q_inf
         if not all(np.isfinite(v) for v in (cd, cl, cs)):
             return 0.0, 0.0, 0.0, _DIVERGENCE_PENALTY, True
 
-        raw = (cl / max(cd, _CD_FLOOR)) if self._objective == "lift_to_drag" else -cd
-        return cd, cl, cs, float(np.clip(raw, -_REWARD_CLIP, _REWARD_CLIP)), False
+        if self._objective == "lift_to_drag":
+            raw = cl / max(cd, _CD_FLOOR)
+        else:
+            raw = -cd
+        reward = float(np.clip(raw, -_REWARD_CLIP, _REWARD_CLIP))
+        return cd, cl, cs, reward, False
 
     def _pack_slice(self, arrays: tuple[NDArray[np.floating], ...]) -> NDArray[np.float32]:
         out = np.empty((len(arrays), *arrays[0].shape), dtype=np.float32)
@@ -183,22 +242,48 @@ class Wing3DOptEnv(gym.Env[dict[str, NDArray[np.float32]], NDArray[np.float32]])
     def _build_observation(self) -> dict[str, NDArray[np.float32]]:
         assert self._mask is not None
         rho = self._solver.density()
-        ux, uy, uz = self._solver.velocity_x(), self._solver.velocity_y(), self._solver.velocity_z()
-        inv_u, r0 = np.float32(1.0 / self._u_inlet), np.float32(self._rho0)
-        zm, ym, xw = self._z_mid, self._y_mid, self._x_wake
+        ux = self._solver.velocity_x()
+        uy = self._solver.velocity_y()
+        uz = self._solver.velocity_z()
+        inv_u = np.float32(1.0 / self._u_inlet)
+        r0 = np.float32(self._rho0)
+        zm = self._z_mid
+        ym = self._y_mid
+        xw = self._x_wake
 
         # Slice directly from zero-copy C++ views into small owned float32 buffers (no 3D copy).
         xy = self._pack_slice(
-            (rho[zm] - r0, ux[zm] * inv_u, uy[zm] * inv_u, uz[zm] * inv_u, self._mask[zm])
+            (
+                rho[zm] - r0,
+                ux[zm] * inv_u,
+                uy[zm] * inv_u,
+                uz[zm] * inv_u,
+                self._mask[zm],
+            )
         )
         xz = self._pack_slice(
-            (rho[:, ym] - r0, ux[:, ym] * inv_u, uy[:, ym] * inv_u,
-             uz[:, ym] * inv_u, self._mask[:, ym])
+            (
+                rho[:, ym] - r0,
+                ux[:, ym] * inv_u,
+                uy[:, ym] * inv_u,
+                uz[:, ym] * inv_u,
+                self._mask[:, ym],
+            )
         )
         yz = self._pack_slice(
-            (rho[:, :, xw] - r0, ux[:, :, xw] * inv_u, uy[:, :, xw] * inv_u, uz[:, :, xw] * inv_u)
+            (
+                rho[:, :, xw] - r0,
+                ux[:, :, xw] * inv_u,
+                uy[:, :, xw] * inv_u,
+                uz[:, :, xw] * inv_u,
+            )
         )
-        return {"xy_mid": xy, "xz_mid": xz, "yz_wake": yz, "params": self._params_vec()}
+        return {
+            "xy_mid": xy,
+            "xz_mid": xz,
+            "yz_wake": yz,
+            "params": self._params_vec(),
+        }
 
     def flow_gpu_tensor(self) -> Any:
         """Export full 3D (4, nz, ny, nx) flow tensor via zero-copy 3D DLPack (lazy torch import).
@@ -209,33 +294,48 @@ class Wing3DOptEnv(gym.Env[dict[str, NDArray[np.float32]], NDArray[np.float32]])
         import torch
 
         views = (
-            self._solver.density_device(), self._solver.velocity_x_device(),
-            self._solver.velocity_y_device(), self._solver.velocity_z_device(),
+            self._solver.density_device(),
+            self._solver.velocity_x_device(),
+            self._solver.velocity_y_device(),
+            self._solver.velocity_z_device(),
         )
         return torch.stack([torch.from_dlpack(v) for v in views], dim=0)
 
     def _build_info(
-        self, fx: float, fy: float, fz: float,
-        cd: float, cl: float, cs: float, diverged: bool,
+        self,
+        fx: float,
+        fy: float,
+        fz: float,
+        cd: float,
+        cl: float,
+        cs: float,
+        diverged: bool,
     ) -> dict[str, Any]:
         p = self._params
         return {
-            "cd": float(cd), "cl": float(cl), "cs": float(cs),
+            "cd": float(cd),
+            "cl": float(cl),
+            "cs": float(cs),
             "lift_to_drag": float(cl / max(cd, _CD_FLOOR)) if not diverged else 0.0,
             "planform_area": float(self._planform_area),
             "fx": 0.0 if diverged else float(fx),
             "fy": 0.0 if diverged else float(fy),
             "fz": 0.0 if diverged else float(fz),
             "params": {
-                "m": p.m, "alpha_deg": p.alpha_deg,
-                "twist_deg": p.twist_deg, "taper_ratio": p.taper_ratio,
+                "m": p.m,
+                "alpha_deg": p.alpha_deg,
+                "twist_deg": p.twist_deg,
+                "taper_ratio": p.taper_ratio,
             },
             "diverged": diverged,
             "step_count": int(self._solver.step_count()),
         }
 
     def reset(
-        self, *, seed: int | None = None, options: dict[str, Any] | None = None
+        self,
+        *,
+        seed: int | None = None,
+        options: dict[str, Any] | None = None,
     ) -> tuple[dict[str, NDArray[np.float32]], dict[str, Any]]:
         super().reset(seed=seed)
         self._ep_step = 0
@@ -257,7 +357,8 @@ class Wing3DOptEnv(gym.Env[dict[str, NDArray[np.float32]], NDArray[np.float32]])
         act = np.clip(act, -1.0, 1.0)
 
         # Clip physical parameters in float64 to avoid float32 boundary drift.
-        p, d = self._params, _MAX_ACTION_DELTA
+        p = self._params
+        d = _MAX_ACTION_DELTA
         self._params = Wing3DParams(
             m=float(np.clip(p.m + float(act[0]) * d[0], MIN_WING_CAMBER, MAX_WING_CAMBER)),
             alpha_deg=float(
@@ -277,10 +378,9 @@ class Wing3DOptEnv(gym.Env[dict[str, NDArray[np.float32]], NDArray[np.float32]])
         cd, cl, cs, reward, diverged = self._compute_aero_and_reward(fx, fy, fz)
         terminated = diverged
         truncated = (not terminated) and (self._ep_step >= self._max_steps)
-        return (
-            self._build_observation(), reward, terminated, truncated,
-            self._build_info(fx, fy, fz, cd, cl, cs, diverged),
-        )
+        obs = self._build_observation()
+        info = self._build_info(fx, fy, fz, cd, cl, cs, diverged)
+        return obs, reward, terminated, truncated, info
 
     def render(self) -> NDArray[np.uint8] | None:
         if self.render_mode is None:
@@ -288,6 +388,11 @@ class Wing3DOptEnv(gym.Env[dict[str, NDArray[np.float32]], NDArray[np.float32]])
         if self._mask is None:
             raise RuntimeError("Environment must be reset() before calling render().")
         return render_3d_triview_frame(
-            self._solver.velocity_x(), self._solver.velocity_y(), self._solver.velocity_z(),
-            self._mask, z_index=self._z_mid, y_index=self._y_mid, x_wake=self._x_wake,
+            self._solver.velocity_x(),
+            self._solver.velocity_y(),
+            self._solver.velocity_z(),
+            self._mask,
+            z_index=self._z_mid,
+            y_index=self._y_mid,
+            x_wake=self._x_wake,
         )

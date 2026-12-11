@@ -12,39 +12,6 @@ namespace aero_rl::cuda::d3q19 {
 
 namespace {
 
-__device__ inline Scalar pull_channel_lateral_3d(
-    const Scalar* f_curr,
-    const std::uint8_t* mask,
-    BoundaryCondition bc,
-    std::ptrdiff_t nx,
-    std::ptrdiff_t ny,
-    std::ptrdiff_t nz,
-    std::size_t n,
-    std::ptrdiff_t sx,
-    std::ptrdiff_t y,
-    std::ptrdiff_t z,
-    std::ptrdiff_t sy,
-    std::ptrdiff_t sz,
-    std::size_t dst,
-    int i) {
-    if (bc == BoundaryCondition::ChannelNoSlip) {
-        return f_curr[static_cast<std::size_t>(kOpp[i]) * n + dst];
-    }
-    int pull_dir = i;
-    if (sy < 0 || sy >= ny) {
-        sy = y;
-        pull_dir = kFlipY[pull_dir];
-    }
-    if (sz < 0 || sz >= nz) {
-        sz = z;
-        pull_dir = kFlipZ[pull_dir];
-    }
-    const auto slip_src = static_cast<std::size_t>((sz * ny + sy) * nx + sx);
-    return (mask[slip_src] != 0)
-               ? f_curr[static_cast<std::size_t>(kOpp[i]) * n + dst]
-               : f_curr[static_cast<std::size_t>(pull_dir) * n + slip_src];
-}
-
 __device__ inline Scalar pull_population_3d(
     const Scalar* f_curr,
     const std::uint8_t* mask,
@@ -71,12 +38,28 @@ __device__ inline Scalar pull_population_3d(
             return f_curr[static_cast<std::size_t>(kOpp[i]) * n + dst];
         }
     } else {
+        // Channel modes: West/East out-of-bounds entries are overwritten by Hecht-Harting BCs.
         if (sx < 0 || sx >= nx) {
             return f_curr[static_cast<std::size_t>(i) * n + dst];
         }
         if (sy < 0 || sy >= ny || sz < 0 || sz >= nz) {
-            return pull_channel_lateral_3d(
-                f_curr, mask, bc, nx, ny, nz, n, sx, y, z, sy, sz, dst, i);
+            if (bc == BoundaryCondition::ChannelNoSlip) {
+                return f_curr[static_cast<std::size_t>(kOpp[i]) * n + dst];
+            }
+            // Half-way specular free-slip on y/z lateral faces and double reflection on y+z edges.
+            int pull_dir = i;
+            if (sy < 0 || sy >= ny) {
+                sy = y;
+                pull_dir = kFlipY[pull_dir];
+            }
+            if (sz < 0 || sz >= nz) {
+                sz = z;
+                pull_dir = kFlipZ[pull_dir];
+            }
+            const auto slip_src = static_cast<std::size_t>((sz * ny + sy) * nx + sx);
+            return (mask[slip_src] != 0)
+                       ? f_curr[static_cast<std::size_t>(kOpp[i]) * n + dst]
+                       : f_curr[static_cast<std::size_t>(pull_dir) * n + slip_src];
         }
     }
 
@@ -149,43 +132,8 @@ __global__ void collide_3d_kernel(
     }
 }
 
-// Stream opposite pairs and accumulate moments in registers (no f_local[19] spill).
-// Groups face/edge sums before adding f0 to match CPU and avoid float32 upward sum bias.
-__device__ inline void stream_pairs_3d(
-    const Scalar* f_curr, Scalar* f_next, const std::uint8_t* mask, BoundaryCondition bc,
-    std::ptrdiff_t nx, std::ptrdiff_t ny, std::ptrdiff_t nz, std::size_t n,
-    std::ptrdiff_t x, std::ptrdiff_t y, std::ptrdiff_t z, std::size_t idx,
-    Scalar& rho_out, Scalar& jx_out, Scalar& jy_out, Scalar& jz_out) {
-    const Scalar f0 = f_curr[idx];
-    f_next[idx] = f0;
-    Scalar rho_face = 0.0f;
-    Scalar rho_edge = 0.0f;
-    Scalar jx = 0.0f;
-    Scalar jy = 0.0f;
-    Scalar jz = 0.0f;
-
-    #pragma unroll
-    for (int i = 1; i < kQ; i += 2) {
-        const Scalar fi = pull_population_3d(f_curr, mask, bc, nx, ny, nz, n, x, y, z, idx, i);
-        const Scalar fo = pull_population_3d(f_curr, mask, bc, nx, ny, nz, n, x, y, z, idx, i + 1);
-        f_next[static_cast<std::size_t>(i) * n + idx] = fi;
-        f_next[static_cast<std::size_t>(i + 1) * n + idx] = fo;
-        if (i < 7) {
-            rho_face += fi + fo;
-        } else {
-            rho_edge += fi + fo;
-        }
-        const Scalar diff = fi - fo;
-        jx += static_cast<Scalar>(kCx[i]) * diff;
-        jy += static_cast<Scalar>(kCy[i]) * diff;
-        jz += static_cast<Scalar>(kCz[i]) * diff;
-    }
-    rho_out = f0 + (rho_face + rho_edge);
-    jx_out = jx;
-    jy_out = jy;
-    jz_out = jz;
-}
-
+// Fused pull-streaming + register-level moment accumulation (avoids f_local[19] register spill).
+// Groups same-magnitude face/edge sums before adding f0 to match CPU and eliminate float32 bias.
 __global__ void stream_and_macro_3d_kernel(
     const Scalar* f_curr, Scalar* f_next,
     Scalar* rho_arr, Scalar* ux_arr, Scalar* uy_arr, Scalar* uz_arr,
@@ -213,13 +161,41 @@ __global__ void stream_and_macro_3d_kernel(
     const auto ny_s = static_cast<std::ptrdiff_t>(ny);
     const auto nz_s = static_cast<std::ptrdiff_t>(nz);
 
-    Scalar rho = 0.0f, jx = 0.0f, jy = 0.0f, jz = 0.0f;
-    stream_pairs_3d(f_curr, f_next, mask, bc, nx_s, ny_s, nz_s, n, x, y, z, idx, rho, jx, jy, jz);
+    const Scalar f0 = f_curr[idx];
+    f_next[idx] = f0;
 
+    Scalar rho_face = 0.0f;
+    Scalar rho_edge = 0.0f;
+    Scalar jx = 0.0f;
+    Scalar jy = 0.0f;
+    Scalar jz = 0.0f;
+
+    #pragma unroll
+    for (int i = 1; i < kQ; i += 2) {
+        const Scalar fi = pull_population_3d(
+            f_curr, mask, bc, nx_s, ny_s, nz_s, n, x, y, z, idx, i);
+        const Scalar fo = pull_population_3d(
+            f_curr, mask, bc, nx_s, ny_s, nz_s, n, x, y, z, idx, i + 1);
+        f_next[static_cast<std::size_t>(i) * n + idx] = fi;
+        f_next[static_cast<std::size_t>(i + 1) * n + idx] = fo;
+
+        if (i < 7) {
+            rho_face += fi + fo;
+        } else {
+            rho_edge += fi + fo;
+        }
+        const Scalar diff = fi - fo;
+        jx += static_cast<Scalar>(kCx[i]) * diff;
+        jy += static_cast<Scalar>(kCy[i]) * diff;
+        jz += static_cast<Scalar>(kCz[i]) * diff;
+    }
+
+    // Channel inlet/outlet faces update macro fields after Hecht-Harting reconstructs incoming f_i.
     const bool is_channel_io =
         (bc == BoundaryCondition::ChannelFreeSlip || bc == BoundaryCondition::ChannelNoSlip) &&
         (x == 0 || x == nx_s - 1);
     if (!is_channel_io) {
+        const Scalar rho = f0 + (rho_face + rho_edge);
         finalize_cell_macro_3d(rho, jx, jy, jz, rho_arr, ux_arr, uy_arr, uz_arr, d_diverged, idx);
     }
 }

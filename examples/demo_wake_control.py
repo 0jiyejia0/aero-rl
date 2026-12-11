@@ -46,7 +46,8 @@ def _eval_episode(
     obs, _ = env.reset(seed=seed)
     rewards: list[float] = []
     info: dict[str, object] = {}
-    terminated, truncated = False, False
+    terminated = False
+    truncated = False
     while not (terminated or truncated):
         obs, reward, terminated, truncated, info = env.step(_tracking_action(obs, target))
         rewards.append(float(reward))
@@ -64,9 +65,12 @@ def run_cem_wake(
 ) -> tuple[SplitterParams, float]:
     """Search optimal 3D splitter plate configuration using Cross-Entropy Method (CEM)."""
     rng = np.random.default_rng(seed)
-    low, high = env.observation_space["params"].low, env.observation_space["params"].high
-    mean, std = np.zeros(3, dtype=np.float64), np.full(3, 0.85, dtype=np.float64)
-    best_score, best_params = -np.inf, SplitterParams()
+    low = env.observation_space["params"].low
+    high = env.observation_space["params"].high
+    mean = np.zeros(3, dtype=np.float64)
+    std = np.full(3, 0.85, dtype=np.float64)
+    best_score = -np.inf
+    best_params = SplitterParams()
 
     for it in range(n_iters):
         # Uniform exploration on iter 0 covers all 8 octants before Gaussian CEM refinement.
@@ -108,18 +112,31 @@ def run_random_wake(env: WakeControlEnv, n_evals: int, seed: int) -> float:
 
 
 def evaluate_wake_cold_start(
-    backend: str, params: SplitterParams | None,
-    nx: int, ny: int, diameter: float, u_inlet: float, reynolds: float,
-    warmup_steps: int, sample_steps: int, stride: int,
+    backend: str,
+    params: SplitterParams | None,
+    nx: int,
+    ny: int,
+    diameter: float,
+    u_inlet: float,
+    reynolds: float,
+    warmup_steps: int,
+    sample_steps: int,
+    stride: int,
 ) -> tuple[ISolver, NDArray[np.uint8], dict[str, float]]:
     """Run independent cold-start long simulation and return solver ready for GIF rollout."""
     cfg = SolverConfig(
-        nx=nx, ny=ny, nu=(u_inlet * diameter) / reynolds, u_inlet=u_inlet, rho0=1.0,
-        collision=CollisionModel.TRT, trt_magic=0.25,
+        nx=nx,
+        ny=ny,
+        nu=(u_inlet * diameter) / reynolds,
+        u_inlet=u_inlet,
+        rho0=1.0,
+        collision=CollisionModel.TRT,
+        trt_magic=0.25,
         boundary=BoundaryCondition.ChannelFreeSlip,
     )
     solver = create_solver(backend, cfg)
-    cx, cy = 0.20 * nx, 0.5 * (ny - 1) + 0.5
+    cx = 0.20 * nx
+    cy = 0.5 * (ny - 1) + 0.5
     mask = (
         cylinder_mask(nx, ny, cx, cy, 0.5 * diameter)
         if params is None
@@ -131,21 +148,29 @@ def evaluate_wake_cold_start(
 
     q_inf = 0.5 * (u_inlet**2) * diameter
     n_samples = max(1, sample_steps // stride)
-    cds, cls = np.empty(n_samples, dtype=np.float64), np.empty(n_samples, dtype=np.float64)
+    cds = np.empty(n_samples, dtype=np.float64)
+    cls = np.empty(n_samples, dtype=np.float64)
     for idx in range(n_samples):
         solver.step(stride)
         f = solver.compute_forces()
-        cds[idx], cls[idx] = f.fx / q_inf, f.fy / q_inf
+        cds[idx] = f.fx / q_inf
+        cls[idx] = f.fy / q_inf
 
-    cd_mean, cl_mean = float(cds.mean()), float(cls.mean())
+    cd_mean = float(cds.mean())
+    cl_mean = float(cls.mean())
     cl_rms = float(np.sqrt(np.mean((cls - cl_mean) ** 2)))
     return solver, mask, {"cd_mean": cd_mean, "cl_mean": cl_mean, "cl_rms": cl_rms}
 
 
 def _render_pair_frame(
-    s_base: ISolver, m_base: NDArray[np.uint8],
-    s_ctrl: ISolver, m_ctrl: NDArray[np.uint8],
-    top_title: str, bot_title: str, vmax: float, dpi: int = 68,
+    s_base: ISolver,
+    m_base: NDArray[np.uint8],
+    s_ctrl: ISolver,
+    m_ctrl: NDArray[np.uint8],
+    top_title: str,
+    bot_title: str,
+    vmax: float,
+    dpi: int = 68,
 ) -> NDArray[np.uint8]:
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
@@ -174,10 +199,16 @@ def _render_pair_frame(
 
 
 def _export_comparison_gif(
-    s_base: ISolver, m_base: NDArray[np.uint8],
-    s_ctrl: ISolver, m_ctrl: NDArray[np.uint8],
-    base_m: dict[str, float], ctrl_m: dict[str, float],
-    best_p: SplitterParams, gif_path: Path, n_frames: int, steps_per_frame: int,
+    s_base: ISolver,
+    m_base: NDArray[np.uint8],
+    s_ctrl: ISolver,
+    m_ctrl: NDArray[np.uint8],
+    base_m: dict[str, float],
+    ctrl_m: dict[str, float],
+    best_p: SplitterParams,
+    gif_path: Path,
+    n_frames: int,
+    steps_per_frame: int,
 ) -> Path:
     v0 = compute_vorticity(s_base.velocity_x(), s_base.velocity_y(), m_base)
     vmax = max(float(np.percentile(np.abs(v0), 99.2)), 1e-4)
@@ -234,15 +265,25 @@ def run_demo(
     warmup, n_sub, avg_win = env_steps
     eval_warm, eval_samp = eval_steps
     n_frames, spf = gif_spec
-    resolved = (
-        ("cuda" if "cuda" in available_backends() else "cpu") if backend == "auto" else backend
-    )
+    if backend == "auto":
+        resolved = "cuda" if "cuda" in available_backends() else "cpu"
+    else:
+        resolved = backend
     print(f"WakeControlEnv demo on backend={resolved!r} ({nx}x{ny}, D={diameter}, Re={reynolds})")
 
     env = WakeControlEnv(
-        nx=nx, ny=ny, diameter=diameter, u_inlet=u_inlet, reynolds=reynolds, backend=resolved,
-        warmup_steps=warmup, n_substeps=n_sub, force_avg_window=avg_win,
-        force_sample_stride=5, max_steps=6, randomize_init=False,
+        nx=nx,
+        ny=ny,
+        diameter=diameter,
+        u_inlet=u_inlet,
+        reynolds=reynolds,
+        backend=resolved,
+        warmup_steps=warmup,
+        n_substeps=n_sub,
+        force_avg_window=avg_win,
+        force_sample_stride=5,
+        max_steps=6,
+        randomize_init=False,
     )
     best_params, _ = run_cem_wake(env, n_iters, pop_size, elite_k, seed)
     run_random_wake(env, n_iters * pop_size, seed)
@@ -280,7 +321,12 @@ def parse_args() -> argparse.Namespace:
 if __name__ == "__main__":
     a = parse_args()
     run_demo(
-        backend=a.backend, seed=a.seed, out_dir=a.out_dir, n_iters=a.iters,
-        pop_size=a.pop_size, elite_k=a.elite_k,
-        eval_steps=(a.eval_warmup, a.eval_sample), gif_spec=(a.gif_frames, 85),
+        backend=a.backend,
+        seed=a.seed,
+        out_dir=a.out_dir,
+        n_iters=a.iters,
+        pop_size=a.pop_size,
+        elite_k=a.elite_k,
+        eval_steps=(a.eval_warmup, a.eval_sample),
+        gif_spec=(a.gif_frames, 85),
     )
