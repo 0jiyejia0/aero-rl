@@ -207,3 +207,33 @@ def test_train_and_benchmark_afc_smoke(tmp_path: Path) -> None:
     )
     assert set(summary["algorithms"].keys()) == {"ppo", "sac"}
     assert saved_fig.exists() and saved_fig.stat().st_size > 0
+
+
+def test_sphere3d_afc_demo_smoke(tmp_path: Path) -> None:
+    _ensure_examples_on_path()
+    import demo_sphere3d_afc
+
+    bench, unc_m, ctl_m, gif_path = demo_sphere3d_afc.run_demo(
+        backend="cpu",
+        seed=3,
+        out_dir=tmp_path,
+        n_iters=1,
+        pop_size=2,
+        elite_k=1,
+        grid=(48, 24, 24, 6.0),
+        reynolds=40.0,
+        smagorinsky_cs=0.14,
+        sponge=(6, 0.4),
+        warmup_steps=15,
+        bench_steps=20,
+        train_steps=2,
+        eval_steps=3,
+        n_substeps=10,
+        ramp_chunks=2,
+        capture_every=2,
+        eval_phases=(0,),
+        export_gif=True,
+        use_pyvista=False,
+    )
+    assert bench["cd_mean"] > 0.0 and unc_m["cd_mean"] > 0.0 and ctl_m["cd_mean"] > 0.0
+    assert gif_path is not None and gif_path.exists() and gif_path.stat().st_size > 0

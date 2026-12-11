@@ -23,6 +23,7 @@ from aero_rl.geometry import (
 )
 from aero_rl.geometry_3d import Wing3DParams, sphere_mask, wing3d_mask
 from aero_rl.probes import ProbeArray, ProbeHistoryBuffer, cylinder_wake_probes
+from aero_rl.probes_3d import ProbeArray3D, sphere_wake_probes
 from aero_rl.render import compute_vorticity, render_afc_frame, render_flow_frame, save_gif
 from aero_rl.render_3d import (
     compute_slice_speed_xz,
@@ -31,10 +32,11 @@ from aero_rl.render_3d import (
     render_3d_comparison_frame,
     render_3d_triview_frame,
 )
+from aero_rl.sphere3d_afc_env import Sphere3DAFCEnv
 from aero_rl.wake_env import WakeControlEnv
 from aero_rl.wing3d_env import Wing3DOptEnv
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 __all__ = [
     "AirfoilOptEnv",
@@ -48,8 +50,10 @@ __all__ = [
     "ForceStats",
     "ISolver",
     "ProbeArray",
+    "ProbeArray3D",
     "ProbeHistoryBuffer",
     "SolverConfig",
+    "Sphere3DAFCEnv",
     "SplitterParams",
     "WakeControlEnv",
     "Wing3DOptEnv",
@@ -71,5 +75,6 @@ __all__ = [
     "render_flow_frame",
     "save_gif",
     "sphere_mask",
+    "sphere_wake_probes",
     "wing3d_mask",
 ]

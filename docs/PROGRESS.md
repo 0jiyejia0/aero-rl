@@ -4,7 +4,7 @@
 
 ## 1. Current Phase
 
-- **阶段：** **v0.3.0 封版完成（v0.3a–v0.3d 全线达标）**——在 2D/3D Smagorinsky LES、对称 Ladd 动壁面/合成射流、海绵出口、设备端 Welford 聚合、亚毫秒 VRAM 快照、`ProbeArray` 与 `CylinderAFCEnv` 基础之上，完成多算法（SB3 PPO / SAC / TD3）多种子科研基准套件与高雷诺数 Smagorinsky LES（$Re=800, C_s=0.14$）端到端深 RL 湍流主动流控实测展示。
+- **阶段：** **v0.3.1 完成（2D/3D × 被动外形/主动流控五大环境全矩阵就绪）**——零改动 C++/CUDA 物理核心与绑定层，新增 3D 四重镜像探针 `ProbeArray3D`、四嘴离散 3D ZNMF 球冠合成射流、`Sphere3DAFCEnv`、11 维旋转等变 3D 发卡涡闭环控涡 Demo 与 PyVista Q-criterion 3D 对比动图，版本号同步至 `0.3.1`。
 - **当前目标：** 下一里程碑 `v0.4`（基于 2D/3D DLPack `flow_gpu_tensor()` 的 GPU-native CNN 策略训练与多环境并行批量求解）。
 
 ## 2. Completed
@@ -61,7 +61,13 @@
   - **$Re=100$ 3 算法 × 3 种子 CUDA 实跑基准**（RTX 4070 Ti SUPER，统一 `12,000` 步，4 相位 `(0, 325, 650, 975)` 均值 ± 标准差）：**PPO** `return +10.28±0.40, Cd -10.15±0.13%, Cl_rms -51.12±4.33%, |a|=0.311, 77.5s`；**SAC** `return +10.49±0.10, Cd -9.06±0.08%, Cl_rms -57.63±1.83%, |a|=0.151, 161.6s`；**TD3** `return +9.91±0.19, Cd -8.53±0.18%, Cl_rms -58.03±2.50%, |a|=0.180, 111.7s`（对照 13 维对称先验 CEM：`return +11.30, Cd -10.20%, Cl_rms -64.69%`）。
   - **高雷诺数 Smagorinsky LES 湍流主动流控（$Re=800, C_s=0.14$）**：验证无 LES（$C_s=0$）在第 1,160 步发散；开启 LES 后稳态无控 $St=0.2402, T=1041$ 步、$C_d=2.260, C_{l,\text{rms}}=1.029$；SAC 训练 14,000 步（197.3 s，零发散）实现 4 相位 `(0, 260, 520, 780)` 均值 **$C_d$ 降 -25.03%**（`2.260 → 1.694`）、**$C_{l,\text{rms}}$ 降 -17.25%**（`1.029 → 0.850`），导出 `docs/assets/cylinder_afc_les.gif`（1.32 MB / 27 帧）并完成目检。
   - **封版整理与冒烟测试**：更新 `pyproject.toml` 描述为 `2D & 3D LBM CFD environment`、同步 `README.md` 与 `DECISIONS.md`（ADR-020）、在 `test_examples.py` 补充 `train_afc` + `benchmark_afc` CPU 冒烟测试并清理临时 `outputs/`。
-- **当前代码与测试状态：** `build/` CTest（8/8）、`build-cuda/` CTest（10/10）、`ruff check python/ tests/ examples/` 与 `pytest tests/python/`（115/115）全部零告警全绿。
+- [x] **v0.3.1（3D 主动流动控制 `Sphere3DAFCEnv`、`ProbeArray3D` 与 PyVista 3D 发卡涡对比动图）**：
+  - **零改动 C++/CUDA 核心与绑定**：`src/core/` 与 `src/bindings/` 零改动；项目版本号统一同步至 `0.3.1`（`CMakeLists.txt`、`pyproject.toml`、`__init__.py`、`test_bindings.py`），并保持 `import aero_rl` 零 `matplotlib`/`PIL`/`torch`/`pyvista` 强依赖。
+  - **3D 探针与四嘴 ZNMF 射流模块**：新增 `python/aero_rl/probes_3d.py`（`ProbeArray3D` 只读 `(M, 3)` 坐标零整场拷贝采样 + `sphere_wake_probes` 按四元组 `[(+z,+y), (+z,-y), (-z,+y), (-z,-y)]` 输出 76–80 个严格 `y/z` 双向镜像流体探针）与 `python/aero_rl/_afc_utils_3d.py`（D3Q19 18 邻域表面格提取、`±y/±z` 四嘴各 20 格精确镜像与离散 3D ZNMF 单位速度、`merge_force_stats_3d` 并行方差精确合并）。
+  - **3D 圆球闭环主动流控环境（`python/aero_rl/sphere3d_afc_env.py`）**：默认 `144×64×64, D=16, u=0.08, Re=500, TRT, smagorinsky_cs=0.18, sponge=(24, 0.5)`（实测 `cs=0/0.14` 于 384 步发散，`cs=0.18` 以 ~905 MLUPS 稳定跑通并留足 5D 尾迹）、2D 连续动作 `(a_y, a_z)` 步内平滑斜坡、0.31 ms 3D VRAM 快照热启与同 seed 位级可复现相位重置、`obs_mode="probes"|"slices"` 双轨观测、3D DLPack `flow_gpu_tensor(device_id=None)` 与 `render_3d` 三视图渲染；公开导出 `ProbeArray3D`、`sphere_wake_probes`、`Sphere3DAFCEnv`。
+  - **3D 发卡涡闭环控涡 Demo 与 PyVista 对比动图（`examples/demo_sphere3d_afc.py` + `_sphere3d_viz.py`）**：零 PyTorch，11 维 90° 旋转等变零偏置探针反馈策略（正交 `y/z` 轴共享权重）在 RTX 4070 Ti SUPER CUDA 上经 10 轮 CEM 优化（370 s）：无控 $Re=500$ LES 基准 $St=0.1031, C_d=0.8218, C_{l,\text{rms}}=0.0329, C_{s,\text{rms}}=0.0373$；闭环四嘴射流在 3 个相位（`+0 / +500 / +1000` 步）均将横向力幅值 `|C_perp|` 压低 **-41.1% ~ -50.7%**、横向力脉动 `C_perp_rms` 压低 **-49.1% ~ -62.6%**（`|a|_rms=0.247`）；固定 45° 等轴测 PyVista Q-criterion（$\omega_x$ 红蓝着色）+ 四嘴动态红/青锥体 + 同步底部遥测导出 `docs/assets/sphere3d_afc_3d.gif`（941.5 KB，零 VTK 告警，支持无 PyVista 降级 `render_3d` 切片）。
+  - **测试覆盖**：新增 `tests/python/test_probes_3d.py`、`tests/python/test_sphere3d_afc_env.py` 与 `test_examples.py` 3D AFC 冒烟测试（共新增 15 项 Pytest）。
+- **当前代码与测试状态：** `build/` CTest（8/8）、`build-cuda/` CTest（10/10）、`ruff check python/ tests/ examples/` 与 `pytest tests/python/`（130/130）全部零告警全绿。
 
 ## 3. Next Up
 
