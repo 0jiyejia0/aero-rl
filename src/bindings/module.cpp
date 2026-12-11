@@ -10,6 +10,7 @@
 
 // STRICT ARCHITECTURE BOUNDARY: bindings depend ONLY on solver_interface.hpp.
 #include "bindings/dlpack_bridge.hpp"
+#include "bindings/wall_velocity_bridge.hpp"
 #include "core/solver_interface.hpp"
 
 namespace py = pybind11;
@@ -120,9 +121,11 @@ void bind_structs(py::module_& m) {
         .def(
             py::init([](std::size_t nx, std::size_t ny, Scalar nu, Scalar u_inlet, Scalar rho0,
                         CollisionModel collision, Scalar trt_magic, BoundaryCondition boundary,
-                        std::size_t nz, Scalar smagorinsky_cs) {
+                        std::size_t nz, Scalar smagorinsky_cs,
+                        std::size_t sponge_width, Scalar sponge_strength) {
                 return SolverConfig{
-                    nx, ny, nu, u_inlet, rho0, collision, trt_magic, boundary, nz, smagorinsky_cs};
+                    nx, ny, nu, u_inlet, rho0, collision, trt_magic, boundary,
+                    nz, smagorinsky_cs, sponge_width, sponge_strength};
             }),
             py::arg("nx") = defaults.nx,
             py::arg("ny") = defaults.ny,
@@ -133,7 +136,9 @@ void bind_structs(py::module_& m) {
             py::arg("trt_magic") = defaults.trt_magic,
             py::arg("boundary") = defaults.boundary,
             py::arg("nz") = defaults.nz,
-            py::arg("smagorinsky_cs") = defaults.smagorinsky_cs)
+            py::arg("smagorinsky_cs") = defaults.smagorinsky_cs,
+            py::arg("sponge_width") = defaults.sponge_width,
+            py::arg("sponge_strength") = defaults.sponge_strength)
         .def_readwrite("nx", &SolverConfig::nx)
         .def_readwrite("ny", &SolverConfig::ny)
         .def_readwrite("nz", &SolverConfig::nz)
@@ -144,11 +149,15 @@ void bind_structs(py::module_& m) {
         .def_readwrite("trt_magic", &SolverConfig::trt_magic)
         .def_readwrite("boundary", &SolverConfig::boundary)
         .def_readwrite("smagorinsky_cs", &SolverConfig::smagorinsky_cs)
+        .def_readwrite("sponge_width", &SolverConfig::sponge_width)
+        .def_readwrite("sponge_strength", &SolverConfig::sponge_strength)
         .def("__repr__", [](const SolverConfig& cfg) {
             std::ostringstream oss;
             oss << "SolverConfig(nx=" << cfg.nx << ", ny=" << cfg.ny << ", nz=" << cfg.nz
                 << ", nu=" << cfg.nu << ", u_inlet=" << cfg.u_inlet << ", rho0=" << cfg.rho0
-                << ", smagorinsky_cs=" << cfg.smagorinsky_cs << ")";
+                << ", smagorinsky_cs=" << cfg.smagorinsky_cs
+                << ", sponge_width=" << cfg.sponge_width
+                << ", sponge_strength=" << cfg.sponge_strength << ")";
             return oss.str();
         });
 
@@ -257,6 +266,13 @@ void bind_solver(py::module_& m) {
     py::class_<ISolver> cls(m, "ISolver");
     cls.def("reset", &ISolver::reset)
         .def("set_obstacle_mask", &validate_and_set_mask, py::arg("mask"))
+        .def("set_wall_velocity_cells", &aero_rl::bindings::validate_and_set_wall_velocities,
+             py::arg("indices"), py::arg("ux"), py::arg("uy"), py::arg("uz") = py::none())
+        .def("clear_wall_velocities", &ISolver::clear_wall_velocities)
+        .def("save_snapshot", &ISolver::save_snapshot, py::call_guard<py::gil_scoped_release>())
+        .def("restore_snapshot", &ISolver::restore_snapshot,
+             py::call_guard<py::gil_scoped_release>())
+        .def("has_snapshot", &ISolver::has_snapshot)
         // Release GIL during pure C++/OpenMP compute so vectorized Python threads scale cleanly.
         .def("step", &ISolver::step, py::arg("n_steps") = 1,
              py::call_guard<py::gil_scoped_release>())

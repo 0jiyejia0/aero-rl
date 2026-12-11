@@ -5,21 +5,25 @@
 
 namespace aero_rl::cpu {
 
-ForceResult compute_obstacle_forces(
+namespace {
+
+// Half-way bounce-back momentum transfer from fluid to solid across each fluid->obstacle link:
+//   Stationary: dF = c_k * (2 * f_opp(xf, t+1))
+//   Moving/jet: dF = c_k * (2 * f_opp(xf, t+1) + 6 * w_k * rho0 * (c_k . u_w(xs)))
+template <bool kMovingWall>
+ForceResult compute_obstacle_forces_impl(
     const CpuGrid& grid,
     BoundaryCondition boundary,
+    Scalar rho0,
     bool& diverged) noexcept {
     const auto nx = static_cast<std::ptrdiff_t>(grid.nx);
     const auto ny = static_cast<std::ptrdiff_t>(grid.ny);
     const bool periodic = (boundary == BoundaryCondition::Periodic);
+    const double rho0_d = static_cast<double>(rho0);
 
     double fx = 0.0;
     double fy = 0.0;
 
-    // Half-way bounce-back on a stationary solid wall sets f_opp(xf, t) = f_i*(xf, t-1).
-    // Momentum transferred from fluid to solid across each fluid->obstacle link is therefore:
-    //   dF = c_i * (f_i*(xf, t-1) + f_opp(xf, t)) = 2 * c_i * f_opp(xf, t).
-    // Only mask != 0 obstacle neighbors are counted (outer domain walls are excluded).
 #ifdef _OPENMP
 #pragma omp parallel for reduction(+ : fx, fy) schedule(static)
 #endif
@@ -41,8 +45,15 @@ ForceResult compute_obstacle_forces(
                 const auto nb_cell = static_cast<std::size_t>(nb_y * nx + nb_x);
                 if (grid.mask[nb_cell] != 0) {
                     const double f_bounce = static_cast<double>(grid.f_curr[kOpp[i]][cell]);
-                    fx += 2.0 * static_cast<double>(kCx[i]) * f_bounce;
-                    fy += 2.0 * static_cast<double>(kCy[i]) * f_bounce;
+                    double transfer = 2.0 * f_bounce;
+                    if constexpr (kMovingWall) {
+                        const double cu_w =
+                            static_cast<double>(kCx[i]) * static_cast<double>(grid.wall_ux[nb_cell]) +
+                            static_cast<double>(kCy[i]) * static_cast<double>(grid.wall_uy[nb_cell]);
+                        transfer += 6.0 * static_cast<double>(kW[i]) * rho0_d * cu_w;
+                    }
+                    fx += static_cast<double>(kCx[i]) * transfer;
+                    fy += static_cast<double>(kCy[i]) * transfer;
                 }
             }
         }
@@ -53,6 +64,20 @@ ForceResult compute_obstacle_forces(
         return ForceResult{0.0, 0.0};
     }
     return ForceResult{fx, fy};
+}
+
+} // namespace
+
+ForceResult compute_obstacle_forces(
+    const CpuGrid& grid,
+    BoundaryCondition boundary,
+    Scalar rho0,
+    bool has_wall_velocity,
+    bool& diverged) noexcept {
+    if (has_wall_velocity) {
+        return compute_obstacle_forces_impl<true>(grid, boundary, rho0, diverged);
+    }
+    return compute_obstacle_forces_impl<false>(grid, boundary, rho0, diverged);
 }
 
 } // namespace aero_rl::cpu

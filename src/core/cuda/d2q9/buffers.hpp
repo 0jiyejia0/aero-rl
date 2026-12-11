@@ -33,6 +33,21 @@ struct CudaBuffers {
     double* d_force_stats = nullptr; // [count, fx_mean, fy_mean, fx_m2, fy_m2]
     double* d_mass_accum = nullptr;
 
+    // Lazy-allocated moving-wall / synthetic-jet device buffers (allocated on first use).
+    Scalar* d_wall_ux = nullptr;
+    Scalar* d_wall_uy = nullptr;
+    std::size_t* d_active_wall_idx = nullptr;
+    Scalar* d_sparse_wall_ux = nullptr;
+    Scalar* d_sparse_wall_uy = nullptr;
+    std::size_t sparse_wall_capacity = 0;
+
+    // Lazy-allocated single-slot VRAM snapshot buffers (sub-ms D2D copy, zero PCIe).
+    Scalar* d_snap_f_curr = nullptr;
+    Scalar* d_snap_rho = nullptr;
+    Scalar* d_snap_ux = nullptr;
+    Scalar* d_snap_uy = nullptr;
+    std::uint8_t* d_snap_mask = nullptr;
+
     // Pinned host staging buffers (fixed addresses for lifetime of solver -> zero-copy NumPy views)
     Scalar* h_rho = nullptr;
     Scalar* h_ux = nullptr;
@@ -94,6 +109,76 @@ struct CudaBuffers {
 
     void swap_populations() noexcept { std::swap(d_f_curr, d_f_next); }
 
+    void ensure_wall_velocities_allocated() {
+        if (d_wall_ux != nullptr) {
+            return;
+        }
+        alloc_device(d_wall_ux, num_cells);
+        alloc_device(d_wall_uy, num_cells);
+        AERO_CUDA_CHECK(cudaMemsetAsync(d_wall_ux, 0, num_cells * sizeof(Scalar), stream));
+        AERO_CUDA_CHECK(cudaMemsetAsync(d_wall_uy, 0, num_cells * sizeof(Scalar), stream));
+    }
+
+    void ensure_sparse_wall_capacity(std::size_t count) {
+        if (count <= sparse_wall_capacity) {
+            return;
+        }
+        AERO_CUDA_CHECK(cudaStreamSynchronize(stream));
+        free_device_nothrow(d_active_wall_idx);
+        free_device_nothrow(d_sparse_wall_ux);
+        free_device_nothrow(d_sparse_wall_uy);
+        sparse_wall_capacity = 0;
+        alloc_device(d_active_wall_idx, count);
+        alloc_device(d_sparse_wall_ux, count);
+        alloc_device(d_sparse_wall_uy, count);
+        sparse_wall_capacity = count;
+    }
+
+    void ensure_snapshot_allocated() {
+        if (d_snap_f_curr != nullptr) {
+            return;
+        }
+        const std::size_t pop_count = static_cast<std::size_t>(kQ) * num_cells;
+        alloc_device(d_snap_f_curr, pop_count);
+        alloc_device(d_snap_rho, num_cells);
+        alloc_device(d_snap_ux, num_cells);
+        alloc_device(d_snap_uy, num_cells);
+        alloc_device(d_snap_mask, num_cells);
+    }
+
+    void copy_state_to_snapshot() const {
+        const std::size_t pop_bytes = static_cast<std::size_t>(kQ) * num_cells * sizeof(Scalar);
+        const std::size_t field_bytes = num_cells * sizeof(Scalar);
+        AERO_CUDA_CHECK(cudaMemcpyAsync(
+            d_snap_f_curr, d_f_curr, pop_bytes, cudaMemcpyDeviceToDevice, stream));
+        AERO_CUDA_CHECK(cudaMemcpyAsync(
+            d_snap_rho, d_rho, field_bytes, cudaMemcpyDeviceToDevice, stream));
+        AERO_CUDA_CHECK(cudaMemcpyAsync(
+            d_snap_ux, d_ux, field_bytes, cudaMemcpyDeviceToDevice, stream));
+        AERO_CUDA_CHECK(cudaMemcpyAsync(
+            d_snap_uy, d_uy, field_bytes, cudaMemcpyDeviceToDevice, stream));
+        AERO_CUDA_CHECK(cudaMemcpyAsync(
+            d_snap_mask, d_mask, num_cells * sizeof(std::uint8_t),
+            cudaMemcpyDeviceToDevice, stream));
+    }
+
+    void copy_snapshot_to_state() const {
+        const std::size_t pop_bytes = static_cast<std::size_t>(kQ) * num_cells * sizeof(Scalar);
+        const std::size_t field_bytes = num_cells * sizeof(Scalar);
+        AERO_CUDA_CHECK(cudaMemcpyAsync(
+            d_f_curr, d_snap_f_curr, pop_bytes, cudaMemcpyDeviceToDevice, stream));
+        AERO_CUDA_CHECK(cudaMemcpyAsync(
+            d_rho, d_snap_rho, field_bytes, cudaMemcpyDeviceToDevice, stream));
+        AERO_CUDA_CHECK(cudaMemcpyAsync(
+            d_ux, d_snap_ux, field_bytes, cudaMemcpyDeviceToDevice, stream));
+        AERO_CUDA_CHECK(cudaMemcpyAsync(
+            d_uy, d_snap_uy, field_bytes, cudaMemcpyDeviceToDevice, stream));
+        AERO_CUDA_CHECK(cudaMemcpyAsync(
+            d_mask, d_snap_mask, num_cells * sizeof(std::uint8_t),
+            cudaMemcpyDeviceToDevice, stream));
+        AERO_CUDA_CHECK(cudaMemsetAsync(d_diverged, 0, sizeof(int), stream));
+    }
+
     void release() noexcept {
         if (stream != nullptr) {
             (void)cudaStreamSynchronize(stream);
@@ -109,6 +194,17 @@ struct CudaBuffers {
         free_device_nothrow(d_force_accum);
         free_device_nothrow(d_force_stats);
         free_device_nothrow(d_mass_accum);
+        free_device_nothrow(d_wall_ux);
+        free_device_nothrow(d_wall_uy);
+        free_device_nothrow(d_active_wall_idx);
+        free_device_nothrow(d_sparse_wall_ux);
+        free_device_nothrow(d_sparse_wall_uy);
+        sparse_wall_capacity = 0;
+        free_device_nothrow(d_snap_f_curr);
+        free_device_nothrow(d_snap_rho);
+        free_device_nothrow(d_snap_ux);
+        free_device_nothrow(d_snap_uy);
+        free_device_nothrow(d_snap_mask);
 
         free_pinned_nothrow(h_rho);
         free_pinned_nothrow(h_ux);

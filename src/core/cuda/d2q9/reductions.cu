@@ -12,14 +12,19 @@ namespace aero_rl::cuda {
 
 namespace {
 
-// Stationary half-way bounce-back: dF = 2 * c_i * f_opp(xf, t) on fluid->obstacle links.
+// Half-way bounce-back momentum transfer from fluid to solid (+ optional Ladd moving-wall term):
+//   dF = c_k * (2 * f_opp(xf, t+1) + 6 * w_k * rho0 * (c_k . u_w(xs)))
+template <bool kMovingWall>
 __device__ void cell_obstacle_force(
     const Scalar* f_curr,
     const std::uint8_t* mask,
+    const Scalar* wall_ux,
+    const Scalar* wall_uy,
     std::size_t nx,
     std::size_t ny,
     std::size_t idx,
     bool periodic,
+    Scalar rho0,
     double& fx_out,
     double& fy_out) {
     const std::size_t n = nx * ny;
@@ -27,6 +32,7 @@ __device__ void cell_obstacle_force(
     const auto ny_s = static_cast<std::ptrdiff_t>(ny);
     const auto x = static_cast<std::ptrdiff_t>(idx % nx);
     const auto y = static_cast<std::ptrdiff_t>(idx / nx);
+    const double rho0_d = static_cast<double>(rho0);
 
     for (int i = 1; i < kQ; ++i) {
         std::ptrdiff_t nb_x = x + kCx[i];
@@ -41,15 +47,24 @@ __device__ void cell_obstacle_force(
         if (mask[nb_cell] != 0) {
             const double f_bounce =
                 static_cast<double>(f_curr[static_cast<std::size_t>(kOpp[i]) * n + idx]);
-            fx_out += 2.0 * static_cast<double>(kCx[i]) * f_bounce;
-            fy_out += 2.0 * static_cast<double>(kCy[i]) * f_bounce;
+            double transfer = 2.0 * f_bounce;
+            if constexpr (kMovingWall) {
+                const double cu_w =
+                    static_cast<double>(kCx[i]) * static_cast<double>(wall_ux[nb_cell]) +
+                    static_cast<double>(kCy[i]) * static_cast<double>(wall_uy[nb_cell]);
+                transfer += 6.0 * static_cast<double>(kW[i]) * rho0_d * cu_w;
+            }
+            fx_out += static_cast<double>(kCx[i]) * transfer;
+            fy_out += static_cast<double>(kCy[i]) * transfer;
         }
     }
 }
 
+template <bool kMovingWall>
 __global__ void momentum_exchange_force_kernel(
     const Scalar* f_curr, const std::uint8_t* mask,
-    std::size_t nx, std::size_t ny, bool periodic, double* d_force_accum) {
+    const Scalar* wall_ux, const Scalar* wall_uy,
+    std::size_t nx, std::size_t ny, bool periodic, Scalar rho0, double* d_force_accum) {
     __shared__ double s_fx[kBlockSize];
     __shared__ double s_fy[kBlockSize];
 
@@ -57,7 +72,8 @@ __global__ void momentum_exchange_force_kernel(
     double local_fx = 0.0;
     double local_fy = 0.0;
     if (idx < nx * ny && mask[idx] == 0) {
-        cell_obstacle_force(f_curr, mask, nx, ny, idx, periodic, local_fx, local_fy);
+        cell_obstacle_force<kMovingWall>(
+            f_curr, mask, wall_ux, wall_uy, nx, ny, idx, periodic, rho0, local_fx, local_fy);
     }
 
     // Shared-memory tree reduction in double precision, then one atomicAdd per block.
@@ -126,11 +142,22 @@ __global__ void accumulate_force_welford_kernel(
 
 } // namespace
 
-void launch_momentum_exchange_forces(const CudaBuffers& buf, BoundaryCondition boundary) {
+void launch_momentum_exchange_forces(
+    const CudaBuffers& buf,
+    BoundaryCondition boundary,
+    Scalar rho0,
+    bool has_wall_velocity) {
     const bool periodic = (boundary == BoundaryCondition::Periodic);
     const unsigned int grid = grid_dim_1d(buf.num_cells, kBlockSize);
-    momentum_exchange_force_kernel<<<grid, kBlockSize, 0, buf.stream>>>(
-        buf.d_f_curr, buf.d_mask, buf.nx, buf.ny, periodic, buf.d_force_accum);
+    if (has_wall_velocity) {
+        momentum_exchange_force_kernel<true><<<grid, kBlockSize, 0, buf.stream>>>(
+            buf.d_f_curr, buf.d_mask, buf.d_wall_ux, buf.d_wall_uy,
+            buf.nx, buf.ny, periodic, rho0, buf.d_force_accum);
+    } else {
+        momentum_exchange_force_kernel<false><<<grid, kBlockSize, 0, buf.stream>>>(
+            buf.d_f_curr, buf.d_mask, nullptr, nullptr,
+            buf.nx, buf.ny, periodic, rho0, buf.d_force_accum);
+    }
 }
 
 void launch_accumulate_force_welford(const CudaBuffers& buf) {

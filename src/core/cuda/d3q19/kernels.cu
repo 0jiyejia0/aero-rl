@@ -12,10 +12,15 @@ namespace aero_rl::cuda::d3q19 {
 
 namespace {
 
+template <bool kMovingWall>
 __device__ inline Scalar pull_population_3d(
     const Scalar* f_curr,
     const std::uint8_t* mask,
+    const Scalar* wall_ux,
+    const Scalar* wall_uy,
+    const Scalar* wall_uz,
     BoundaryCondition bc,
+    Scalar rho0,
     std::ptrdiff_t nx,
     std::ptrdiff_t ny,
     std::ptrdiff_t nz,
@@ -64,8 +69,18 @@ __device__ inline Scalar pull_population_3d(
     }
 
     const auto src = static_cast<std::size_t>((sz * ny + sy) * nx + sx);
-    return (mask[src] != 0) ? f_curr[static_cast<std::size_t>(kOpp[i]) * n + dst]
-                            : f_curr[static_cast<std::size_t>(i) * n + src];
+    if (mask[src] != 0) {
+        Scalar f_val = f_curr[static_cast<std::size_t>(kOpp[i]) * n + dst];
+        if constexpr (kMovingWall) {
+            // Ladd (1994) moving-wall correction using fixed rho0 (exact ZNMF for symmetric jets).
+            const Scalar cu_w = static_cast<Scalar>(kCx[i]) * wall_ux[src] +
+                                static_cast<Scalar>(kCy[i]) * wall_uy[src] +
+                                static_cast<Scalar>(kCz[i]) * wall_uz[src];
+            f_val += 6.0f * kW[i] * rho0 * cu_w;
+        }
+        return f_val;
+    }
+    return f_curr[static_cast<std::size_t>(i) * n + src];
 }
 
 __global__ void init_equilibrium_3d_kernel(
@@ -132,14 +147,63 @@ __global__ void collide_3d_kernel(
     }
 }
 
-// Two-pass register-only 3D Smagorinsky LES collision (separate from laminar collide_3d_kernel).
+// Laminar 3D TRT/BGK collision with quadratic east-outlet sponge zone (single-pass, zero LES work).
+__global__ void collide_sponge_3d_kernel(
+    Scalar* f_curr, const Scalar* rho_arr,
+    const Scalar* ux_arr, const Scalar* uy_arr, const Scalar* uz_arr,
+    const std::uint8_t* mask, std::size_t nx, std::size_t n,
+    Scalar tau0, Scalar three_nu, Scalar wp_base, Scalar wm_base, Scalar trt_magic, bool is_trt,
+    std::size_t sponge_x0, Scalar sponge_inv_w, Scalar sponge_strength) {
+    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= n || mask[idx] != 0) {
+        return;
+    }
+
+    Scalar wp = wp_base;
+    Scalar wm = wm_base;
+    const std::size_t x = idx % nx;
+    if (x >= sponge_x0) {
+        const Scalar s = static_cast<Scalar>(x - sponge_x0) * sponge_inv_w;
+        const Scalar delta_tau = sponge_strength * s * s;
+        wp = 1.0f / (tau0 + delta_tau);
+        wm = is_trt ? (1.0f / (trt_magic / (three_nu + delta_tau) + 0.5f)) : wp;
+    }
+
+    const Scalar rho = rho_arr[idx];
+    const Scalar ux = ux_arr[idx];
+    const Scalar uy = uy_arr[idx];
+    const Scalar uz = uz_arr[idx];
+    const Scalar u_sq_term = 1.0f - 1.5f * (ux * ux + uy * uy + uz * uz);
+
+    const Scalar f0 = f_curr[idx];
+    f_curr[idx] = f0 - wp * (f0 - kW[0] * rho * u_sq_term);
+
+    #pragma unroll
+    for (int i = 1; i < kQ; i += 2) {
+        const std::size_t off_i = static_cast<std::size_t>(i) * n + idx;
+        const std::size_t off_o = static_cast<std::size_t>(i + 1) * n + idx;
+        const Scalar fi = f_curr[off_i];
+        const Scalar fo = f_curr[off_o];
+        const Scalar cu = static_cast<Scalar>(kCx[i]) * ux +
+                          static_cast<Scalar>(kCy[i]) * uy +
+                          static_cast<Scalar>(kCz[i]) * uz;
+        const Scalar w_rho = kW[i] * rho;
+        const Scalar d_plus = wp * (0.5f * (fi + fo) - w_rho * (u_sq_term + 4.5f * cu * cu));
+        const Scalar d_minus = wm * (0.5f * (fi - fo) - w_rho * (3.0f * cu));
+        f_curr[off_i] = fi - d_plus - d_minus;
+        f_curr[off_o] = fo - d_plus + d_minus;
+    }
+}
+
+// Two-pass register-only 3D Smagorinsky LES collision with optional east-outlet sponge coupling.
 // Pass 1 accumulates symmetric stress Pi_ab^neq without an f_local[19] array (avoids register spill);
 // Pass 2 relaxes f0 and the 9 L1-hot opposite pairs using local (wp_eff, wm_eff).
 __global__ void collide_les_3d_kernel(
     Scalar* f_curr, const Scalar* rho_arr,
     const Scalar* ux_arr, const Scalar* uy_arr, const Scalar* uz_arr,
-    const std::uint8_t* mask, std::size_t n,
-    Scalar tau0, Scalar three_nu, Scalar smag_coeff, Scalar trt_magic, bool is_trt) {
+    const std::uint8_t* mask, std::size_t nx, std::size_t n,
+    Scalar tau0, Scalar three_nu, Scalar smag_coeff, Scalar trt_magic, bool is_trt,
+    std::size_t sponge_x0, Scalar sponge_inv_w, Scalar sponge_strength) {
     const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= n || mask[idx] != 0) {
         return;
@@ -182,7 +246,14 @@ __global__ void collide_les_3d_kernel(
     // Rationalized root avoids float32 cancellation in (tau_eff - 0.5) = 3*nu + delta_tau.
     const Scalar smag_term = smag_coeff * q_neq * inv_rho;
     const Scalar root = sqrtf(tau0 * tau0 + smag_term);
-    const Scalar delta_tau = smag_term / (2.0f * (tau0 + root));
+    Scalar delta_tau = smag_term / (2.0f * (tau0 + root));
+    if (sponge_strength > 0.0f) {
+        const std::size_t x = idx % nx;
+        if (x >= sponge_x0) {
+            const Scalar s = static_cast<Scalar>(x - sponge_x0) * sponge_inv_w;
+            delta_tau += sponge_strength * s * s;
+        }
+    }
     const Scalar wp_eff = 1.0f / (tau0 + delta_tau);
     const Scalar wm_eff = is_trt
         ? (1.0f / (trt_magic / (three_nu + delta_tau) + 0.5f))
@@ -211,10 +282,13 @@ __global__ void collide_les_3d_kernel(
 
 // Fused pull-streaming + register-level moment accumulation (avoids f_local[19] register spill).
 // Groups same-magnitude face/edge sums before adding f0 to match CPU and eliminate float32 bias.
+template <bool kMovingWall>
 __global__ void stream_and_macro_3d_kernel(
     const Scalar* f_curr, Scalar* f_next,
     Scalar* rho_arr, Scalar* ux_arr, Scalar* uy_arr, Scalar* uz_arr,
-    const std::uint8_t* mask, int* d_diverged,
+    const std::uint8_t* mask,
+    const Scalar* wall_ux, const Scalar* wall_uy, const Scalar* wall_uz,
+    int* d_diverged,
     std::size_t nx, std::size_t ny, std::size_t nz, BoundaryCondition bc, Scalar rho0) {
     const std::size_t n = nx * ny * nz;
     const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -249,10 +323,12 @@ __global__ void stream_and_macro_3d_kernel(
 
     #pragma unroll
     for (int i = 1; i < kQ; i += 2) {
-        const Scalar fi = pull_population_3d(
-            f_curr, mask, bc, nx_s, ny_s, nz_s, n, x, y, z, idx, i);
-        const Scalar fo = pull_population_3d(
-            f_curr, mask, bc, nx_s, ny_s, nz_s, n, x, y, z, idx, i + 1);
+        const Scalar fi = pull_population_3d<kMovingWall>(
+            f_curr, mask, wall_ux, wall_uy, wall_uz, bc, rho0,
+            nx_s, ny_s, nz_s, n, x, y, z, idx, i);
+        const Scalar fo = pull_population_3d<kMovingWall>(
+            f_curr, mask, wall_ux, wall_uy, wall_uz, bc, rho0,
+            nx_s, ny_s, nz_s, n, x, y, z, idx, i + 1);
         f_next[static_cast<std::size_t>(i) * n + idx] = fi;
         f_next[static_cast<std::size_t>(i + 1) * n + idx] = fo;
 
@@ -297,23 +373,58 @@ void launch_collide_3d(const CudaBuffers3D& buf, Scalar omega_plus, Scalar omega
         buf.d_mask, buf.num_cells, omega_plus, omega_minus);
 }
 
+void launch_collide_sponge_3d(
+    const CudaBuffers3D& buf,
+    Scalar tau0,
+    Scalar three_nu,
+    Scalar omega_plus,
+    Scalar omega_minus,
+    Scalar trt_magic,
+    bool is_trt,
+    std::size_t sponge_x0,
+    Scalar sponge_inv_w,
+    Scalar sponge_strength) {
+    collide_sponge_3d_kernel<<<grid_dim_1d(buf.num_cells, kBlockSize), kBlockSize, 0, buf.stream>>>(
+        buf.d_f_curr, buf.d_rho, buf.d_ux, buf.d_uy, buf.d_uz,
+        buf.d_mask, buf.nx, buf.num_cells,
+        tau0, three_nu, omega_plus, omega_minus, trt_magic, is_trt,
+        sponge_x0, sponge_inv_w, sponge_strength);
+}
+
 void launch_collide_les_3d(
     const CudaBuffers3D& buf,
     Scalar tau0,
     Scalar three_nu,
     Scalar smag_coeff,
     Scalar trt_magic,
-    bool is_trt) {
+    bool is_trt,
+    std::size_t sponge_x0,
+    Scalar sponge_inv_w,
+    Scalar sponge_strength) {
     collide_les_3d_kernel<<<grid_dim_1d(buf.num_cells, kBlockSize), kBlockSize, 0, buf.stream>>>(
         buf.d_f_curr, buf.d_rho, buf.d_ux, buf.d_uy, buf.d_uz,
-        buf.d_mask, buf.num_cells, tau0, three_nu, smag_coeff, trt_magic, is_trt);
+        buf.d_mask, buf.nx, buf.num_cells,
+        tau0, three_nu, smag_coeff, trt_magic, is_trt,
+        sponge_x0, sponge_inv_w, sponge_strength);
 }
 
 void launch_stream_and_macro_3d(
-    const CudaBuffers3D& buf, BoundaryCondition boundary, Scalar rho0) {
-    stream_and_macro_3d_kernel<<<grid_dim_1d(buf.num_cells, kBlockSize), kBlockSize, 0, buf.stream>>>(
-        buf.d_f_curr, buf.d_f_next, buf.d_rho, buf.d_ux, buf.d_uy, buf.d_uz,
-        buf.d_mask, buf.d_diverged, buf.nx, buf.ny, buf.nz, boundary, rho0);
+    const CudaBuffers3D& buf,
+    BoundaryCondition boundary,
+    Scalar rho0,
+    bool has_wall_velocity) {
+    const unsigned int grid = grid_dim_1d(buf.num_cells, kBlockSize);
+    if (has_wall_velocity) {
+        stream_and_macro_3d_kernel<true><<<grid, kBlockSize, 0, buf.stream>>>(
+            buf.d_f_curr, buf.d_f_next, buf.d_rho, buf.d_ux, buf.d_uy, buf.d_uz,
+            buf.d_mask, buf.d_wall_ux, buf.d_wall_uy, buf.d_wall_uz,
+            buf.d_diverged, buf.nx, buf.ny, buf.nz, boundary, rho0);
+    } else {
+        stream_and_macro_3d_kernel<false><<<grid, kBlockSize, 0, buf.stream>>>(
+            buf.d_f_curr, buf.d_f_next, buf.d_rho, buf.d_ux, buf.d_uy, buf.d_uz,
+            buf.d_mask, nullptr, nullptr, nullptr,
+            buf.d_diverged, buf.nx, buf.ny, buf.nz, boundary, rho0);
+    }
 }
 
 } // namespace aero_rl::cuda::d3q19

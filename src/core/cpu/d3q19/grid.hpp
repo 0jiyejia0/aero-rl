@@ -64,6 +64,11 @@ struct CpuGrid3D {
     std::vector<Scalar> uz;
     std::vector<std::uint8_t> mask; // 0 = fluid, 1 = solid obstacle
 
+    // Lazy-allocated moving-wall / synthetic-jet velocity fields (empty when inactive).
+    std::vector<Scalar> wall_ux;
+    std::vector<Scalar> wall_uy;
+    std::vector<Scalar> wall_uz;
+
     void allocate(std::size_t width, std::size_t height, std::size_t depth) {
         nx = width;
         ny = height;
@@ -79,6 +84,17 @@ struct CpuGrid3D {
         uy.assign(num_cells, Scalar{0});
         uz.assign(num_cells, Scalar{0});
         mask.assign(num_cells, std::uint8_t{0});
+        wall_ux.clear();
+        wall_uy.clear();
+        wall_uz.clear();
+    }
+
+    void ensure_wall_velocities_allocated() {
+        if (wall_ux.size() != num_cells) {
+            wall_ux.assign(num_cells, Scalar{0});
+            wall_uy.assign(num_cells, Scalar{0});
+            wall_uz.assign(num_cells, Scalar{0});
+        }
     }
 
     [[nodiscard]] std::size_t idx(
@@ -89,6 +105,22 @@ struct CpuGrid3D {
     }
 
     void swap_buffers() noexcept { std::swap(f_curr, f_next); }
+};
+
+// Lazy-allocated single-slot 3D CPU snapshot (f_curr, macros, mask, step_count, active walls).
+struct CpuSnapshot3D {
+    bool valid = false;
+    std::array<std::vector<Scalar>, kQ> f_curr;
+    std::vector<Scalar> rho;
+    std::vector<Scalar> ux;
+    std::vector<Scalar> uy;
+    std::vector<Scalar> uz;
+    std::vector<std::uint8_t> mask;
+    std::size_t step_count = 0;
+    std::vector<std::size_t> wall_indices;
+    std::vector<Scalar> wall_ux;
+    std::vector<Scalar> wall_uy;
+    std::vector<Scalar> wall_uz;
 };
 
 // Maxwell-Boltzmann 2nd-order D3Q19 equilibrium distribution for a single cell.

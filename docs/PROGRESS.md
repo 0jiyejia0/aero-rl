@@ -4,8 +4,8 @@
 
 ## 1. Current Phase
 
-- **阶段：** **v0.3a 完成**（版本号同步至 `0.3.0`；2D D2Q9 + 3D D3Q19 CPU/CUDA 寄存器级 Smagorinsky LES 亚格子湍流模型与 `ISolver::step_and_sample_forces` 区间受力聚合全线就绪）。
-- **当前目标：** 下一轮聚焦 `v0.3b`（动壁面/射流边界与出口海绵层），进一步提升高雷诺数通道绕流声波吸收与主动流控能力。
+- **阶段：** **v0.3b 完成**（2D D2Q9 + 3D D3Q19 CPU/CUDA 四后端全面对等的 Ladd 动壁面/合成射流边界、可选海绵层出口与显存 D2D 轻量单槽状态快照全线就绪）。
+- **当前目标：** 下一轮聚焦 `v0.3c`（基于本轮动壁面合成射流 + 亚毫秒快照热启的 `CylinderAFCEnv` 主动流控环境与流场探针模块）。
 
 ## 2. Completed
 
@@ -44,11 +44,16 @@
   - **零额外全局内存 Smagorinsky LES**：在 `d2q9/` 与 `d3q19/` CPU/CUDA 碰撞核中按宿主 `smag_coeff > 0` 分派独立 LES 路径（`cs == 0` 路径完全不动、零性能回退）；寄存器内由相反配对偶非平衡分量累加 $\Pi_{\alpha\beta}^{\text{neq}}$（含非对角项系数 2），采用分子有理化公式 $\tau_{+,\text{eff}} - 0.5 = 3\nu + \Delta\tau$ 消除低粘 TRT `float32` 抵消误差，并让 `f_0` 与所有配对共用局部 $\omega_{+,\text{eff}}$ 保持精确质量守恒；3D CUDA 采用两遍扫描避免 `f_local[19]` 溢出，`nvcc --ptxas-options=-v` 实测 2D/3D LES 核仅占 `46`/`48` 寄存器、`0` 字节 local spill（RTX 4070 Ti SUPER 3D `128×64×64` LES 达 `765.6 MLUPS` vs. 无 LES `798.1 MLUPS`，仅 4.1% 开销）。
   - **零堆分配区间受力聚合**：CPU 端与 CUDA 端均采用 `double` 单遍 Welford 算法计算均值与去均值脉动 RMS；CUDA 端新增 1 线程设备端 Welford 核与 40B/56B 固定缓冲消除逐样本主机同步（`WakeControlEnv` `320×128` 240 样本窗口提速 **2.00×**）；`env.py`、`wake_env.py`、`wing3d_env.py` 已复用该接口并与逐次采样严格对齐。
   - **高雷诺数与一致性验证**：新增 `test_les_and_force_stats` 与 `tests/python/test_les_and_force_stats.py`，验证 2D 圆柱 `Re=1600`（BGK/TRT 无 LES 均发散，开启 LES 稳跑 1000 步）与 3D 圆球 `Re=800`（Channel/Periodic 无 LES 发散，开启 LES 稳跑 500 步），以及 2D/3D CPU vs. CUDA LES（TRT & BGK）逐场误差 `~1e-6–6e-6`。
-- **当前代码与测试状态：** `build/` CTest（6/6）、`build-cuda/` CTest（8/8）、`ruff check python/ tests/ examples/` 与 `pytest tests/python/`（77/77）全部零告警全绿。
+- [x] **v0.3b（2D+3D 对称 Ladd 动壁面/合成射流 + 可选海绵出口 + 轻量单槽状态快照）**：
+  - **Ladd 动壁面与受力防作弊**：`ISolver` 新增 `set_wall_velocity_cells(indices, ux, uy, uz, count)`（原子替换语义，严格校验越界/重复/固体格/亚声速 $|\mathbf{u}_w|<0.5$）与 `clear_wall_velocities()`；Pull 迁移叠加固定 $\rho_0$ 的 $+6w_i\rho_0(\mathbf{c}_i\cdot\mathbf{u}_w)$ 保证对称射流 ZNMF，动量交换受力同步叠加 $+6w_k\rho_0(\mathbf{c}_k\cdot\mathbf{u}_w)$ 自动计入射流反推力与动壁面切应力；Python 绑定（`wall_velocity_bridge.hpp`）同时支持 1D 扁平索引 `(K,)` 与 `(K, 2)/(K, 3)` 坐标数组；懒分配 + `template <bool kMovingWall>` 静态特化确保未激活时零显存与零 MLUPS 回退（`nvcc --ptxas-options=-v` 实测所有 2D/3D 核 0 字节 spill）。
+  - **可选海绵层出口**：`SolverConfig` 追加 `sponge_width = 0`、`sponge_strength = 0.0f`，在东出口 `x >= nx - sponge_width` 叠加二次递增 $\Delta\tau_{\text{sponge}}(x)$ 并自然兼容层流、TRT 与 Smagorinsky LES（三路分派：原有层流核零改动 / 单遍海绵核 / LES+海绵核）；同步将 CPU 碰撞核抽离至 `collide.hpp/.cpp`。
+  - **轻量单槽状态快照**：`ISolver` 新增 `save_snapshot()`、`restore_snapshot()`、`has_snapshot()`（懒分配，保存 `f_curr`/宏观场/`mask`/`step_count`/稀疏壁面速度，发散时拒存，恢复后清发散标志并置 `host_fields_dirty_ = true`）；CUDA 端全程 VRAM D2D `cudaMemcpyAsync`，实测恢复延迟 2D `320×128` **0.051 ms**、3D `128×64×64` **0.313 ms**。
+  - **物理校验与奇偶一致性**：新增 `test_ladd_moving_wall`（2D/3D Couette 解析解 `~5e-7–1.4e-6`、冲量-动量定理误差 `~4.5e-6`、2D Magnus 升力 6 位有效数字反对称、2D/3D ZNMF 质量误差 `~2e-6–3e-6`）、`test_sponge_and_snapshot` 与 `tests/python/test_moving_wall_sponge_snapshot.py`；2D/3D 联合开启 Ladd+Sponge+LES+Snapshot 时 CPU vs. CUDA 逐场误差 `~1e-6–1.8e-6`。
+- **当前代码与测试状态：** `build/` CTest（8/8）、`build-cuda/` CTest（10/10）、`ruff check python/ tests/ examples/` 与 `pytest tests/python/`（95/95）全部零告警全绿。
 
 ## 3. Next Up
 
-1. **v0.3b**：动壁面/射流边界条件与出口海绵层（吸收高雷诺数通道反射声波，支撑主动流控与高 $Re$ 翼型/圆柱绕流 RL 训练）。
+1. **v0.3c**：`CylinderAFCEnv` 主动流控（合成射流抑涡）Gymnasium 环境与流场探针观测模块（复用本轮 Ladd 动壁面、海绵出口与亚毫秒 VRAM 快照热启）。
 2. **v0.4（规划）**：基于 3D DLPack `flow_gpu_tensor()` 的 GPU-native 3D CNN PPO 策略训练与多环境并行批量求解。
 
 ## 4. Open Questions / Blockers

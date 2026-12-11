@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 #include "core/cuda/d2q9/buffers.hpp"
 #include "core/solver_interface.hpp"
@@ -15,6 +16,16 @@ public:
 
     void reset() override;
     void set_obstacle_mask(const std::uint8_t* mask, std::size_t size) override;
+    void set_wall_velocity_cells(
+        const std::size_t* indices,
+        const Scalar* ux,
+        const Scalar* uy,
+        const Scalar* uz,
+        std::size_t count) override;
+    void clear_wall_velocities() override;
+    void save_snapshot() override;
+    void restore_snapshot() override;
+    [[nodiscard]] bool has_snapshot() const noexcept override { return has_snapshot_; }
     void step(std::size_t n_steps = 1) override;
 
     [[nodiscard]] FieldView density() const noexcept override;
@@ -46,7 +57,9 @@ public:
     void sync_for_external_stream(std::uintptr_t consumer_stream = 0) const override;
 
 private:
-    void launch_single_step(bool is_channel, bool use_les, bool is_trt);
+    void launch_single_step(bool is_channel, bool use_les, bool use_sponge, bool is_trt);
+    void upload_sparse_wall_velocities(
+        const std::size_t* indices, const Scalar* ux, const Scalar* uy, std::size_t count);
     void sync_diverged_flag();
     [[nodiscard]] bool sync_host_fields_if_needed() const noexcept;
 
@@ -56,7 +69,23 @@ private:
     Scalar omega_plus_ = Scalar{1};
     Scalar omega_minus_ = Scalar{1};
     Scalar smag_coeff_ = Scalar{0};
+    std::size_t sponge_x0_ = 0;
+    Scalar sponge_inv_w_ = Scalar{0};
+    Scalar sponge_strength_ = Scalar{0};
     std::size_t step_count_ = 0;
+    // Host mirror of obstacle mask (1 B/cell) enables synchronous solid-cell validation without GPU sync.
+    std::vector<std::uint8_t> h_mask_;
+    bool has_wall_velocity_ = false;
+    std::vector<std::size_t> active_wall_indices_;
+    std::vector<Scalar> active_wall_ux_;
+    std::vector<Scalar> active_wall_uy_;
+    // Single-slot snapshot metadata (bulk fields live in VRAM inside buffers_).
+    bool has_snapshot_ = false;
+    std::size_t snap_step_count_ = 0;
+    std::vector<std::uint8_t> snap_h_mask_;
+    std::vector<std::size_t> snap_wall_indices_;
+    std::vector<Scalar> snap_wall_ux_;
+    std::vector<Scalar> snap_wall_uy_;
     // Mutable because const noexcept FieldView accessors lazily populate the pinned host cache
     // and flag divergence on CUDA sync failure without silently returning stale data.
     mutable bool diverged_ = false;

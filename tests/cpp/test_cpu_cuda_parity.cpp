@@ -187,6 +187,67 @@ int verify_les_and_force_stats_parity() {
     return 0;
 }
 
+int verify_moving_wall_sponge_les_parity() {
+    const auto mask = aero_rl::test::make_cylinder_mask(96, 48, 24.0, 23.5, 5.0);
+    std::vector<std::size_t> w_idx;
+    std::vector<aero_rl::Scalar> w_ux, w_uy;
+    for (std::size_t y = 0; y < 48; ++y) {
+        for (std::size_t x = 0; x < 96; ++x) {
+            const std::size_t i = y * 96 + x;
+            if (mask[i] != 0) {
+                w_idx.push_back(i);
+                w_ux.push_back(static_cast<aero_rl::Scalar>(-0.008 * (static_cast<double>(y) - 23.5)));
+                w_uy.push_back(static_cast<aero_rl::Scalar>(+0.008 * (static_cast<double>(x) - 24.0)));
+            }
+        }
+    }
+
+    for (const auto model : {aero_rl::CollisionModel::TRT, aero_rl::CollisionModel::BGK}) {
+        aero_rl::SolverConfig cfg;
+        cfg.nx = 96;
+        cfg.ny = 48;
+        cfg.nu = 0.015f;
+        cfg.u_inlet = 0.05f;
+        cfg.collision = model;
+        cfg.smagorinsky_cs = 0.14f;
+        cfg.sponge_width = 16;
+        cfg.sponge_strength = 0.6f;
+
+        auto cpu = aero_rl::create_solver("cpu", cfg);
+        auto cuda = aero_rl::create_solver("cuda", cfg);
+        cpu->set_obstacle_mask(mask.data(), mask.size());
+        cuda->set_obstacle_mask(mask.data(), mask.size());
+        cpu->reset();
+        cuda->reset();
+        cpu->set_wall_velocity_cells(w_idx.data(), w_ux.data(), w_uy.data(), nullptr, w_idx.size());
+        cuda->set_wall_velocity_cells(w_idx.data(), w_ux.data(), w_uy.data(), nullptr, w_idx.size());
+
+        cpu->step(80);
+        cuda->step(80);
+        cpu->save_snapshot();
+        cuda->save_snapshot();
+        cpu->step(20);
+        cuda->step(20);
+        cpu->restore_snapshot();
+        cuda->restore_snapshot();
+
+        const auto sc = cpu->step_and_sample_forces(140, 50, 5);
+        const auto sg = cuda->step_and_sample_forces(140, 50, 5);
+        AERO_CHECK(!sc.diverged && !sg.diverged);
+        std::cout << "[Parity] 2D Ladd+Sponge+LES+Snapshot "
+                  << (model == aero_rl::CollisionModel::TRT ? "TRT" : "BGK") << '\n';
+        if (compare_fields(*cpu, *cuda, 2e-5f) != 0) {
+            return 1;
+        }
+        std::cout << "  fx_mean CPU=" << sc.fx_mean << " CUDA=" << sg.fx_mean
+                  << ", fy_mean CPU=" << sc.fy_mean << " CUDA=" << sg.fy_mean << '\n';
+        AERO_CHECK(std::abs(sc.fx_mean - sg.fx_mean) < 1e-4);
+        AERO_CHECK(std::abs(sc.fy_mean - sg.fy_mean) < 1e-4);
+        AERO_CHECK(std::abs(sc.fy_rms - sg.fy_rms) < 1e-4);
+    }
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -221,5 +282,6 @@ int main() {
     if (verify_warm_start_morph_parity() != 0) return 1;
     if (verify_cuda_device_views_stability() != 0) return 1;
     if (verify_les_and_force_stats_parity() != 0) return 1;
+    if (verify_moving_wall_sponge_les_parity() != 0) return 1;
     return 0;
 }

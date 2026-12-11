@@ -18,6 +18,8 @@ namespace {
 constexpr std::size_t kDivergeCheckInterval = 64;
 // Precomputed 18 * sqrt(2) constant for LBM Smagorinsky eddy-viscosity quadratic root.
 constexpr Scalar kSmagPrefactor = Scalar{25.45584412271571f};
+// Maximum allowed moving-wall speed magnitude (subsonic LBM stability limit, Ma < 0.866).
+constexpr Scalar kMaxWallSpeedSq = Scalar{0.25f};
 
 void validate_config_3d(const SolverConfig& cfg) {
     if (cfg.nx < 4 || cfg.ny < 4 || cfg.nz < 4) {
@@ -40,6 +42,12 @@ void validate_config_3d(const SolverConfig& cfg) {
     if (!std::isfinite(cfg.smagorinsky_cs) || cfg.smagorinsky_cs < Scalar{0}) {
         throw std::invalid_argument(
             "Smagorinsky constant smagorinsky_cs must be finite and >= 0.");
+    }
+    if (cfg.sponge_width >= cfg.nx) {
+        throw std::invalid_argument("Sponge zone width sponge_width must be < nx.");
+    }
+    if (!std::isfinite(cfg.sponge_strength) || cfg.sponge_strength < Scalar{0}) {
+        throw std::invalid_argument("Sponge strength sponge_strength must be finite and >= 0.");
     }
 }
 
@@ -72,12 +80,19 @@ CudaSolver3D::CudaSolver3D(const SolverConfig& config) : config_(config) {
         omega_minus_ = omega_plus_;
     }
     smag_coeff_ = kSmagPrefactor * config_.smagorinsky_cs * config_.smagorinsky_cs;
+    if (config_.sponge_width > 0 && config_.sponge_strength > Scalar{0}) {
+        sponge_x0_ = config_.nx - config_.sponge_width;
+        sponge_inv_w_ = Scalar{1} / static_cast<Scalar>(config_.sponge_width);
+        sponge_strength_ = config_.sponge_strength;
+    }
 
     buffers_.allocate(config_.nx, config_.ny, config_.nz);
+    h_mask_.assign(buffers_.num_cells, std::uint8_t{0});
     reset();
 }
 
 void CudaSolver3D::reset() {
+    clear_wall_velocities();
     AERO_CUDA_CHECK(cudaMemsetAsync(buffers_.d_diverged, 0, sizeof(int), buffers_.stream));
     launch_init_equilibrium_3d(buffers_, config_.rho0, config_.u_inlet);
     AERO_CUDA_CHECK(cudaGetLastError());
@@ -94,6 +109,10 @@ void CudaSolver3D::set_obstacle_mask(const std::uint8_t* mask, std::size_t size)
     if (size != buffers_.num_cells) {
         throw std::invalid_argument("Obstacle mask size must equal nx * ny * nz.");
     }
+    clear_wall_velocities();
+    for (std::size_t i = 0; i < size; ++i) {
+        h_mask_[i] = (mask[i] != 0) ? std::uint8_t{1} : std::uint8_t{0};
+    }
 
     AERO_CUDA_CHECK(cudaMemcpyAsync(
         buffers_.d_mask_staging, mask, size * sizeof(std::uint8_t),
@@ -102,6 +121,140 @@ void CudaSolver3D::set_obstacle_mask(const std::uint8_t* mask, std::size_t size)
     AERO_CUDA_CHECK(cudaGetLastError());
     AERO_CUDA_CHECK(cudaStreamSynchronize(buffers_.stream));
     host_fields_dirty_ = true;
+}
+
+void CudaSolver3D::clear_wall_velocities() {
+    if (!has_wall_velocity_) {
+        return;
+    }
+    launch_clear_wall_velocity_cells_3d(buffers_, active_wall_indices_.size());
+    AERO_CUDA_CHECK(cudaGetLastError());
+    active_wall_indices_.clear();
+    active_wall_ux_.clear();
+    active_wall_uy_.clear();
+    active_wall_uz_.clear();
+    has_wall_velocity_ = false;
+}
+
+void CudaSolver3D::upload_sparse_wall_velocities(
+    const std::size_t* indices,
+    const Scalar* ux,
+    const Scalar* uy,
+    const Scalar* uz,
+    std::size_t count) {
+    buffers_.ensure_wall_velocities_allocated();
+    buffers_.ensure_sparse_wall_capacity(count);
+    AERO_CUDA_CHECK(cudaMemcpyAsync(
+        buffers_.d_active_wall_idx, indices, count * sizeof(std::size_t),
+        cudaMemcpyHostToDevice, buffers_.stream));
+    AERO_CUDA_CHECK(cudaMemcpyAsync(
+        buffers_.d_sparse_wall_ux, ux, count * sizeof(Scalar),
+        cudaMemcpyHostToDevice, buffers_.stream));
+    AERO_CUDA_CHECK(cudaMemcpyAsync(
+        buffers_.d_sparse_wall_uy, uy, count * sizeof(Scalar),
+        cudaMemcpyHostToDevice, buffers_.stream));
+    AERO_CUDA_CHECK(cudaMemcpyAsync(
+        buffers_.d_sparse_wall_uz, uz, count * sizeof(Scalar),
+        cudaMemcpyHostToDevice, buffers_.stream));
+    launch_scatter_wall_velocity_cells_3d(buffers_, count);
+    AERO_CUDA_CHECK(cudaGetLastError());
+    AERO_CUDA_CHECK(cudaStreamSynchronize(buffers_.stream));
+
+    active_wall_indices_.assign(indices, indices + count);
+    active_wall_ux_.assign(ux, ux + count);
+    active_wall_uy_.assign(uy, uy + count);
+    active_wall_uz_.assign(uz, uz + count);
+    has_wall_velocity_ = true;
+}
+
+void CudaSolver3D::set_wall_velocity_cells(
+    const std::size_t* indices,
+    const Scalar* ux,
+    const Scalar* uy,
+    const Scalar* uz,
+    std::size_t count) {
+    if (count == 0) {
+        clear_wall_velocities();
+        return;
+    }
+    if (indices == nullptr || ux == nullptr || uy == nullptr || uz == nullptr) {
+        throw std::invalid_argument(
+            "3D wall velocity indices, ux, uy, and uz pointers must not be null.");
+    }
+
+    bool any_nonzero = false;
+    for (std::size_t k = 0; k < count; ++k) {
+        const std::size_t idx = indices[k];
+        if (idx >= buffers_.num_cells) {
+            throw std::invalid_argument("Wall velocity cell index is out of bounds.");
+        }
+        if (h_mask_[idx] == 0) {
+            throw std::invalid_argument(
+                "Wall velocity cell index must refer to a solid obstacle cell (mask != 0).");
+        }
+        const Scalar vx = ux[k];
+        const Scalar vy = uy[k];
+        const Scalar vz = uz[k];
+        if (!std::isfinite(vx) || !std::isfinite(vy) || !std::isfinite(vz)) {
+            throw std::invalid_argument("Wall velocity components must be finite.");
+        }
+        if (vx * vx + vy * vy + vz * vz >= kMaxWallSpeedSq) {
+            throw std::invalid_argument("Wall velocity magnitude must satisfy |u_w| < 0.5.");
+        }
+        if (vx != Scalar{0} || vy != Scalar{0} || vz != Scalar{0}) {
+            any_nonzero = true;
+        }
+    }
+    if (count > 1) {
+        std::vector<std::size_t> sorted(indices, indices + count);
+        std::sort(sorted.begin(), sorted.end());
+        if (std::adjacent_find(sorted.begin(), sorted.end()) != sorted.end()) {
+            throw std::invalid_argument("Duplicate cell indices in set_wall_velocity_cells.");
+        }
+    }
+
+    clear_wall_velocities();
+    if (!any_nonzero) {
+        return;
+    }
+    upload_sparse_wall_velocities(indices, ux, uy, uz, count);
+}
+
+void CudaSolver3D::save_snapshot() {
+    if (diverged_) {
+        throw std::runtime_error("Cannot save snapshot from a diverged solver state.");
+    }
+    buffers_.ensure_snapshot_allocated();
+    buffers_.copy_state_to_snapshot();
+    AERO_CUDA_CHECK(cudaGetLastError());
+
+    snap_step_count_ = step_count_;
+    snap_h_mask_ = h_mask_;
+    snap_wall_indices_ = active_wall_indices_;
+    snap_wall_ux_ = active_wall_ux_;
+    snap_wall_uy_ = active_wall_uy_;
+    snap_wall_uz_ = active_wall_uz_;
+    has_snapshot_ = true;
+}
+
+void CudaSolver3D::restore_snapshot() {
+    if (!has_snapshot_) {
+        throw std::runtime_error("No snapshot has been saved yet.");
+    }
+    buffers_.copy_snapshot_to_state();
+    AERO_CUDA_CHECK(cudaGetLastError());
+
+    step_count_ = snap_step_count_;
+    h_mask_ = snap_h_mask_;
+    diverged_ = false;
+    host_fields_dirty_ = true;
+
+    clear_wall_velocities();
+    if (!snap_wall_indices_.empty()) {
+        upload_sparse_wall_velocities(
+            snap_wall_indices_.data(), snap_wall_ux_.data(),
+            snap_wall_uy_.data(), snap_wall_uz_.data(), snap_wall_indices_.size());
+    }
 }
 
 void CudaSolver3D::sync_diverged_flag() {
@@ -115,14 +268,20 @@ void CudaSolver3D::sync_diverged_flag() {
     }
 }
 
-void CudaSolver3D::launch_single_step(bool is_channel, bool use_les, bool is_trt) {
+void CudaSolver3D::launch_single_step(
+    bool is_channel, bool use_les, bool use_sponge, bool is_trt) {
     if (use_les) {
         launch_collide_les_3d(
-            buffers_, tau0_, Scalar{3} * config_.nu, smag_coeff_, config_.trt_magic, is_trt);
+            buffers_, tau0_, Scalar{3} * config_.nu, smag_coeff_, config_.trt_magic, is_trt,
+            sponge_x0_, sponge_inv_w_, sponge_strength_);
+    } else if (use_sponge) {
+        launch_collide_sponge_3d(
+            buffers_, tau0_, Scalar{3} * config_.nu, omega_plus_, omega_minus_,
+            config_.trt_magic, is_trt, sponge_x0_, sponge_inv_w_, sponge_strength_);
     } else {
         launch_collide_3d(buffers_, omega_plus_, omega_minus_);
     }
-    launch_stream_and_macro_3d(buffers_, config_.boundary, config_.rho0);
+    launch_stream_and_macro_3d(buffers_, config_.boundary, config_.rho0, has_wall_velocity_);
     if (is_channel) {
         launch_channel_inlet_outlet_3d(buffers_, config_.u_inlet, config_.rho0);
     }
@@ -136,11 +295,12 @@ void CudaSolver3D::step(std::size_t n_steps) {
     const bool is_channel = (config_.boundary == BoundaryCondition::ChannelFreeSlip ||
                              config_.boundary == BoundaryCondition::ChannelNoSlip);
     const bool use_les = (smag_coeff_ > Scalar{0});
+    const bool use_sponge = (sponge_strength_ > Scalar{0});
     const bool is_trt = (config_.collision == CollisionModel::TRT);
     std::size_t since_check = 0;
 
     for (std::size_t s = 0; s < n_steps; ++s) {
-        launch_single_step(is_channel, use_les, is_trt);
+        launch_single_step(is_channel, use_les, use_sponge, is_trt);
         ++step_count_;
         ++since_check;
 
@@ -262,7 +422,8 @@ ForceResult CudaSolver3D::compute_forces() {
     }
     AERO_CUDA_CHECK(
         cudaMemsetAsync(buffers_.d_force_accum, 0, 3 * sizeof(double), buffers_.stream));
-    launch_momentum_exchange_forces_3d(buffers_, config_.boundary);
+    launch_momentum_exchange_forces_3d(
+        buffers_, config_.boundary, config_.rho0, has_wall_velocity_);
     AERO_CUDA_CHECK(cudaGetLastError());
     AERO_CUDA_CHECK(cudaMemcpyAsync(
         buffers_.h_force_accum, buffers_.d_force_accum, 3 * sizeof(double),
@@ -300,6 +461,7 @@ ForceStats CudaSolver3D::step_and_sample_forces(
     const bool is_channel = (config_.boundary == BoundaryCondition::ChannelFreeSlip ||
                              config_.boundary == BoundaryCondition::ChannelNoSlip);
     const bool use_les = (smag_coeff_ > Scalar{0});
+    const bool use_sponge = (sponge_strength_ > Scalar{0});
     const bool is_trt = (config_.collision == CollisionModel::TRT);
 
     AERO_CUDA_CHECK(
@@ -308,7 +470,7 @@ ForceStats CudaSolver3D::step_and_sample_forces(
     std::size_t since_check = 0;
     for (std::size_t k = 0; k < n_samples; ++k) {
         for (std::size_t s = 0; s < sample_stride; ++s) {
-            launch_single_step(is_channel, use_les, is_trt);
+            launch_single_step(is_channel, use_les, use_sponge, is_trt);
             ++step_count_;
             ++since_check;
             if (since_check >= kDivergeCheckInterval) {
@@ -322,7 +484,8 @@ ForceStats CudaSolver3D::step_and_sample_forces(
         }
         AERO_CUDA_CHECK(
             cudaMemsetAsync(buffers_.d_force_accum, 0, 3 * sizeof(double), buffers_.stream));
-        launch_momentum_exchange_forces_3d(buffers_, config_.boundary);
+        launch_momentum_exchange_forces_3d(
+            buffers_, config_.boundary, config_.rho0, has_wall_velocity_);
         launch_accumulate_force_welford_3d(buffers_);
     }
 

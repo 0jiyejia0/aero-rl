@@ -7,10 +7,12 @@ namespace aero_rl::cpu {
 namespace {
 
 // Pull one population arriving at fluid cell (x, y) along direction i from its upstream neighbor.
-// Handles solid obstacles via half-way bounce-back and outer walls according to boundary mode.
+// Handles solid obstacles via half-way bounce-back (+ optional Ladd moving-wall term).
+template <bool kMovingWall>
 Scalar pull_population(
     const CpuGrid& grid,
     BoundaryCondition boundary,
+    Scalar rho0,
     std::ptrdiff_t x,
     std::ptrdiff_t y,
     std::size_t dst,
@@ -46,14 +48,21 @@ Scalar pull_population(
 
     const auto src = static_cast<std::size_t>(sy * nx + sx);
     if (grid.mask[src] != 0) {
-        return grid.f_curr[kOpp[i]][dst]; // Half-way bounce-back off solid obstacle
+        Scalar f_val = grid.f_curr[kOpp[i]][dst]; // Half-way bounce-back off solid obstacle
+        if constexpr (kMovingWall) {
+            // Ladd (1994) moving-wall correction using fixed rho0 (exact ZNMF for symmetric jets):
+            //   f_i(xf, t+1) = f_opp*(xf, t) + 6 * w_i * rho0 * (c_i . u_w(xs))
+            const Scalar cu_w = static_cast<Scalar>(kCx[i]) * grid.wall_ux[src] +
+                                static_cast<Scalar>(kCy[i]) * grid.wall_uy[src];
+            f_val += Scalar{6} * kW[i] * rho0 * cu_w;
+        }
+        return f_val;
     }
     return grid.f_curr[i][src];
 }
 
-} // namespace
-
-void stream_grid(CpuGrid& grid, BoundaryCondition boundary) noexcept {
+template <bool kMovingWall>
+void stream_grid_impl(CpuGrid& grid, BoundaryCondition boundary, Scalar rho0) noexcept {
     const auto nx = static_cast<std::ptrdiff_t>(grid.nx);
     const auto ny = static_cast<std::ptrdiff_t>(grid.ny);
 
@@ -68,9 +77,24 @@ void stream_grid(CpuGrid& grid, BoundaryCondition boundary) noexcept {
             }
             grid.f_next[0][dst] = grid.f_curr[0][dst];
             for (int i = 1; i < kQ; ++i) {
-                grid.f_next[i][dst] = pull_population(grid, boundary, x, y, dst, i);
+                grid.f_next[i][dst] =
+                    pull_population<kMovingWall>(grid, boundary, rho0, x, y, dst, i);
             }
         }
+    }
+}
+
+} // namespace
+
+void stream_grid(
+    CpuGrid& grid,
+    BoundaryCondition boundary,
+    Scalar rho0,
+    bool has_wall_velocity) noexcept {
+    if (has_wall_velocity) {
+        stream_grid_impl<true>(grid, boundary, rho0);
+    } else {
+        stream_grid_impl<false>(grid, boundary, rho0);
     }
 }
 

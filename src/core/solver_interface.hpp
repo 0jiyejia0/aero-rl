@@ -52,6 +52,8 @@ struct SolverConfig {
     BoundaryCondition boundary = BoundaryCondition::ChannelFreeSlip;
     std::size_t nz = 1;       // Grid depth: nz == 1 selects 2D D2Q9; nz >= 4 selects 3D D3Q19
     Scalar smagorinsky_cs = 0.0f; // Smagorinsky LES constant C_s (0.0 disables subgrid model)
+    std::size_t sponge_width = 0; // East outlet sponge zone width in cells (0 disables)
+    Scalar sponge_strength = 0.0f; // Peak quadratic viscosity boost Delta_tau at east outlet
 };
 
 // Raw hydrodynamic force acting on solid obstacle cells (mask != 0) in lattice units.
@@ -84,7 +86,27 @@ public:
     virtual void reset() = 0;
 
     // Set obstacle mask as a flat row-major byte buffer (size == nx * ny * nz; 0 = fluid, non-zero = solid).
+    // Clears any active moving-wall velocities while preserving saved snapshots.
     virtual void set_obstacle_mask(const std::uint8_t* mask, std::size_t size) = 0;
+
+    // Sparsely replace moving-wall / synthetic-jet velocities on solid obstacle cells (mask != 0).
+    // Indices are unique flat row-major cell indices in [0, nx * ny * nz); |u_w| < 0.5.
+    // On 2D solvers (nz == 1), uz may be nullptr. Passing count == 0 clears wall velocities.
+    virtual void set_wall_velocity_cells(
+        const std::size_t* indices,
+        const Scalar* ux,
+        const Scalar* uy,
+        const Scalar* uz,
+        std::size_t count) = 0;
+
+    // Clear all moving-wall velocities and revert to the stationary-wall fast path.
+    virtual void clear_wall_velocities() = 0;
+
+    // Single-slot opaque state snapshot (lazy-allocated; VRAM D2D copy on CUDA).
+    // save_snapshot() throws std::runtime_error if diverged; restore_snapshot() throws if empty.
+    virtual void save_snapshot() = 0;
+    virtual void restore_snapshot() = 0;
+    [[nodiscard]] virtual bool has_snapshot() const noexcept = 0;
 
     // Advance simulation by n_steps LBM iterations without heap allocations.
     // Exits early if divergence is detected.

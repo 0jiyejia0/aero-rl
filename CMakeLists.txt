@@ -15,9 +15,11 @@ include(CTest)
 add_library(aero_rl_core STATIC
     src/core/factory.cpp
     src/core/cpu/d2q9/boundaries.cpp
+    src/core/cpu/d2q9/collide.cpp
     src/core/cpu/d2q9/forces.cpp
     src/core/cpu/d2q9/solver.cpp
     src/core/cpu/d3q19/boundaries.cpp
+    src/core/cpu/d3q19/collide.cpp
     src/core/cpu/d3q19/forces.cpp
     src/core/cpu/d3q19/solver.cpp
 )

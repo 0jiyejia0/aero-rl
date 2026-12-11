@@ -4,8 +4,10 @@
 #include <cmath>
 #include <cstddef>
 #include <stdexcept>
+#include <vector>
 
 #include "core/cpu/d3q19/boundaries.hpp"
+#include "core/cpu/d3q19/collide.hpp"
 #include "core/cpu/d3q19/forces.hpp"
 
 namespace aero_rl::cpu::d3q19 {
@@ -14,6 +16,8 @@ namespace {
 
 // Precomputed 18 * sqrt(2) constant for LBM Smagorinsky eddy-viscosity quadratic root.
 constexpr Scalar kSmagPrefactor = Scalar{25.45584412271571f};
+// Maximum allowed moving-wall speed magnitude (subsonic LBM stability limit, Ma < 0.866).
+constexpr Scalar kMaxWallSpeedSq = Scalar{0.25f};
 
 void validate_config_3d(const SolverConfig& cfg) {
     if (cfg.nx < 4 || cfg.ny < 4 || cfg.nz < 4) {
@@ -36,6 +40,12 @@ void validate_config_3d(const SolverConfig& cfg) {
     if (!std::isfinite(cfg.smagorinsky_cs) || cfg.smagorinsky_cs < Scalar{0}) {
         throw std::invalid_argument(
             "Smagorinsky constant smagorinsky_cs must be finite and >= 0.");
+    }
+    if (cfg.sponge_width >= cfg.nx) {
+        throw std::invalid_argument("Sponge zone width sponge_width must be < nx.");
+    }
+    if (!std::isfinite(cfg.sponge_strength) || cfg.sponge_strength < Scalar{0}) {
+        throw std::invalid_argument("Sponge strength sponge_strength must be finite and >= 0.");
     }
 }
 
@@ -114,12 +124,18 @@ CpuSolver3D::CpuSolver3D(const SolverConfig& config) : config_(config) {
         omega_minus_ = omega_plus_;
     }
     smag_coeff_ = kSmagPrefactor * config_.smagorinsky_cs * config_.smagorinsky_cs;
+    if (config_.sponge_width > 0 && config_.sponge_strength > Scalar{0}) {
+        sponge_x0_ = config_.nx - config_.sponge_width;
+        sponge_inv_w_ = Scalar{1} / static_cast<Scalar>(config_.sponge_width);
+        sponge_strength_ = config_.sponge_strength;
+    }
 
     grid_.allocate(config_.nx, config_.ny, config_.nz);
     reset();
 }
 
 void CpuSolver3D::reset() {
+    clear_wall_velocities();
     for (std::size_t idx = 0; idx < grid_.num_cells; ++idx) {
         const Scalar ux_init = (grid_.mask[idx] != 0) ? Scalar{0} : config_.u_inlet;
         set_cell_equilibrium(grid_, idx, config_.rho0, ux_init, Scalar{0}, Scalar{0});
@@ -135,6 +151,7 @@ void CpuSolver3D::set_obstacle_mask(const std::uint8_t* mask, std::size_t size) 
     if (size != grid_.num_cells) {
         throw std::invalid_argument("Obstacle mask size must equal nx * ny * nz.");
     }
+    clear_wall_velocities();
 
     for (std::size_t idx = 0; idx < grid_.num_cells; ++idx) {
         const std::uint8_t new_solid = (mask[idx] != 0) ? std::uint8_t{1} : std::uint8_t{0};
@@ -146,20 +163,160 @@ void CpuSolver3D::set_obstacle_mask(const std::uint8_t* mask, std::size_t size) 
     }
 }
 
+void CpuSolver3D::clear_wall_velocities() {
+    if (!has_wall_velocity_) {
+        return;
+    }
+    for (const std::size_t idx : active_wall_indices_) {
+        grid_.wall_ux[idx] = Scalar{0};
+        grid_.wall_uy[idx] = Scalar{0};
+        grid_.wall_uz[idx] = Scalar{0};
+    }
+    active_wall_indices_.clear();
+    has_wall_velocity_ = false;
+}
+
+void CpuSolver3D::set_wall_velocity_cells(
+    const std::size_t* indices,
+    const Scalar* ux,
+    const Scalar* uy,
+    const Scalar* uz,
+    std::size_t count) {
+    if (count == 0) {
+        clear_wall_velocities();
+        return;
+    }
+    if (indices == nullptr || ux == nullptr || uy == nullptr || uz == nullptr) {
+        throw std::invalid_argument(
+            "3D wall velocity indices, ux, uy, and uz pointers must not be null.");
+    }
+
+    bool any_nonzero = false;
+    for (std::size_t k = 0; k < count; ++k) {
+        const std::size_t idx = indices[k];
+        if (idx >= grid_.num_cells) {
+            throw std::invalid_argument("Wall velocity cell index is out of bounds.");
+        }
+        if (grid_.mask[idx] == 0) {
+            throw std::invalid_argument(
+                "Wall velocity cell index must refer to a solid obstacle cell (mask != 0).");
+        }
+        const Scalar vx = ux[k];
+        const Scalar vy = uy[k];
+        const Scalar vz = uz[k];
+        if (!std::isfinite(vx) || !std::isfinite(vy) || !std::isfinite(vz)) {
+            throw std::invalid_argument("Wall velocity components must be finite.");
+        }
+        if (vx * vx + vy * vy + vz * vz >= kMaxWallSpeedSq) {
+            throw std::invalid_argument("Wall velocity magnitude must satisfy |u_w| < 0.5.");
+        }
+        if (vx != Scalar{0} || vy != Scalar{0} || vz != Scalar{0}) {
+            any_nonzero = true;
+        }
+    }
+    if (count > 1) {
+        std::vector<std::size_t> sorted(indices, indices + count);
+        std::sort(sorted.begin(), sorted.end());
+        if (std::adjacent_find(sorted.begin(), sorted.end()) != sorted.end()) {
+            throw std::invalid_argument("Duplicate cell indices in set_wall_velocity_cells.");
+        }
+    }
+
+    clear_wall_velocities();
+    if (!any_nonzero) {
+        return;
+    }
+    grid_.ensure_wall_velocities_allocated();
+    active_wall_indices_.assign(indices, indices + count);
+    for (std::size_t k = 0; k < count; ++k) {
+        const std::size_t idx = indices[k];
+        grid_.wall_ux[idx] = ux[k];
+        grid_.wall_uy[idx] = uy[k];
+        grid_.wall_uz[idx] = uz[k];
+    }
+    has_wall_velocity_ = true;
+}
+
+void CpuSolver3D::save_snapshot() {
+    if (diverged_) {
+        throw std::runtime_error("Cannot save snapshot from a diverged solver state.");
+    }
+    for (int i = 0; i < kQ; ++i) {
+        snapshot_.f_curr[i] = grid_.f_curr[i];
+    }
+    snapshot_.rho = grid_.rho;
+    snapshot_.ux = grid_.ux;
+    snapshot_.uy = grid_.uy;
+    snapshot_.uz = grid_.uz;
+    snapshot_.mask = grid_.mask;
+    snapshot_.step_count = step_count_;
+
+    snapshot_.wall_indices = active_wall_indices_;
+    snapshot_.wall_ux.resize(active_wall_indices_.size());
+    snapshot_.wall_uy.resize(active_wall_indices_.size());
+    snapshot_.wall_uz.resize(active_wall_indices_.size());
+    for (std::size_t k = 0; k < active_wall_indices_.size(); ++k) {
+        const std::size_t idx = active_wall_indices_[k];
+        snapshot_.wall_ux[k] = grid_.wall_ux[idx];
+        snapshot_.wall_uy[k] = grid_.wall_uy[idx];
+        snapshot_.wall_uz[k] = grid_.wall_uz[idx];
+    }
+    snapshot_.valid = true;
+}
+
+void CpuSolver3D::restore_snapshot() {
+    if (!snapshot_.valid) {
+        throw std::runtime_error("No snapshot has been saved yet.");
+    }
+    for (int i = 0; i < kQ; ++i) {
+        grid_.f_curr[i] = snapshot_.f_curr[i];
+    }
+    grid_.rho = snapshot_.rho;
+    grid_.ux = snapshot_.ux;
+    grid_.uy = snapshot_.uy;
+    grid_.uz = snapshot_.uz;
+    grid_.mask = snapshot_.mask;
+    step_count_ = snapshot_.step_count;
+    diverged_ = false;
+
+    clear_wall_velocities();
+    if (!snapshot_.wall_indices.empty()) {
+        grid_.ensure_wall_velocities_allocated();
+        active_wall_indices_ = snapshot_.wall_indices;
+        for (std::size_t k = 0; k < active_wall_indices_.size(); ++k) {
+            const std::size_t idx = active_wall_indices_[k];
+            grid_.wall_ux[idx] = snapshot_.wall_ux[k];
+            grid_.wall_uy[idx] = snapshot_.wall_uy[k];
+            grid_.wall_uz[idx] = snapshot_.wall_uz[k];
+        }
+        has_wall_velocity_ = true;
+    }
+}
+
 void CpuSolver3D::step(std::size_t n_steps) {
     const bool is_channel = (config_.boundary == BoundaryCondition::ChannelFreeSlip ||
                              config_.boundary == BoundaryCondition::ChannelNoSlip);
     const bool use_les = (smag_coeff_ > Scalar{0});
+    const bool use_sponge = (sponge_strength_ > Scalar{0});
+    const bool is_trt = (config_.collision == CollisionModel::TRT);
+    const Scalar three_nu = Scalar{3} * config_.nu;
+
     for (std::size_t s = 0; s < n_steps; ++s) {
         if (diverged_) {
             break;
         }
         if (use_les) {
-            collide_step_les();
+            collide_les(
+                grid_, tau0_, three_nu, smag_coeff_, config_.trt_magic, is_trt,
+                sponge_x0_, sponge_inv_w_, sponge_strength_);
+        } else if (use_sponge) {
+            collide_sponge(
+                grid_, tau0_, three_nu, omega_plus_, omega_minus_, config_.trt_magic, is_trt,
+                sponge_x0_, sponge_inv_w_, sponge_strength_);
         } else {
-            collide_step();
+            collide_laminar(grid_, omega_plus_, omega_minus_);
         }
-        stream_grid(grid_, config_.boundary);
+        stream_grid(grid_, config_.boundary, config_.rho0, has_wall_velocity_);
         if (is_channel) {
             apply_west_inlet(grid_, config_.u_inlet);
             apply_east_outlet(grid_, config_.rho0);
@@ -167,130 +324,6 @@ void CpuSolver3D::step(std::size_t n_steps) {
         grid_.swap_buffers();
         update_macroscopic();
         ++step_count_;
-    }
-}
-
-void CpuSolver3D::collide_step() noexcept {
-    const Scalar wp = omega_plus_;
-    const Scalar wm = omega_minus_;
-    const std::size_t n = grid_.num_cells;
-
-    // Unified TRT/BGK collision over the 9 opposite pairs (i, i + 1):
-    //   f_i*   = f_i   - wp * (f_i+ - feq_i+) - wm * (f_i- - feq_i-)
-    //   f_opp* = f_opp - wp * (f_i+ - feq_i+) + wm * (f_i- - feq_i-)
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static)
-#endif
-    for (std::size_t idx = 0; idx < n; ++idx) {
-        if (grid_.mask[idx] != 0) {
-            continue;
-        }
-        const Scalar rho = grid_.rho[idx];
-        const Scalar ux = grid_.ux[idx];
-        const Scalar uy = grid_.uy[idx];
-        const Scalar uz = grid_.uz[idx];
-        const Scalar u_sq_term = Scalar{1} - Scalar{1.5f} * (ux * ux + uy * uy + uz * uz);
-
-        const Scalar f0 = grid_.f_curr[0][idx];
-        grid_.f_curr[0][idx] = f0 - wp * (f0 - kW[0] * rho * u_sq_term);
-
-        for (int i = 1; i < kQ; i += 2) {
-            const int opp = i + 1;
-            const Scalar fi = grid_.f_curr[i][idx];
-            const Scalar fo = grid_.f_curr[opp][idx];
-            const Scalar cu = static_cast<Scalar>(kCx[i]) * ux +
-                              static_cast<Scalar>(kCy[i]) * uy +
-                              static_cast<Scalar>(kCz[i]) * uz;
-
-            const Scalar w_rho = kW[i] * rho;
-            const Scalar d_plus =
-                wp * (Scalar{0.5f} * (fi + fo) - w_rho * (u_sq_term + Scalar{4.5f} * cu * cu));
-            const Scalar d_minus =
-                wm * (Scalar{0.5f} * (fi - fo) - w_rho * (Scalar{3} * cu));
-
-            grid_.f_curr[i][idx] = fi - d_plus - d_minus;
-            grid_.f_curr[opp][idx] = fo - d_plus + d_minus;
-        }
-    }
-}
-
-void CpuSolver3D::collide_step_les() noexcept {
-    const Scalar tau0 = tau0_;
-    const Scalar tau0_sq = tau0 * tau0;
-    const Scalar three_nu = Scalar{3} * config_.nu;
-    const Scalar smag_coeff = smag_coeff_;
-    const Scalar trt_magic = config_.trt_magic;
-    const bool is_trt = (config_.collision == CollisionModel::TRT);
-    const std::size_t n = grid_.num_cells;
-
-    // Two-pass per-cell register Smagorinsky LES (avoids 19-element local array spills):
-    // Pass 1 accumulates symmetric non-equilibrium stress Pi_ab^neq across the 9 pairs;
-    // Pass 2 relaxes f0 and all 9 pairs with local (wp_eff, wm_eff) from L1-hot populations.
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static)
-#endif
-    for (std::size_t idx = 0; idx < n; ++idx) {
-        if (grid_.mask[idx] != 0) {
-            continue;
-        }
-        const Scalar rho = grid_.rho[idx];
-        const Scalar ux = grid_.ux[idx];
-        const Scalar uy = grid_.uy[idx];
-        const Scalar uz = grid_.uz[idx];
-        const Scalar u_sq_term = Scalar{1} - Scalar{1.5f} * (ux * ux + uy * uy + uz * uz);
-
-        Scalar pi_xx = Scalar{0};
-        Scalar pi_yy = Scalar{0};
-        Scalar pi_zz = Scalar{0};
-        Scalar pi_xy = Scalar{0};
-        Scalar pi_xz = Scalar{0};
-        Scalar pi_yz = Scalar{0};
-        for (int i = 1; i < kQ; i += 2) {
-            const Scalar fi = grid_.f_curr[i][idx];
-            const Scalar fo = grid_.f_curr[i + 1][idx];
-            const Scalar cx = static_cast<Scalar>(kCx[i]);
-            const Scalar cy = static_cast<Scalar>(kCy[i]);
-            const Scalar cz = static_cast<Scalar>(kCz[i]);
-            const Scalar cu = cx * ux + cy * uy + cz * uz;
-            const Scalar two_fp_neq =
-                (fi + fo) - Scalar{2} * kW[i] * rho * (u_sq_term + Scalar{4.5f} * cu * cu);
-            pi_xx += (cx * cx) * two_fp_neq;
-            pi_yy += (cy * cy) * two_fp_neq;
-            pi_zz += (cz * cz) * two_fp_neq;
-            pi_xy += (cx * cy) * two_fp_neq;
-            pi_xz += (cx * cz) * two_fp_neq;
-            pi_yz += (cy * cz) * two_fp_neq;
-        }
-
-        const Scalar q_neq = std::sqrt(
-            pi_xx * pi_xx + pi_yy * pi_yy + pi_zz * pi_zz +
-            Scalar{2} * (pi_xy * pi_xy + pi_xz * pi_xz + pi_yz * pi_yz));
-        const Scalar inv_rho = (rho > Scalar{0}) ? (Scalar{1} / rho) : Scalar{0};
-        const Scalar smag_term = smag_coeff * q_neq * inv_rho;
-        const Scalar root = std::sqrt(tau0_sq + smag_term);
-        const Scalar delta_tau = smag_term / (Scalar{2} * (tau0 + root));
-        const Scalar wp_eff = Scalar{1} / (tau0 + delta_tau);
-        const Scalar wm_eff = is_trt
-            ? (Scalar{1} / (trt_magic / (three_nu + delta_tau) + Scalar{0.5f}))
-            : wp_eff;
-
-        const Scalar f0 = grid_.f_curr[0][idx];
-        grid_.f_curr[0][idx] = f0 - wp_eff * (f0 - kW[0] * rho * u_sq_term);
-        for (int i = 1; i < kQ; i += 2) {
-            const int opp = i + 1;
-            const Scalar fi = grid_.f_curr[i][idx];
-            const Scalar fo = grid_.f_curr[opp][idx];
-            const Scalar cu = static_cast<Scalar>(kCx[i]) * ux +
-                              static_cast<Scalar>(kCy[i]) * uy +
-                              static_cast<Scalar>(kCz[i]) * uz;
-            const Scalar w_rho = kW[i] * rho;
-            const Scalar d_plus =
-                wp_eff * (Scalar{0.5f} * (fi + fo) - w_rho * (u_sq_term + Scalar{4.5f} * cu * cu));
-            const Scalar d_minus =
-                wm_eff * (Scalar{0.5f} * (fi - fo) - w_rho * (Scalar{3} * cu));
-            grid_.f_curr[i][idx] = fi - d_plus - d_minus;
-            grid_.f_curr[opp][idx] = fo - d_plus + d_minus;
-        }
     }
 }
 
@@ -337,7 +370,8 @@ ForceResult CpuSolver3D::compute_forces() {
     if (diverged_ || step_count_ == 0) {
         return ForceResult{0.0, 0.0, 0.0};
     }
-    return compute_obstacle_forces(grid_, config_.boundary, diverged_);
+    return compute_obstacle_forces(
+        grid_, config_.boundary, config_.rho0, has_wall_velocity_, diverged_);
 }
 
 ForceStats CpuSolver3D::step_and_sample_forces(
@@ -358,7 +392,6 @@ ForceStats CpuSolver3D::step_and_sample_forces(
         }
     }
 
-    // Welford one-pass mean & variance avoids heap allocations and cancellation under large mean.
     double fx_mean = 0.0;
     double fy_mean = 0.0;
     double fz_mean = 0.0;

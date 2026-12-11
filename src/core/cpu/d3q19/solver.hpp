@@ -15,6 +15,16 @@ public:
 
     void reset() override;
     void set_obstacle_mask(const std::uint8_t* mask, std::size_t size) override;
+    void set_wall_velocity_cells(
+        const std::size_t* indices,
+        const Scalar* ux,
+        const Scalar* uy,
+        const Scalar* uz,
+        std::size_t count) override;
+    void clear_wall_velocities() override;
+    void save_snapshot() override;
+    void restore_snapshot() override;
+    [[nodiscard]] bool has_snapshot() const noexcept override { return snapshot_.valid; }
     void step(std::size_t n_steps = 1) override;
 
     [[nodiscard]] FieldView density() const noexcept override;
@@ -42,8 +52,6 @@ public:
     void sync_for_external_stream(std::uintptr_t /*consumer_stream*/ = 0) const override {}
 
 private:
-    void collide_step() noexcept;
-    void collide_step_les() noexcept;
     void update_macroscopic() noexcept;
 
     SolverConfig config_;
@@ -52,8 +60,14 @@ private:
     Scalar omega_plus_ = Scalar{1};
     Scalar omega_minus_ = Scalar{1};
     Scalar smag_coeff_ = Scalar{0};
+    std::size_t sponge_x0_ = 0;
+    Scalar sponge_inv_w_ = Scalar{0};
+    Scalar sponge_strength_ = Scalar{0};
     std::size_t step_count_ = 0;
     bool diverged_ = false;
+    bool has_wall_velocity_ = false;
+    std::vector<std::size_t> active_wall_indices_;
+    CpuSnapshot3D snapshot_;
 };
 
 [[nodiscard]] std::unique_ptr<ISolver> create_cpu_solver_3d(const SolverConfig& config);
