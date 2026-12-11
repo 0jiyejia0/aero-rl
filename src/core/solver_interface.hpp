@@ -51,6 +51,7 @@ struct SolverConfig {
     Scalar trt_magic = 0.25f; // Magic parameter Lambda = (tau_plus - 0.5) * (tau_minus - 0.5)
     BoundaryCondition boundary = BoundaryCondition::ChannelFreeSlip;
     std::size_t nz = 1;       // Grid depth: nz == 1 selects 2D D2Q9; nz >= 4 selects 3D D3Q19
+    Scalar smagorinsky_cs = 0.0f; // Smagorinsky LES constant C_s (0.0 disables subgrid model)
 };
 
 // Raw hydrodynamic force acting on solid obstacle cells (mask != 0) in lattice units.
@@ -59,6 +60,19 @@ struct ForceResult {
     double fx = 0.0; // Drag force along +x
     double fy = 0.0; // Lift force along +y
     double fz = 0.0; // Spanwise force along +z (always 0.0 for 2D solvers)
+};
+
+// Aggregated hydrodynamic force statistics over a trailing sampling window.
+// f*_rms are mean-centered (fluctuating) RMS values: sqrt(mean((f_k - f_mean)^2)).
+struct ForceStats {
+    double fx_mean = 0.0;
+    double fy_mean = 0.0;
+    double fz_mean = 0.0;
+    double fx_rms = 0.0;
+    double fy_rms = 0.0;
+    double fz_rms = 0.0;
+    std::size_t sample_count = 0;
+    bool diverged = false;
 };
 
 class ISolver {
@@ -94,6 +108,14 @@ public:
     // Compute hydrodynamic force on obstacle cells via the momentum-exchange method.
     // Non-const so implementations can flag divergence on non-finite values or use scratch buffers.
     [[nodiscard]] virtual ForceResult compute_forces() = 0;
+
+    // Advance total_steps iterations and aggregate obstacle forces every sample_stride steps
+    // over the trailing sample_window (n_samples = sample_window / sample_stride, zero heap alloc).
+    // Exits early on divergence and returns zeroed stats with diverged == true.
+    [[nodiscard]] virtual ForceStats step_and_sample_forces(
+        std::size_t total_steps,
+        std::size_t sample_window,
+        std::size_t sample_stride = 1) = 0;
 
     // Global diagnostics and solver metadata.
     [[nodiscard]] virtual double total_mass() const = 0;

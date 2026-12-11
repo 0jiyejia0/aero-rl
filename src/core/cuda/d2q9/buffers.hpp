@@ -30,6 +30,7 @@ struct CudaBuffers {
     std::uint8_t* d_mask_staging = nullptr;
     int* d_diverged = nullptr;
     double* d_force_accum = nullptr;
+    double* d_force_stats = nullptr; // [count, fx_mean, fy_mean, fx_m2, fy_m2]
     double* d_mass_accum = nullptr;
 
     // Pinned host staging buffers (fixed addresses for lifetime of solver -> zero-copy NumPy views)
@@ -38,6 +39,7 @@ struct CudaBuffers {
     Scalar* h_uy = nullptr;
     int* h_diverged = nullptr;
     double* h_force_accum = nullptr;
+    double* h_force_stats = nullptr;
     double* h_mass_accum = nullptr;
 
     cudaStream_t stream = nullptr;
@@ -70,6 +72,7 @@ struct CudaBuffers {
             alloc_device(d_mask_staging, num_cells);
             alloc_device(d_diverged, 1);
             alloc_device(d_force_accum, 2);
+            alloc_device(d_force_stats, 5);
             alloc_device(d_mass_accum, 1);
 
             alloc_pinned(h_rho, num_cells);
@@ -77,6 +80,7 @@ struct CudaBuffers {
             alloc_pinned(h_uy, num_cells);
             alloc_pinned(h_diverged, 1);
             alloc_pinned(h_force_accum, 2);
+            alloc_pinned(h_force_stats, 5);
             alloc_pinned(h_mass_accum, 1);
 
             AERO_CUDA_CHECK(cudaMemsetAsync(d_mask, 0, num_cells * sizeof(std::uint8_t), stream));
@@ -103,6 +107,7 @@ struct CudaBuffers {
         free_device_nothrow(d_mask_staging);
         free_device_nothrow(d_diverged);
         free_device_nothrow(d_force_accum);
+        free_device_nothrow(d_force_stats);
         free_device_nothrow(d_mass_accum);
 
         free_pinned_nothrow(h_rho);
@@ -110,6 +115,7 @@ struct CudaBuffers {
         free_pinned_nothrow(h_uy);
         free_pinned_nothrow(h_diverged);
         free_pinned_nothrow(h_force_accum);
+        free_pinned_nothrow(h_force_stats);
         free_pinned_nothrow(h_mass_accum);
 
         if (sync_event != nullptr) {

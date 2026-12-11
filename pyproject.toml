@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "aero-rl"
-version = "0.1.0"
+version = "0.3.0"
 description = "Lightweight C++23 / Python 2D LBM CFD environment for Reinforcement Learning"
 readme = "README.md"
 license = { file = "LICENSE" }

@@ -12,6 +12,7 @@ from aero_rl import (
     CollisionModel,
     DeviceType,
     ForceResult,
+    ForceStats,
     SolverConfig,
     available_backends,
     create_solver,
@@ -38,7 +39,8 @@ def test_config_enums_and_metadata() -> None:
         boundary=BoundaryCondition.ChannelFreeSlip,
     )
     assert "SolverConfig" in repr(cfg)
-    assert aero_rl.__version__ == "0.1.0"
+    assert cfg.smagorinsky_cs == pytest.approx(0.0)
+    assert aero_rl.__version__ == "0.3.0"
 
     solver = create_solver("cpu", cfg)
     assert solver.device() == DeviceType.CPU
@@ -54,6 +56,13 @@ def test_config_enums_and_metadata() -> None:
     assert f.fx == pytest.approx(1.25)
     assert f.fy == pytest.approx(-0.5)
     assert "ForceResult" in repr(f)
+
+    fs = ForceStats(fx_mean=0.5, fy_rms=0.1, sample_count=10, diverged=False)
+    assert fs.fx_mean == pytest.approx(0.5)
+    assert fs.fy_rms == pytest.approx(0.1)
+    assert fs.sample_count == 10
+    assert not fs.diverged
+    assert "ForceStats" in repr(fs)
 
 
 def test_zero_copy_views_and_inplace_updates() -> None:
@@ -196,6 +205,9 @@ def test_unavailable_backend_and_invalid_config_raise_value_error() -> None:
         SolverConfig(nx=16, ny=12, rho0=-1.0),
         SolverConfig(nx=16, ny=12, u_inlet=1.0),
         SolverConfig(nx=16, ny=12, nu=float("nan")),
+        SolverConfig(nx=16, ny=12, smagorinsky_cs=-0.1),
+        SolverConfig(nx=16, ny=12, smagorinsky_cs=float("nan")),
+        SolverConfig(nx=16, ny=12, smagorinsky_cs=float("inf")),
     ):
         with pytest.raises(ValueError):
             create_solver("cpu", bad_cfg)

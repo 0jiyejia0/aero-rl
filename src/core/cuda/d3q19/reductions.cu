@@ -115,6 +115,36 @@ __global__ void total_mass_3d_kernel(
     }
 }
 
+// Single-thread device Welford accumulator avoids per-sample host-GPU sync in sampling windows.
+__global__ void accumulate_force_welford_3d_kernel(
+    const double* d_force_accum, double* d_force_stats, int* d_diverged) {
+    if (*d_diverged != 0) {
+        return;
+    }
+    const double fx = d_force_accum[0];
+    const double fy = d_force_accum[1];
+    const double fz = d_force_accum[2];
+    if (!isfinite(fx) || !isfinite(fy) || !isfinite(fz)) {
+        atomicOr(d_diverged, 1);
+        return;
+    }
+    const double k = d_force_stats[0] + 1.0;
+    d_force_stats[0] = k;
+    const double inv_k = 1.0 / k;
+
+    const double dx = fx - d_force_stats[1];
+    d_force_stats[1] += dx * inv_k;
+    d_force_stats[4] += dx * (fx - d_force_stats[1]);
+
+    const double dy = fy - d_force_stats[2];
+    d_force_stats[2] += dy * inv_k;
+    d_force_stats[5] += dy * (fy - d_force_stats[2]);
+
+    const double dz = fz - d_force_stats[3];
+    d_force_stats[3] += dz * inv_k;
+    d_force_stats[6] += dz * (fz - d_force_stats[3]);
+}
+
 } // namespace
 
 void launch_momentum_exchange_forces_3d(const CudaBuffers3D& buf, BoundaryCondition boundary) {
@@ -122,6 +152,11 @@ void launch_momentum_exchange_forces_3d(const CudaBuffers3D& buf, BoundaryCondit
     const unsigned int grid = grid_dim_1d(buf.num_cells, kBlockSize);
     momentum_exchange_force_3d_kernel<<<grid, kBlockSize, 0, buf.stream>>>(
         buf.d_f_curr, buf.d_mask, buf.nx, buf.ny, buf.nz, periodic, buf.d_force_accum);
+}
+
+void launch_accumulate_force_welford_3d(const CudaBuffers3D& buf) {
+    accumulate_force_welford_3d_kernel<<<1, 1, 0, buf.stream>>>(
+        buf.d_force_accum, buf.d_force_stats, buf.d_diverged);
 }
 
 void launch_total_mass_3d(const CudaBuffers3D& buf) {

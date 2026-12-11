@@ -4,8 +4,8 @@
 
 ## 1. Current Phase
 
-- **阶段：** **v0.2.0 封版完成**（2D D2Q9 + 3D D3Q19 对称目录重构、CPU/CUDA 核心、2D/3D DLPack、三大 Gymnasium 环境、正交三视图与 ParaView 级 PyVista 3D 透视展示动图全线就绪）。
-- **当前目标：** 已完成 `src/core/{cpu,cuda}/{d2q9,d3q19}/` 平级对称整理与可选 `[viz3d]` PyVista 360° 3D 机翼翼尖涡透视展示动图封版润色。
+- **阶段：** **v0.3a 完成**（版本号同步至 `0.3.0`；2D D2Q9 + 3D D3Q19 CPU/CUDA 寄存器级 Smagorinsky LES 亚格子湍流模型与 `ISolver::step_and_sample_forces` 区间受力聚合全线就绪）。
+- **当前目标：** 下一轮聚焦 `v0.3b`（动壁面/射流边界与出口海绵层），进一步提升高雷诺数通道绕流声波吸收与主动流控能力。
 
 ## 2. Completed
 
@@ -39,11 +39,17 @@
 - [x] **v0.2.0 封版润色（`src/core/` 对称目录整理 + 可选 PyVista 3D 透视展示动图）**：
   - 任务 A（纯路径整理，零物理/API 变更）：将现有 2D CPU 7 文件移入 `src/core/cpu/d2q9/`、2D CUDA 8 文件移入 `src/core/cuda/d2q9/`（`cuda_utils.hpp` 留顶层供 2D/3D 共享），与 `d3q19/` 平级对称并列；同步更新 `CMakeLists.txt` 与 `factory.cpp`，`src/bindings/` 零改动。
   - 任务 B（可选 `[viz3d]` 3D 透视动图）：`pyproject.toml` 新增独立可选组 `viz3d = ["pyvista>=0.44"]`；新增 `examples/render_wing3d_showcase.py`（延迟导入 `pyvista`，`128×64×64`, `Re=100` RTX 4070 Ti SUPER CUDA 稳态跑出 `Cl/Cd=+0.9170`, `Cs=-3.76e-7`），固定经典 45° 等轴测视角渲染解析 CAD 光滑机翼 + 双层半透明红蓝 $\omega_x$ 翼尖涡管 + 沿三维螺旋流线按局部速度推进的无缝循环发光示踪流带，导出 `docs/assets/wing3d_showcase_3d.gif`（1.17 MB, 36 帧）并挂入 `README.md`。
-- **当前代码与测试状态：** `build/` CTest（5/5）、`build-cuda/` CTest（7/7）、`ruff check python/ tests/ examples/` 与 `pytest tests/python/`（56/56）全部零告警全绿；全部源码与测试文件严格满足单文件 ≤ 300 行、单函数 ≤ 50 行规范。
+- [x] **v0.3a（Smagorinsky LES 2D+3D CPU/CUDA + `ISolver` 区间受力聚合 + 版本号同步 `0.3.0`）**：
+  - **最小接口扩展与版本对齐**：`SolverConfig` 末尾追加 `smagorinsky_cs = 0.0f`（校验有限且 `>= 0`）；新增 `ForceStats` 与 `ISolver::step_and_sample_forces(total_steps, sample_window, sample_stride = 1)`（Python 绑定释放 GIL 并公开导出 `ForceStats`）；同步 `CMakeLists.txt`、`pyproject.toml`、`python/aero_rl/__init__.py` 与 `test_bindings.py` 版本号至 `0.3.0`。
+  - **零额外全局内存 Smagorinsky LES**：在 `d2q9/` 与 `d3q19/` CPU/CUDA 碰撞核中按宿主 `smag_coeff > 0` 分派独立 LES 路径（`cs == 0` 路径完全不动、零性能回退）；寄存器内由相反配对偶非平衡分量累加 $\Pi_{\alpha\beta}^{\text{neq}}$（含非对角项系数 2），采用分子有理化公式 $\tau_{+,\text{eff}} - 0.5 = 3\nu + \Delta\tau$ 消除低粘 TRT `float32` 抵消误差，并让 `f_0` 与所有配对共用局部 $\omega_{+,\text{eff}}$ 保持精确质量守恒；3D CUDA 采用两遍扫描避免 `f_local[19]` 溢出，`nvcc --ptxas-options=-v` 实测 2D/3D LES 核仅占 `46`/`48` 寄存器、`0` 字节 local spill（RTX 4070 Ti SUPER 3D `128×64×64` LES 达 `765.6 MLUPS` vs. 无 LES `798.1 MLUPS`，仅 4.1% 开销）。
+  - **零堆分配区间受力聚合**：CPU 端与 CUDA 端均采用 `double` 单遍 Welford 算法计算均值与去均值脉动 RMS；CUDA 端新增 1 线程设备端 Welford 核与 40B/56B 固定缓冲消除逐样本主机同步（`WakeControlEnv` `320×128` 240 样本窗口提速 **2.00×**）；`env.py`、`wake_env.py`、`wing3d_env.py` 已复用该接口并与逐次采样严格对齐。
+  - **高雷诺数与一致性验证**：新增 `test_les_and_force_stats` 与 `tests/python/test_les_and_force_stats.py`，验证 2D 圆柱 `Re=1600`（BGK/TRT 无 LES 均发散，开启 LES 稳跑 1000 步）与 3D 圆球 `Re=800`（Channel/Periodic 无 LES 发散，开启 LES 稳跑 500 步），以及 2D/3D CPU vs. CUDA LES（TRT & BGK）逐场误差 `~1e-6–6e-6`。
+- **当前代码与测试状态：** `build/` CTest（6/6）、`build-cuda/` CTest（8/8）、`ruff check python/ tests/ examples/` 与 `pytest tests/python/`（77/77）全部零告警全绿。
 
 ## 3. Next Up
 
-1. **v0.3（可选演进）**：基于 3D DLPack `flow_gpu_tensor()` 的 GPU-native 3D CNN PPO 策略训练、或 3D 复杂气动外形（后掠翼/翼梢小翼/多段体）与多环境并行批量求解。
+1. **v0.3b**：动壁面/射流边界条件与出口海绵层（吸收高雷诺数通道反射声波，支撑主动流控与高 $Re$ 翼型/圆柱绕流 RL 训练）。
+2. **v0.4（规划）**：基于 3D DLPack `flow_gpu_tensor()` 的 GPU-native 3D CNN PPO 策略训练与多环境并行批量求解。
 
 ## 4. Open Questions / Blockers
 

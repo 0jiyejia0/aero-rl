@@ -1,5 +1,6 @@
 #include "core/cuda/d2q9/solver.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <stdexcept>
@@ -15,6 +16,8 @@ namespace {
 
 // Check device divergence flag every 64 steps (and at end of step()) for early exit with <1% overhead.
 constexpr std::size_t kDivergeCheckInterval = 64;
+// Precomputed 18 * sqrt(2) constant for LBM Smagorinsky eddy-viscosity quadratic root.
+constexpr Scalar kSmagPrefactor = Scalar{25.45584412271571f};
 
 void validate_config(const SolverConfig& cfg) {
     if (cfg.nx < 4 || cfg.ny < 4) {
@@ -36,6 +39,25 @@ void validate_config(const SolverConfig& cfg) {
         (!std::isfinite(cfg.trt_magic) || cfg.trt_magic <= Scalar{0})) {
         throw std::invalid_argument("TRT magic parameter trt_magic must be finite and > 0.");
     }
+    if (!std::isfinite(cfg.smagorinsky_cs) || cfg.smagorinsky_cs < Scalar{0}) {
+        throw std::invalid_argument(
+            "Smagorinsky constant smagorinsky_cs must be finite and >= 0.");
+    }
+}
+
+void validate_sampling_args(
+    std::size_t total_steps,
+    std::size_t sample_window,
+    std::size_t sample_stride) {
+    if (total_steps == 0) {
+        throw std::invalid_argument("total_steps must be >= 1.");
+    }
+    if (sample_window == 0 || sample_window > total_steps) {
+        throw std::invalid_argument("sample_window must be in [1, total_steps].");
+    }
+    if (sample_stride == 0 || sample_stride > sample_window) {
+        throw std::invalid_argument("sample_stride must be in [1, sample_window].");
+    }
 }
 
 } // namespace
@@ -43,14 +65,15 @@ void validate_config(const SolverConfig& cfg) {
 CudaSolver::CudaSolver(const SolverConfig& config) : config_(config) {
     validate_config(config_);
 
-    const Scalar tau_plus = Scalar{3} * config_.nu + Scalar{0.5f};
-    omega_plus_ = Scalar{1} / tau_plus;
+    tau0_ = Scalar{3} * config_.nu + Scalar{0.5f};
+    omega_plus_ = Scalar{1} / tau0_;
     if (config_.collision == CollisionModel::TRT) {
         const Scalar tau_minus = config_.trt_magic / (Scalar{3} * config_.nu) + Scalar{0.5f};
         omega_minus_ = Scalar{1} / tau_minus;
     } else {
         omega_minus_ = omega_plus_;
     }
+    smag_coeff_ = kSmagPrefactor * config_.smagorinsky_cs * config_.smagorinsky_cs;
 
     buffers_.allocate(config_.nx, config_.ny);
     reset();
@@ -95,21 +118,32 @@ void CudaSolver::sync_diverged_flag() {
     }
 }
 
+void CudaSolver::launch_single_step(bool is_channel, bool use_les, bool is_trt) {
+    if (use_les) {
+        launch_collide_les(
+            buffers_, tau0_, Scalar{3} * config_.nu, smag_coeff_, config_.trt_magic, is_trt);
+    } else {
+        launch_collide(buffers_, omega_plus_, omega_minus_);
+    }
+    launch_stream_and_macro(buffers_, config_.boundary, config_.rho0);
+    if (is_channel) {
+        launch_channel_inlet_outlet(buffers_, config_.u_inlet, config_.rho0);
+    }
+    buffers_.swap_populations();
+}
+
 void CudaSolver::step(std::size_t n_steps) {
     if (diverged_ || n_steps == 0) {
         return;
     }
     const bool is_channel = (config_.boundary == BoundaryCondition::ChannelFreeSlip ||
                              config_.boundary == BoundaryCondition::ChannelNoSlip);
+    const bool use_les = (smag_coeff_ > Scalar{0});
+    const bool is_trt = (config_.collision == CollisionModel::TRT);
     std::size_t since_check = 0;
 
     for (std::size_t s = 0; s < n_steps; ++s) {
-        launch_collide(buffers_, omega_plus_, omega_minus_);
-        launch_stream_and_macro(buffers_, config_.boundary, config_.rho0);
-        if (is_channel) {
-            launch_channel_inlet_outlet(buffers_, config_.u_inlet, config_.rho0);
-        }
-        buffers_.swap_populations();
+        launch_single_step(is_channel, use_les, is_trt);
         ++step_count_;
         ++since_check;
 
@@ -230,6 +264,81 @@ ForceResult CudaSolver::compute_forces() {
         return ForceResult{0.0, 0.0};
     }
     return ForceResult{fx, fy};
+}
+
+ForceStats CudaSolver::step_and_sample_forces(
+    std::size_t total_steps,
+    std::size_t sample_window,
+    std::size_t sample_stride) {
+    validate_sampling_args(total_steps, sample_window, sample_stride);
+    if (diverged_) {
+        return ForceStats{0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, true};
+    }
+
+    const std::size_t n_samples = sample_window / sample_stride;
+    const std::size_t settling = total_steps - n_samples * sample_stride;
+    if (settling > 0) {
+        step(settling);
+        if (diverged_) {
+            return ForceStats{0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, true};
+        }
+    }
+
+    const bool is_channel = (config_.boundary == BoundaryCondition::ChannelFreeSlip ||
+                             config_.boundary == BoundaryCondition::ChannelNoSlip);
+    const bool use_les = (smag_coeff_ > Scalar{0});
+    const bool is_trt = (config_.collision == CollisionModel::TRT);
+
+    AERO_CUDA_CHECK(
+        cudaMemsetAsync(buffers_.d_force_stats, 0, 5 * sizeof(double), buffers_.stream));
+
+    std::size_t since_check = 0;
+    for (std::size_t k = 0; k < n_samples; ++k) {
+        for (std::size_t s = 0; s < sample_stride; ++s) {
+            launch_single_step(is_channel, use_les, is_trt);
+            ++step_count_;
+            ++since_check;
+            if (since_check >= kDivergeCheckInterval) {
+                sync_diverged_flag();
+                since_check = 0;
+                if (diverged_) {
+                    host_fields_dirty_ = true;
+                    return ForceStats{0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, true};
+                }
+            }
+        }
+        AERO_CUDA_CHECK(
+            cudaMemsetAsync(buffers_.d_force_accum, 0, 2 * sizeof(double), buffers_.stream));
+        launch_momentum_exchange_forces(buffers_, config_.boundary);
+        launch_accumulate_force_welford(buffers_);
+    }
+
+    AERO_CUDA_CHECK(cudaGetLastError());
+    AERO_CUDA_CHECK(cudaMemcpyAsync(
+        buffers_.h_diverged, buffers_.d_diverged, sizeof(int),
+        cudaMemcpyDeviceToHost, buffers_.stream));
+    AERO_CUDA_CHECK(cudaMemcpyAsync(
+        buffers_.h_force_stats, buffers_.d_force_stats, 5 * sizeof(double),
+        cudaMemcpyDeviceToHost, buffers_.stream));
+    AERO_CUDA_CHECK(cudaStreamSynchronize(buffers_.stream));
+    host_fields_dirty_ = true;
+
+    if (*buffers_.h_diverged != 0) {
+        diverged_ = true;
+        return ForceStats{0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, true};
+    }
+
+    const double fx_mean = buffers_.h_force_stats[1];
+    const double fy_mean = buffers_.h_force_stats[2];
+    const double inv_n = 1.0 / static_cast<double>(n_samples);
+    const double fx_rms = std::sqrt(std::max(0.0, buffers_.h_force_stats[3] * inv_n));
+    const double fy_rms = std::sqrt(std::max(0.0, buffers_.h_force_stats[4] * inv_n));
+    if (!std::isfinite(fx_mean) || !std::isfinite(fy_mean) ||
+        !std::isfinite(fx_rms) || !std::isfinite(fy_rms)) {
+        diverged_ = true;
+        return ForceStats{0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, true};
+    }
+    return ForceStats{fx_mean, fy_mean, 0.0, fx_rms, fy_rms, 0.0, n_samples, false};
 }
 
 double CudaSolver::total_mass() const {

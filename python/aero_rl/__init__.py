@@ -6,6 +6,7 @@ from aero_rl._core import (
     DeviceFieldView,
     DeviceType,
     ForceResult,
+    ForceStats,
     ISolver,
     SolverConfig,
     available_backends,
@@ -31,7 +32,7 @@ from aero_rl.render_3d import (
 from aero_rl.wake_env import WakeControlEnv
 from aero_rl.wing3d_env import Wing3DOptEnv
 
-__version__ = "0.1.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "AirfoilOptEnv",
@@ -41,6 +42,7 @@ __all__ = [
     "DeviceFieldView",
     "DeviceType",
     "ForceResult",
+    "ForceStats",
     "ISolver",
     "SolverConfig",
     "SplitterParams",

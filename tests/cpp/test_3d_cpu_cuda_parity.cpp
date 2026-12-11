@@ -146,6 +146,61 @@ int verify_cuda_3d_device_views_stability() {
     return 0;
 }
 
+int verify_les_and_force_stats_parity_3d() {
+    const auto mask = aero_rl::test::make_sphere_mask(40, 24, 24, 12.0, 12.5, 11.0, 4.0);
+    struct LesCase {
+        const char* label;
+        aero_rl::BoundaryCondition bc;
+        float nu;
+    };
+    const LesCase cases[2] = {
+        {"ChannelFreeSlip", aero_rl::BoundaryCondition::ChannelFreeSlip, 0.015f},
+        {"Periodic low-nu", aero_rl::BoundaryCondition::Periodic, 0.002f},
+    };
+
+    for (const auto& c : cases) {
+        for (const auto model : {aero_rl::CollisionModel::TRT, aero_rl::CollisionModel::BGK}) {
+            aero_rl::SolverConfig cfg;
+            cfg.nx = 40;
+            cfg.ny = 24;
+            cfg.nz = 24;
+            cfg.nu = c.nu;
+            cfg.u_inlet = 0.06f;
+            cfg.collision = model;
+            cfg.boundary = c.bc;
+            cfg.smagorinsky_cs = 0.15f;
+
+            auto cpu = aero_rl::create_solver("cpu", cfg);
+            auto cuda = aero_rl::create_solver("cuda", cfg);
+            cpu->set_obstacle_mask(mask.data(), mask.size());
+            cuda->set_obstacle_mask(mask.data(), mask.size());
+            cpu->reset();
+            cuda->reset();
+
+            const auto sc = cpu->step_and_sample_forces(140, 40, 4);
+            const auto sg = cuda->step_and_sample_forces(140, 40, 4);
+            AERO_CHECK(!sc.diverged && !sg.diverged);
+            AERO_CHECK(sc.sample_count == 10 && sg.sample_count == 10);
+
+            std::cout << "[3D Parity] 3D LES " << c.label << " "
+                      << (model == aero_rl::CollisionModel::TRT ? "TRT" : "BGK")
+                      << " (Cs=0.15) + ForceStats\n";
+            if (compare_fields_3d(*cpu, *cuda, 2e-5f) != 0) {
+                return 1;
+            }
+            std::cout << "  fx_mean CPU=" << sc.fx_mean << " CUDA=" << sg.fx_mean
+                      << ", fz_rms CPU=" << sc.fz_rms << " CUDA=" << sg.fz_rms << '\n';
+            AERO_CHECK(std::abs(sc.fx_mean - sg.fx_mean) < 1e-4);
+            AERO_CHECK(std::abs(sc.fy_mean - sg.fy_mean) < 1e-4);
+            AERO_CHECK(std::abs(sc.fz_mean - sg.fz_mean) < 1e-4);
+            AERO_CHECK(std::abs(sc.fx_rms - sg.fx_rms) < 1e-4);
+            AERO_CHECK(std::abs(sc.fy_rms - sg.fy_rms) < 1e-4);
+            AERO_CHECK(std::abs(sc.fz_rms - sg.fz_rms) < 1e-4);
+        }
+    }
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -181,5 +236,6 @@ int main() {
 
     if (verify_warm_start_morph_parity_3d() != 0) return 1;
     if (verify_cuda_3d_device_views_stability() != 0) return 1;
+    if (verify_les_and_force_stats_parity_3d() != 0) return 1;
     return 0;
 }

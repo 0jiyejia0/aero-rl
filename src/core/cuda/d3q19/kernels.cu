@@ -132,6 +132,83 @@ __global__ void collide_3d_kernel(
     }
 }
 
+// Two-pass register-only 3D Smagorinsky LES collision (separate from laminar collide_3d_kernel).
+// Pass 1 accumulates symmetric stress Pi_ab^neq without an f_local[19] array (avoids register spill);
+// Pass 2 relaxes f0 and the 9 L1-hot opposite pairs using local (wp_eff, wm_eff).
+__global__ void collide_les_3d_kernel(
+    Scalar* f_curr, const Scalar* rho_arr,
+    const Scalar* ux_arr, const Scalar* uy_arr, const Scalar* uz_arr,
+    const std::uint8_t* mask, std::size_t n,
+    Scalar tau0, Scalar three_nu, Scalar smag_coeff, Scalar trt_magic, bool is_trt) {
+    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= n || mask[idx] != 0) {
+        return;
+    }
+
+    const Scalar rho = rho_arr[idx];
+    const Scalar ux = ux_arr[idx];
+    const Scalar uy = uy_arr[idx];
+    const Scalar uz = uz_arr[idx];
+    const Scalar u_sq_term = 1.0f - 1.5f * (ux * ux + uy * uy + uz * uz);
+
+    Scalar pi_xx = 0.0f;
+    Scalar pi_yy = 0.0f;
+    Scalar pi_zz = 0.0f;
+    Scalar pi_xy = 0.0f;
+    Scalar pi_xz = 0.0f;
+    Scalar pi_yz = 0.0f;
+    #pragma unroll
+    for (int i = 1; i < kQ; i += 2) {
+        const Scalar fi = f_curr[static_cast<std::size_t>(i) * n + idx];
+        const Scalar fo = f_curr[static_cast<std::size_t>(i + 1) * n + idx];
+        const Scalar cx = static_cast<Scalar>(kCx[i]);
+        const Scalar cy = static_cast<Scalar>(kCy[i]);
+        const Scalar cz = static_cast<Scalar>(kCz[i]);
+        const Scalar cu = cx * ux + cy * uy + cz * uz;
+        const Scalar two_fp_neq =
+            (fi + fo) - 2.0f * kW[i] * rho * (u_sq_term + 4.5f * cu * cu);
+        pi_xx += (cx * cx) * two_fp_neq;
+        pi_yy += (cy * cy) * two_fp_neq;
+        pi_zz += (cz * cz) * two_fp_neq;
+        pi_xy += (cx * cy) * two_fp_neq;
+        pi_xz += (cx * cz) * two_fp_neq;
+        pi_yz += (cy * cz) * two_fp_neq;
+    }
+
+    const Scalar q_neq = sqrtf(
+        pi_xx * pi_xx + pi_yy * pi_yy + pi_zz * pi_zz +
+        2.0f * (pi_xy * pi_xy + pi_xz * pi_xz + pi_yz * pi_yz));
+    const Scalar inv_rho = (rho > 0.0f) ? (1.0f / rho) : 0.0f;
+    // Rationalized root avoids float32 cancellation in (tau_eff - 0.5) = 3*nu + delta_tau.
+    const Scalar smag_term = smag_coeff * q_neq * inv_rho;
+    const Scalar root = sqrtf(tau0 * tau0 + smag_term);
+    const Scalar delta_tau = smag_term / (2.0f * (tau0 + root));
+    const Scalar wp_eff = 1.0f / (tau0 + delta_tau);
+    const Scalar wm_eff = is_trt
+        ? (1.0f / (trt_magic / (three_nu + delta_tau) + 0.5f))
+        : wp_eff;
+
+    const Scalar f0 = f_curr[idx];
+    f_curr[idx] = f0 - wp_eff * (f0 - kW[0] * rho * u_sq_term);
+    #pragma unroll
+    for (int i = 1; i < kQ; i += 2) {
+        const std::size_t off_i = static_cast<std::size_t>(i) * n + idx;
+        const std::size_t off_o = static_cast<std::size_t>(i + 1) * n + idx;
+        const Scalar fi = f_curr[off_i];
+        const Scalar fo = f_curr[off_o];
+        const Scalar cu = static_cast<Scalar>(kCx[i]) * ux +
+                          static_cast<Scalar>(kCy[i]) * uy +
+                          static_cast<Scalar>(kCz[i]) * uz;
+        const Scalar w_rho = kW[i] * rho;
+        const Scalar d_plus =
+            wp_eff * (0.5f * (fi + fo) - w_rho * (u_sq_term + 4.5f * cu * cu));
+        const Scalar d_minus =
+            wm_eff * (0.5f * (fi - fo) - w_rho * (3.0f * cu));
+        f_curr[off_i] = fi - d_plus - d_minus;
+        f_curr[off_o] = fo - d_plus + d_minus;
+    }
+}
+
 // Fused pull-streaming + register-level moment accumulation (avoids f_local[19] register spill).
 // Groups same-magnitude face/edge sums before adding f0 to match CPU and eliminate float32 bias.
 __global__ void stream_and_macro_3d_kernel(
@@ -218,6 +295,18 @@ void launch_collide_3d(const CudaBuffers3D& buf, Scalar omega_plus, Scalar omega
     collide_3d_kernel<<<grid_dim_1d(buf.num_cells, kBlockSize), kBlockSize, 0, buf.stream>>>(
         buf.d_f_curr, buf.d_rho, buf.d_ux, buf.d_uy, buf.d_uz,
         buf.d_mask, buf.num_cells, omega_plus, omega_minus);
+}
+
+void launch_collide_les_3d(
+    const CudaBuffers3D& buf,
+    Scalar tau0,
+    Scalar three_nu,
+    Scalar smag_coeff,
+    Scalar trt_magic,
+    bool is_trt) {
+    collide_les_3d_kernel<<<grid_dim_1d(buf.num_cells, kBlockSize), kBlockSize, 0, buf.stream>>>(
+        buf.d_f_curr, buf.d_rho, buf.d_ux, buf.d_uy, buf.d_uz,
+        buf.d_mask, buf.num_cells, tau0, three_nu, smag_coeff, trt_magic, is_trt);
 }
 
 void launch_stream_and_macro_3d(

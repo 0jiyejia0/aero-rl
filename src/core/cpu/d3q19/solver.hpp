@@ -28,6 +28,10 @@ public:
     [[nodiscard]] FieldView velocity_z_device() const noexcept override { return velocity_z(); }
 
     [[nodiscard]] ForceResult compute_forces() override;
+    [[nodiscard]] ForceStats step_and_sample_forces(
+        std::size_t total_steps,
+        std::size_t sample_window,
+        std::size_t sample_stride = 1) override;
     [[nodiscard]] double total_mass() const override;
 
     [[nodiscard]] bool is_diverged() const noexcept override { return diverged_; }
@@ -39,12 +43,15 @@ public:
 
 private:
     void collide_step() noexcept;
+    void collide_step_les() noexcept;
     void update_macroscopic() noexcept;
 
     SolverConfig config_;
     CpuGrid3D grid_;
+    Scalar tau0_ = Scalar{1};
     Scalar omega_plus_ = Scalar{1};
     Scalar omega_minus_ = Scalar{1};
+    Scalar smag_coeff_ = Scalar{0};
     std::size_t step_count_ = 0;
     bool diverged_ = false;
 };

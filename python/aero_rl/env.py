@@ -183,23 +183,10 @@ class AirfoilOptEnv(gym.Env[dict[str, NDArray[np.float32]], NDArray[np.float32]]
 
     def _advance_and_sample_forces(self, total_steps: int) -> tuple[float, float]:
         # Settle flow before averaging over the trailing window to filter Zou-He acoustic waves.
-        settling = total_steps - self._force_avg_window
-        if settling > 0:
-            self._solver.step(settling)
-        if self._solver.is_diverged():
+        stats = self._solver.step_and_sample_forces(total_steps, self._force_avg_window, 1)
+        if stats.diverged or stats.sample_count == 0:
             return 0.0, 0.0
-
-        fx_sum = 0.0
-        fy_sum = 0.0
-        for _ in range(self._force_avg_window):
-            self._solver.step(1)
-            if self._solver.is_diverged():
-                return 0.0, 0.0
-            force = self._solver.compute_forces()
-            fx_sum += force.fx
-            fy_sum += force.fy
-        inv_w = 1.0 / float(self._force_avg_window)
-        return fx_sum * inv_w, fy_sum * inv_w
+        return stats.fx_mean, stats.fy_mean
 
     def _compute_aero_and_reward(
         self, fx_avg: float, fy_avg: float

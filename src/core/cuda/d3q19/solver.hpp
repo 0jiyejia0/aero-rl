@@ -28,6 +28,10 @@ public:
     [[nodiscard]] FieldView velocity_z_device() const noexcept override;
 
     [[nodiscard]] ForceResult compute_forces() override;
+    [[nodiscard]] ForceStats step_and_sample_forces(
+        std::size_t total_steps,
+        std::size_t sample_window,
+        std::size_t sample_stride = 1) override;
     [[nodiscard]] double total_mass() const override;
 
     [[nodiscard]] bool is_diverged() const noexcept override { return diverged_; }
@@ -38,13 +42,16 @@ public:
     void sync_for_external_stream(std::uintptr_t consumer_stream = 0) const override;
 
 private:
+    void launch_single_step(bool is_channel, bool use_les, bool is_trt);
     void sync_diverged_flag();
     [[nodiscard]] bool sync_host_fields_if_needed() const noexcept;
 
     SolverConfig config_;
     CudaBuffers3D buffers_;
+    Scalar tau0_ = Scalar{1};
     Scalar omega_plus_ = Scalar{1};
     Scalar omega_minus_ = Scalar{1};
+    Scalar smag_coeff_ = Scalar{0};
     std::size_t step_count_ = 0;
     // Mutable because const noexcept FieldView accessors lazily populate the pinned host cache
     // and flag divergence on CUDA sync failure without silently returning stale data.

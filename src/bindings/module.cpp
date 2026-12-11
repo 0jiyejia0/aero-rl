@@ -21,6 +21,7 @@ using aero_rl::CollisionModel;
 using aero_rl::DeviceType;
 using aero_rl::FieldView;
 using aero_rl::ForceResult;
+using aero_rl::ForceStats;
 using aero_rl::ISolver;
 using aero_rl::Scalar;
 using aero_rl::SolverConfig;
@@ -119,8 +120,9 @@ void bind_structs(py::module_& m) {
         .def(
             py::init([](std::size_t nx, std::size_t ny, Scalar nu, Scalar u_inlet, Scalar rho0,
                         CollisionModel collision, Scalar trt_magic, BoundaryCondition boundary,
-                        std::size_t nz) {
-                return SolverConfig{nx, ny, nu, u_inlet, rho0, collision, trt_magic, boundary, nz};
+                        std::size_t nz, Scalar smagorinsky_cs) {
+                return SolverConfig{
+                    nx, ny, nu, u_inlet, rho0, collision, trt_magic, boundary, nz, smagorinsky_cs};
             }),
             py::arg("nx") = defaults.nx,
             py::arg("ny") = defaults.ny,
@@ -130,7 +132,8 @@ void bind_structs(py::module_& m) {
             py::arg("collision") = defaults.collision,
             py::arg("trt_magic") = defaults.trt_magic,
             py::arg("boundary") = defaults.boundary,
-            py::arg("nz") = defaults.nz)
+            py::arg("nz") = defaults.nz,
+            py::arg("smagorinsky_cs") = defaults.smagorinsky_cs)
         .def_readwrite("nx", &SolverConfig::nx)
         .def_readwrite("ny", &SolverConfig::ny)
         .def_readwrite("nz", &SolverConfig::nz)
@@ -140,11 +143,12 @@ void bind_structs(py::module_& m) {
         .def_readwrite("collision", &SolverConfig::collision)
         .def_readwrite("trt_magic", &SolverConfig::trt_magic)
         .def_readwrite("boundary", &SolverConfig::boundary)
+        .def_readwrite("smagorinsky_cs", &SolverConfig::smagorinsky_cs)
         .def("__repr__", [](const SolverConfig& cfg) {
             std::ostringstream oss;
             oss << "SolverConfig(nx=" << cfg.nx << ", ny=" << cfg.ny << ", nz=" << cfg.nz
                 << ", nu=" << cfg.nu << ", u_inlet=" << cfg.u_inlet << ", rho0=" << cfg.rho0
-                << ")";
+                << ", smagorinsky_cs=" << cfg.smagorinsky_cs << ")";
             return oss.str();
         });
 
@@ -157,6 +161,29 @@ void bind_structs(py::module_& m) {
         .def("__repr__", [](const ForceResult& f) {
             std::ostringstream oss;
             oss << "ForceResult(fx=" << f.fx << ", fy=" << f.fy << ", fz=" << f.fz << ")";
+            return oss.str();
+        });
+
+    py::class_<ForceStats>(m, "ForceStats")
+        .def(py::init<double, double, double, double, double, double, std::size_t, bool>(),
+             py::arg("fx_mean") = 0.0, py::arg("fy_mean") = 0.0, py::arg("fz_mean") = 0.0,
+             py::arg("fx_rms") = 0.0, py::arg("fy_rms") = 0.0, py::arg("fz_rms") = 0.0,
+             py::arg("sample_count") = 0, py::arg("diverged") = false)
+        .def_readonly("fx_mean", &ForceStats::fx_mean)
+        .def_readonly("fy_mean", &ForceStats::fy_mean)
+        .def_readonly("fz_mean", &ForceStats::fz_mean)
+        .def_readonly("fx_rms", &ForceStats::fx_rms)
+        .def_readonly("fy_rms", &ForceStats::fy_rms)
+        .def_readonly("fz_rms", &ForceStats::fz_rms)
+        .def_readonly("sample_count", &ForceStats::sample_count)
+        .def_readonly("diverged", &ForceStats::diverged)
+        .def("__repr__", [](const ForceStats& s) {
+            std::ostringstream oss;
+            oss << "ForceStats(fx_mean=" << s.fx_mean << ", fy_mean=" << s.fy_mean
+                << ", fz_mean=" << s.fz_mean << ", fx_rms=" << s.fx_rms
+                << ", fy_rms=" << s.fy_rms << ", fz_rms=" << s.fz_rms
+                << ", sample_count=" << s.sample_count
+                << ", diverged=" << (s.diverged ? "True" : "False") << ")";
             return oss.str();
         });
 }
@@ -234,6 +261,9 @@ void bind_solver(py::module_& m) {
         .def("step", &ISolver::step, py::arg("n_steps") = 1,
              py::call_guard<py::gil_scoped_release>())
         .def("compute_forces", &ISolver::compute_forces,
+             py::call_guard<py::gil_scoped_release>())
+        .def("step_and_sample_forces", &ISolver::step_and_sample_forces,
+             py::arg("total_steps"), py::arg("sample_window"), py::arg("sample_stride") = 1,
              py::call_guard<py::gil_scoped_release>())
         .def("total_mass", &ISolver::total_mass)
         .def("is_diverged", &ISolver::is_diverged)

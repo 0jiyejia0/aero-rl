@@ -119,6 +119,71 @@ __global__ void collide_kernel(
     }
 }
 
+// Register-only Smagorinsky LES collision (separate kernel keeps laminar collide_kernel untouched).
+__global__ void collide_les_kernel(
+    Scalar* f_curr, const Scalar* rho_arr, const Scalar* ux_arr, const Scalar* uy_arr,
+    const std::uint8_t* mask, std::size_t n,
+    Scalar tau0, Scalar three_nu, Scalar smag_coeff, Scalar trt_magic, bool is_trt) {
+    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= n || mask[idx] != 0) {
+        return;
+    }
+
+    const Scalar rho = rho_arr[idx];
+    const Scalar ux = ux_arr[idx];
+    const Scalar uy = uy_arr[idx];
+    const Scalar u_sq_term = 1.0f - 1.5f * (ux * ux + uy * uy);
+
+    constexpr int kPairA[4] = {1, 2, 5, 6};
+    constexpr int kPairB[4] = {3, 4, 7, 8};
+    Scalar fi_buf[4];
+    Scalar fo_buf[4];
+    Scalar fp_neq[4];
+    Scalar fm_neq[4];
+
+    #pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const int i = kPairA[p];
+        const int opp = kPairB[p];
+        const Scalar fi = f_curr[static_cast<std::size_t>(i) * n + idx];
+        const Scalar fo = f_curr[static_cast<std::size_t>(opp) * n + idx];
+        const Scalar cu = static_cast<Scalar>(kCx[i]) * ux + static_cast<Scalar>(kCy[i]) * uy;
+        const Scalar w_rho = kW[i] * rho;
+        fi_buf[p] = fi;
+        fo_buf[p] = fo;
+        fp_neq[p] = 0.5f * (fi + fo) - w_rho * (u_sq_term + 4.5f * cu * cu);
+        fm_neq[p] = 0.5f * (fi - fo) - w_rho * (3.0f * cu);
+    }
+
+    // Pi_ab^neq = 2 * sum_pairs c_ia * c_ib * (f_i+ - feq_i+); off-diagonal Pi_xy has factor 2 in Q.
+    const Scalar pi_xx = 2.0f * (fp_neq[0] + fp_neq[2] + fp_neq[3]);
+    const Scalar pi_yy = 2.0f * (fp_neq[1] + fp_neq[2] + fp_neq[3]);
+    const Scalar pi_xy = 2.0f * (fp_neq[2] - fp_neq[3]);
+    const Scalar q_neq = sqrtf(pi_xx * pi_xx + pi_yy * pi_yy + 2.0f * pi_xy * pi_xy);
+
+    const Scalar inv_rho = (rho > 0.0f) ? (1.0f / rho) : 0.0f;
+    // Rationalized root avoids float32 cancellation in (tau_eff - 0.5) = 3*nu + delta_tau.
+    const Scalar smag_term = smag_coeff * q_neq * inv_rho;
+    const Scalar root = sqrtf(tau0 * tau0 + smag_term);
+    const Scalar delta_tau = smag_term / (2.0f * (tau0 + root));
+    const Scalar wp_eff = 1.0f / (tau0 + delta_tau);
+    const Scalar wm_eff = is_trt
+        ? (1.0f / (trt_magic / (three_nu + delta_tau) + 0.5f))
+        : wp_eff;
+
+    const Scalar f0 = f_curr[idx];
+    f_curr[idx] = f0 - wp_eff * (f0 - kW[0] * rho * u_sq_term);
+    #pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const int i = kPairA[p];
+        const int opp = kPairB[p];
+        const Scalar d_plus = wp_eff * fp_neq[p];
+        const Scalar d_minus = wm_eff * fm_neq[p];
+        f_curr[static_cast<std::size_t>(i) * n + idx] = fi_buf[p] - d_plus - d_minus;
+        f_curr[static_cast<std::size_t>(opp) * n + idx] = fo_buf[p] - d_plus + d_minus;
+    }
+}
+
 __global__ void stream_and_macro_kernel(
     const Scalar* f_curr, Scalar* f_next,
     Scalar* rho_arr, Scalar* ux_arr, Scalar* uy_arr,
@@ -174,6 +239,18 @@ void launch_collide(const CudaBuffers& buf, Scalar omega_plus, Scalar omega_minu
     collide_kernel<<<grid_dim_1d(buf.num_cells, kBlockSize), kBlockSize, 0, buf.stream>>>(
         buf.d_f_curr, buf.d_rho, buf.d_ux, buf.d_uy, buf.d_mask,
         buf.num_cells, omega_plus, omega_minus);
+}
+
+void launch_collide_les(
+    const CudaBuffers& buf,
+    Scalar tau0,
+    Scalar three_nu,
+    Scalar smag_coeff,
+    Scalar trt_magic,
+    bool is_trt) {
+    collide_les_kernel<<<grid_dim_1d(buf.num_cells, kBlockSize), kBlockSize, 0, buf.stream>>>(
+        buf.d_f_curr, buf.d_rho, buf.d_ux, buf.d_uy, buf.d_mask,
+        buf.num_cells, tau0, three_nu, smag_coeff, trt_magic, is_trt);
 }
 
 void launch_stream_and_macro(const CudaBuffers& buf, BoundaryCondition boundary, Scalar rho0) {

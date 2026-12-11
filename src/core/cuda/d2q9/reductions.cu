@@ -99,6 +99,31 @@ __global__ void total_mass_kernel(
     }
 }
 
+// Single-thread device Welford accumulator avoids per-sample host-GPU sync in sampling windows.
+__global__ void accumulate_force_welford_kernel(
+    const double* d_force_accum, double* d_force_stats, int* d_diverged) {
+    if (*d_diverged != 0) {
+        return;
+    }
+    const double fx = d_force_accum[0];
+    const double fy = d_force_accum[1];
+    if (!isfinite(fx) || !isfinite(fy)) {
+        atomicOr(d_diverged, 1);
+        return;
+    }
+    const double k = d_force_stats[0] + 1.0;
+    d_force_stats[0] = k;
+    const double inv_k = 1.0 / k;
+
+    const double dx = fx - d_force_stats[1];
+    d_force_stats[1] += dx * inv_k;
+    d_force_stats[3] += dx * (fx - d_force_stats[1]);
+
+    const double dy = fy - d_force_stats[2];
+    d_force_stats[2] += dy * inv_k;
+    d_force_stats[4] += dy * (fy - d_force_stats[2]);
+}
+
 } // namespace
 
 void launch_momentum_exchange_forces(const CudaBuffers& buf, BoundaryCondition boundary) {
@@ -106,6 +131,11 @@ void launch_momentum_exchange_forces(const CudaBuffers& buf, BoundaryCondition b
     const unsigned int grid = grid_dim_1d(buf.num_cells, kBlockSize);
     momentum_exchange_force_kernel<<<grid, kBlockSize, 0, buf.stream>>>(
         buf.d_f_curr, buf.d_mask, buf.nx, buf.ny, periodic, buf.d_force_accum);
+}
+
+void launch_accumulate_force_welford(const CudaBuffers& buf) {
+    accumulate_force_welford_kernel<<<1, 1, 0, buf.stream>>>(
+        buf.d_force_accum, buf.d_force_stats, buf.d_diverged);
 }
 
 void launch_total_mass(const CudaBuffers& buf) {

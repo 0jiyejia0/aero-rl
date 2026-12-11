@@ -168,27 +168,12 @@ class WakeControlEnv(gym.Env[dict[str, NDArray[np.float32]], NDArray[np.float32]
     def _advance_and_sample_forces(self, total_steps: int) -> tuple[float, float, float]:
         # Sample total force (cylinder + splitter) every `stride` steps over the trailing window
         # to measure mean drag and lift RMS while minimizing GPU sync overhead.
-        n_samples = self._force_avg_window // self._force_sample_stride
-        settling = total_steps - n_samples * self._force_sample_stride
-        if settling > 0:
-            self._solver.step(settling)
-        if self._solver.is_diverged():
+        stats = self._solver.step_and_sample_forces(
+            total_steps, self._force_avg_window, self._force_sample_stride
+        )
+        if stats.diverged or stats.sample_count == 0:
             return 0.0, 0.0, 0.0
-
-        fx_samples = np.empty(n_samples, dtype=np.float64)
-        fy_samples = np.empty(n_samples, dtype=np.float64)
-        for idx in range(n_samples):
-            self._solver.step(self._force_sample_stride)
-            if self._solver.is_diverged():
-                return 0.0, 0.0, 0.0
-            force = self._solver.compute_forces()
-            fx_samples[idx] = force.fx
-            fy_samples[idx] = force.fy
-
-        fx_mean = float(fx_samples.mean())
-        fy_mean = float(fy_samples.mean())
-        fy_rms = float(np.sqrt(np.mean((fy_samples - fy_mean) ** 2)))
-        return fx_mean, fy_mean, fy_rms
+        return stats.fx_mean, stats.fy_mean, stats.fy_rms
 
     def _compute_aero_and_reward(
         self,

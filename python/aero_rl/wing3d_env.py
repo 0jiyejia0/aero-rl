@@ -185,27 +185,12 @@ class Wing3DOptEnv(gym.Env[dict[str, NDArray[np.float32]], NDArray[np.float32]])
 
     def _advance_and_sample_forces(self, total_steps: int) -> tuple[float, float, float]:
         # Settle initial transients before strided trailing-window averaging (limits GPU syncs).
-        n_samples = self._force_avg_window // self._force_sample_stride
-        settling = total_steps - n_samples * self._force_sample_stride
-        if settling > 0:
-            self._solver.step(settling)
-        if self._solver.is_diverged():
+        stats = self._solver.step_and_sample_forces(
+            total_steps, self._force_avg_window, self._force_sample_stride
+        )
+        if stats.diverged or stats.sample_count == 0:
             return 0.0, 0.0, 0.0
-
-        fx_sum = 0.0
-        fy_sum = 0.0
-        fz_sum = 0.0
-        for _ in range(n_samples):
-            self._solver.step(self._force_sample_stride)
-            if self._solver.is_diverged():
-                return 0.0, 0.0, 0.0
-            f = self._solver.compute_forces()
-            fx_sum += f.fx
-            fy_sum += f.fy
-            fz_sum += f.fz
-
-        inv_n = 1.0 / float(n_samples)
-        return fx_sum * inv_n, fy_sum * inv_n, fz_sum * inv_n
+        return stats.fx_mean, stats.fy_mean, stats.fz_mean
 
     def _compute_aero_and_reward(
         self,
