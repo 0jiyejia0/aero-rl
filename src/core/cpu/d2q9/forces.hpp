@@ -1,6 +1,8 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
+#include <vector>
 
 #include "core/cpu/d2q9/grid.hpp"
 #include "core/solver_interface.hpp"
@@ -73,5 +75,29 @@ inline void accumulate_row_force_2d(
     bool& diverged,
     bool from_post_collision = false,
     bool use_omp = true) noexcept;
+
+// Compute total 2D wrench (fx, fy, mz; fz = mx = my = 0) about (ref_x, ref_y) using half-way
+// bounce-back wall midpoints x_w = x_f + 0.5 * c_i.
+[[nodiscard]] WrenchResult compute_obstacle_wrench(
+    const CpuGridSlice& grid,
+    BoundaryCondition boundary,
+    Scalar rho0,
+    bool has_wall_velocity,
+    double ref_x,
+    double ref_y,
+    bool& diverged,
+    bool use_omp = true) noexcept;
+
+// Compute per-part 2D wrenches grouped by active uint8 mask label (1..255), sorted ascending.
+[[nodiscard]] std::vector<BodyWrenchResult> compute_obstacle_body_wrenches(
+    const CpuGridSlice& grid,
+    const std::array<bool, 256>& present_body_ids,
+    BoundaryCondition boundary,
+    Scalar rho0,
+    bool has_wall_velocity,
+    double ref_x,
+    double ref_y,
+    bool& diverged,
+    bool use_omp = true);
 
 } // namespace aero_rl::cpu

@@ -29,7 +29,9 @@ BatchedCpuSolver::BatchedCpuSolver(const SolverConfig& config, std::size_t batch
     collide_params_.sponge_strength = rp.sponge_strength;
     collide_params_.is_trt = rp.is_trt;
 
-    if (rp.use_les) {
+    if (rp.is_rr) {
+        collision_mode_ = CollisionMode::RR;
+    } else if (rp.use_les) {
         collision_mode_ = CollisionMode::Les;
     } else if (rp.use_sponge) {
         collision_mode_ = CollisionMode::Sponge;
@@ -117,10 +119,10 @@ void BatchedCpuSolver::apply_mask_env(std::size_t b, const std::uint8_t* mask_sr
     clear_wall_velocities_env(b);
     CpuGridSlice grid = slice_env(b);
     for (std::size_t idx = 0; idx < num_cells_; ++idx) {
-        const std::uint8_t new_solid = (mask_src[idx] != 0) ? std::uint8_t{1} : std::uint8_t{0};
-        const std::uint8_t old_solid = grid.mask[idx];
-        grid.mask[idx] = new_solid;
-        if (new_solid != 0 || old_solid != 0) {
+        const std::uint8_t new_label = mask_src[idx];
+        const std::uint8_t old_label = grid.mask[idx];
+        grid.mask[idx] = new_label;
+        if (new_label != 0 || old_label != 0) {
             set_cell_equilibrium(grid, idx, config_.rho0, Scalar{0}, Scalar{0});
         }
     }

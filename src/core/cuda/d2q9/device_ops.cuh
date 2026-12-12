@@ -93,7 +93,67 @@ __device__ inline void collide_scalars_2d(
     Scalar rho, Scalar ux, Scalar uy, int x, const CollideParams& p) {
     const Scalar u_sq_term = 1.0f - 1.5f * (ux * ux + uy * uy);
 
-    if constexpr (kMode == CollisionMode::Les) {
+    if constexpr (kMode == CollisionMode::RR) {
+        // Local 3rd-order Recursive Regularized (RR) collision on D2Q9 (compatible with LES/sponge).
+        const Scalar w1_rho = kW[1] * rho;
+        const Scalar w5_rho = kW[5] * rho;
+        const Scalar cu5 = ux + uy;
+        const Scalar cu6 = -ux + uy;
+
+        const Scalar fp0 = 0.5f * (f1 + f3) - w1_rho * (u_sq_term + 4.5f * ux * ux);
+        const Scalar fp1 = 0.5f * (f2 + f4) - w1_rho * (u_sq_term + 4.5f * uy * uy);
+        const Scalar fp2 = 0.5f * (f5 + f7) - w5_rho * (u_sq_term + 4.5f * cu5 * cu5);
+        const Scalar fp3 = 0.5f * (f6 + f8) - w5_rho * (u_sq_term + 4.5f * cu6 * cu6);
+
+        const Scalar pi_xx = 2.0f * (fp0 + fp2 + fp3);
+        const Scalar pi_yy = 2.0f * (fp1 + fp2 + fp3);
+        const Scalar pi_xy = 2.0f * (fp2 - fp3);
+
+        Scalar delta_tau = 0.0f;
+        if (p.smag_coeff > 0.0f) {
+            const Scalar q_neq = sqrtf(pi_xx * pi_xx + pi_yy * pi_yy + 2.0f * pi_xy * pi_xy);
+            const Scalar inv_rho = (rho > 0.0f) ? (1.0f / rho) : 0.0f;
+            const Scalar smag_term = p.smag_coeff * q_neq * inv_rho;
+            const Scalar root = sqrtf(p.tau0 * p.tau0 + smag_term);
+            delta_tau = smag_term / (2.0f * (p.tau0 + root));
+        }
+        if (p.sponge_strength > 0.0f && x >= p.sponge_x0) {
+            const Scalar s = static_cast<Scalar>(x - p.sponge_x0) * p.sponge_inv_w;
+            delta_tau += p.sponge_strength * s * s;
+        }
+        const Scalar omega_eff = (delta_tau > 0.0f) ? (1.0f / (p.tau0 + delta_tau)) : p.wp;
+        const Scalar one_m_w = 1.0f - omega_eff;
+
+        const Scalar a_xx = rho * ux * ux + one_m_w * pi_xx;
+        const Scalar a_yy = rho * uy * uy + one_m_w * pi_yy;
+        const Scalar a_xy = rho * ux * uy + one_m_w * pi_xy;
+        const Scalar b_xxy = rho * ux * ux * uy + one_m_w * (2.0f * ux * pi_xy + uy * pi_xx);
+        const Scalar b_xyy = rho * ux * uy * uy + one_m_w * (2.0f * uy * pi_xy + ux * pi_yy);
+
+        const Scalar a_sum = a_xx + a_yy;
+        const Scalar base = rho - 1.5f * a_sum;
+        f0 = kW[0] * base;
+
+        const Scalar e1 = kW[1] * (base + 4.5f * a_xx);
+        const Scalar o1 = (3.0f * kW[1]) * rho * ux - 0.5f * b_xyy;
+        f1 = e1 + o1;
+        f3 = e1 - o1;
+
+        const Scalar e2 = kW[2] * (base + 4.5f * a_yy);
+        const Scalar o2 = (3.0f * kW[2]) * rho * uy - 0.5f * b_xxy;
+        f2 = e2 + o2;
+        f4 = e2 - o2;
+
+        const Scalar e5 = kW[5] * (base + 4.5f * a_sum + 9.0f * a_xy);
+        const Scalar o5 = (3.0f * kW[5]) * rho * cu5 + 0.25f * (b_xyy + b_xxy);
+        f5 = e5 + o5;
+        f7 = e5 - o5;
+
+        const Scalar e6 = kW[6] * (base + 4.5f * a_sum - 9.0f * a_xy);
+        const Scalar o6 = (3.0f * kW[6]) * rho * cu6 + 0.25f * (-b_xyy + b_xxy);
+        f6 = e6 + o6;
+        f8 = e6 - o6;
+    } else if constexpr (kMode == CollisionMode::Les) {
         const Scalar w1_rho = kW[1] * rho;
         const Scalar w5_rho = kW[5] * rho;
 
@@ -165,6 +225,7 @@ __device__ inline Scalar pull_dir_2d(
     const Scalar* __restrict__ wall_ux,
     const Scalar* __restrict__ wall_uy,
     Scalar rho0,
+    Scalar u_inlet,
     int nx,
     int ny,
     std::size_t n,
@@ -202,6 +263,13 @@ __device__ inline Scalar pull_dir_2d(
             if (oob_y) {
                 if constexpr (kBC == BoundaryCondition::ChannelNoSlip) {
                     return f_curr[static_cast<std::size_t>(opp) * n + dst];
+                } else if constexpr (kBC == BoundaryCondition::ChannelMovingGround && cy == 1) {
+                    // Moving road at y = 0 with u_ground = (u_inlet, 0): Ladd bounce-back.
+                    Scalar f_val = f_curr[static_cast<std::size_t>(opp) * n + dst];
+                    if constexpr (cx != 0) {
+                        f_val += (6.0f * kW[kDir]) * rho0 * (static_cast<Scalar>(cx) * u_inlet);
+                    }
+                    return f_val;
                 } else {
                     const std::size_t slip_src =
                         static_cast<std::size_t>(y) * static_cast<std::size_t>(nx) +
@@ -276,21 +344,23 @@ __device__ inline void pull_and_bc_2d(
     Scalar& f0, Scalar& f1, Scalar& f2, Scalar& f3, Scalar& f4,
     Scalar& f5, Scalar& f6, Scalar& f7, Scalar& f8) {
     f0 = f_curr[idx];
-    f2 = pull_dir_2d<kBC, kMovingWall, 2>(f_curr, mask, wall_ux, wall_uy, rho0, nx, ny, n, x, y, idx);
-    f4 = pull_dir_2d<kBC, kMovingWall, 4>(f_curr, mask, wall_ux, wall_uy, rho0, nx, ny, n, x, y, idx);
+    f2 = pull_dir_2d<kBC, kMovingWall, 2>(f_curr, mask, wall_ux, wall_uy, rho0, u_inlet, nx, ny, n, x, y, idx);
+    f4 = pull_dir_2d<kBC, kMovingWall, 4>(f_curr, mask, wall_ux, wall_uy, rho0, u_inlet, nx, ny, n, x, y, idx);
 
     constexpr bool kIsChannel =
-        (kBC == BoundaryCondition::ChannelFreeSlip || kBC == BoundaryCondition::ChannelNoSlip);
+        (kBC == BoundaryCondition::ChannelFreeSlip ||
+         kBC == BoundaryCondition::ChannelNoSlip ||
+         kBC == BoundaryCondition::ChannelMovingGround);
     if constexpr (kIsChannel) {
         if (x > 0) {
-            f1 = pull_dir_2d<kBC, kMovingWall, 1>(f_curr, mask, wall_ux, wall_uy, rho0, nx, ny, n, x, y, idx);
-            f5 = pull_dir_2d<kBC, kMovingWall, 5>(f_curr, mask, wall_ux, wall_uy, rho0, nx, ny, n, x, y, idx);
-            f8 = pull_dir_2d<kBC, kMovingWall, 8>(f_curr, mask, wall_ux, wall_uy, rho0, nx, ny, n, x, y, idx);
+            f1 = pull_dir_2d<kBC, kMovingWall, 1>(f_curr, mask, wall_ux, wall_uy, rho0, u_inlet, nx, ny, n, x, y, idx);
+            f5 = pull_dir_2d<kBC, kMovingWall, 5>(f_curr, mask, wall_ux, wall_uy, rho0, u_inlet, nx, ny, n, x, y, idx);
+            f8 = pull_dir_2d<kBC, kMovingWall, 8>(f_curr, mask, wall_ux, wall_uy, rho0, u_inlet, nx, ny, n, x, y, idx);
         }
         if (x < nx - 1) {
-            f3 = pull_dir_2d<kBC, kMovingWall, 3>(f_curr, mask, wall_ux, wall_uy, rho0, nx, ny, n, x, y, idx);
-            f6 = pull_dir_2d<kBC, kMovingWall, 6>(f_curr, mask, wall_ux, wall_uy, rho0, nx, ny, n, x, y, idx);
-            f7 = pull_dir_2d<kBC, kMovingWall, 7>(f_curr, mask, wall_ux, wall_uy, rho0, nx, ny, n, x, y, idx);
+            f3 = pull_dir_2d<kBC, kMovingWall, 3>(f_curr, mask, wall_ux, wall_uy, rho0, u_inlet, nx, ny, n, x, y, idx);
+            f6 = pull_dir_2d<kBC, kMovingWall, 6>(f_curr, mask, wall_ux, wall_uy, rho0, u_inlet, nx, ny, n, x, y, idx);
+            f7 = pull_dir_2d<kBC, kMovingWall, 7>(f_curr, mask, wall_ux, wall_uy, rho0, u_inlet, nx, ny, n, x, y, idx);
         }
         if (x == 0) {
             apply_west_inlet_2d(f0, f1, f2, f3, f4, f5, f6, f7, f8, u_inlet);
@@ -298,12 +368,12 @@ __device__ inline void pull_and_bc_2d(
             apply_east_outlet_2d(f0, f1, f2, f3, f4, f5, f6, f7, f8, rho0);
         }
     } else {
-        f1 = pull_dir_2d<kBC, kMovingWall, 1>(f_curr, mask, wall_ux, wall_uy, rho0, nx, ny, n, x, y, idx);
-        f3 = pull_dir_2d<kBC, kMovingWall, 3>(f_curr, mask, wall_ux, wall_uy, rho0, nx, ny, n, x, y, idx);
-        f5 = pull_dir_2d<kBC, kMovingWall, 5>(f_curr, mask, wall_ux, wall_uy, rho0, nx, ny, n, x, y, idx);
-        f6 = pull_dir_2d<kBC, kMovingWall, 6>(f_curr, mask, wall_ux, wall_uy, rho0, nx, ny, n, x, y, idx);
-        f7 = pull_dir_2d<kBC, kMovingWall, 7>(f_curr, mask, wall_ux, wall_uy, rho0, nx, ny, n, x, y, idx);
-        f8 = pull_dir_2d<kBC, kMovingWall, 8>(f_curr, mask, wall_ux, wall_uy, rho0, nx, ny, n, x, y, idx);
+        f1 = pull_dir_2d<kBC, kMovingWall, 1>(f_curr, mask, wall_ux, wall_uy, rho0, u_inlet, nx, ny, n, x, y, idx);
+        f3 = pull_dir_2d<kBC, kMovingWall, 3>(f_curr, mask, wall_ux, wall_uy, rho0, u_inlet, nx, ny, n, x, y, idx);
+        f5 = pull_dir_2d<kBC, kMovingWall, 5>(f_curr, mask, wall_ux, wall_uy, rho0, u_inlet, nx, ny, n, x, y, idx);
+        f6 = pull_dir_2d<kBC, kMovingWall, 6>(f_curr, mask, wall_ux, wall_uy, rho0, u_inlet, nx, ny, n, x, y, idx);
+        f7 = pull_dir_2d<kBC, kMovingWall, 7>(f_curr, mask, wall_ux, wall_uy, rho0, u_inlet, nx, ny, n, x, y, idx);
+        f8 = pull_dir_2d<kBC, kMovingWall, 8>(f_curr, mask, wall_ux, wall_uy, rho0, u_inlet, nx, ny, n, x, y, idx);
     }
 }
 

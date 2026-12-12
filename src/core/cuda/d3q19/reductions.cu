@@ -128,6 +128,240 @@ __global__ void momentum_exchange_force_3d_kernel(
     }
 }
 
+template <bool kMovingWall>
+__global__ void momentum_exchange_wrench_3d_kernel(
+    const Scalar* __restrict__ f_curr,
+    const std::uint8_t* __restrict__ mask,
+    const Scalar* __restrict__ wall_ux,
+    const Scalar* __restrict__ wall_uy,
+    const Scalar* __restrict__ wall_uz,
+    std::size_t nx,
+    std::size_t ny,
+    std::size_t nz,
+    bool periodic,
+    Scalar rho0,
+    double ref_x,
+    double ref_y,
+    double ref_z,
+    double* __restrict__ d_wrench_accum) {
+    __shared__ double s_w[6][kBlockSize];
+
+    const std::size_t plane = nx * ny;
+    const std::size_t n = plane * nz;
+    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    double lfx = 0.0, lfy = 0.0, lfz = 0.0;
+    double lmx = 0.0, lmy = 0.0, lmz = 0.0;
+
+    if (idx < n && mask[idx] == 0) {
+        const auto nx_s = static_cast<std::ptrdiff_t>(nx);
+        const auto ny_s = static_cast<std::ptrdiff_t>(ny);
+        const auto nz_s = static_cast<std::ptrdiff_t>(nz);
+        const double rho0_d = static_cast<double>(rho0);
+        const auto z = static_cast<std::ptrdiff_t>(idx / plane);
+        const std::size_t rem = idx - static_cast<std::size_t>(z) * plane;
+        const auto y = static_cast<std::ptrdiff_t>(rem / nx);
+        const auto x = static_cast<std::ptrdiff_t>(rem - static_cast<std::size_t>(y) * nx);
+
+        for (int i = 1; i < kQ; ++i) {
+            std::ptrdiff_t nb_x = x + kCx[i];
+            std::ptrdiff_t nb_y = y + kCy[i];
+            std::ptrdiff_t nb_z = z + kCz[i];
+            if (periodic) {
+                nb_x = (nb_x + nx_s) % nx_s;
+                nb_y = (nb_y + ny_s) % ny_s;
+                nb_z = (nb_z + nz_s) % nz_s;
+            } else if (nb_x < 0 || nb_x >= nx_s || nb_y < 0 || nb_y >= ny_s ||
+                       nb_z < 0 || nb_z >= nz_s) {
+                continue;
+            }
+            const auto nb_cell = static_cast<std::size_t>((nb_z * ny_s + nb_y) * nx_s + nb_x);
+            if (mask[nb_cell] == 0) {
+                continue;
+            }
+            const double cx_d = static_cast<double>(kCx[i]);
+            const double cy_d = static_cast<double>(kCy[i]);
+            const double cz_d = static_cast<double>(kCz[i]);
+            double transfer =
+                2.0 * static_cast<double>(f_curr[static_cast<std::size_t>(kOpp[i]) * n + idx]);
+            if constexpr (kMovingWall) {
+                const double cu_w = cx_d * static_cast<double>(wall_ux[nb_cell]) +
+                                    cy_d * static_cast<double>(wall_uy[nb_cell]) +
+                                    cz_d * static_cast<double>(wall_uz[nb_cell]);
+                transfer += 6.0 * static_cast<double>(kW[i]) * rho0_d * cu_w;
+            }
+            const double dfx = cx_d * transfer;
+            const double dfy = cy_d * transfer;
+            const double dfz = cz_d * transfer;
+            const double rx = (static_cast<double>(x) + 0.5 * cx_d) - ref_x;
+            const double ry = (static_cast<double>(y) + 0.5 * cy_d) - ref_y;
+            const double rz = (static_cast<double>(z) + 0.5 * cz_d) - ref_z;
+            lfx += dfx;
+            lfy += dfy;
+            lfz += dfz;
+            lmx += ry * dfz - rz * dfy;
+            lmy += rz * dfx - rx * dfz;
+            lmz += rx * dfy - ry * dfx;
+        }
+    }
+
+    const unsigned int tid = threadIdx.x;
+    s_w[0][tid] = lfx;
+    s_w[1][tid] = lfy;
+    s_w[2][tid] = lfz;
+    s_w[3][tid] = lmx;
+    s_w[4][tid] = lmy;
+    s_w[5][tid] = lmz;
+    __syncthreads();
+
+    for (unsigned int stride = kBlockSize / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            #pragma unroll
+            for (int c = 0; c < 6; ++c) {
+                s_w[c][tid] += s_w[c][tid + stride];
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        #pragma unroll
+        for (int c = 0; c < 6; ++c) {
+            atomicAdd(&d_wrench_accum[c], s_w[c][0]);
+        }
+    }
+}
+
+// Per-part 3D 6-DoF wrench reduction into a 12 KB L2-resident [256][6] buffer.
+// Coalesces links per thread, exits >95% non-surface warps via __ballot_sync, and applies
+// 32x warp-shuffle reduction for uniform-part warps before issuing global atomicAdd.
+template <bool kMovingWall>
+__global__ void momentum_exchange_body_wrenches_3d_kernel(
+    const Scalar* __restrict__ f_curr,
+    const std::uint8_t* __restrict__ mask,
+    const Scalar* __restrict__ wall_ux,
+    const Scalar* __restrict__ wall_uy,
+    const Scalar* __restrict__ wall_uz,
+    std::size_t nx,
+    std::size_t ny,
+    std::size_t nz,
+    bool periodic,
+    Scalar rho0,
+    double ref_x,
+    double ref_y,
+    double ref_z,
+    double* __restrict__ d_body_wrenches) {
+    const std::size_t plane = nx * ny;
+    const std::size_t n = plane * nz;
+    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    std::uint8_t cur_id = 0;
+    double lfx = 0.0, lfy = 0.0, lfz = 0.0;
+    double lmx = 0.0, lmy = 0.0, lmz = 0.0;
+
+    if (idx < n && mask[idx] == 0) {
+        const auto nx_s = static_cast<std::ptrdiff_t>(nx);
+        const auto ny_s = static_cast<std::ptrdiff_t>(ny);
+        const auto nz_s = static_cast<std::ptrdiff_t>(nz);
+        const double rho0_d = static_cast<double>(rho0);
+        const auto z = static_cast<std::ptrdiff_t>(idx / plane);
+        const std::size_t rem = idx - static_cast<std::size_t>(z) * plane;
+        const auto y = static_cast<std::ptrdiff_t>(rem / nx);
+        const auto x = static_cast<std::ptrdiff_t>(rem - static_cast<std::size_t>(y) * nx);
+
+        for (int i = 1; i < kQ; ++i) {
+            std::ptrdiff_t nb_x = x + kCx[i];
+            std::ptrdiff_t nb_y = y + kCy[i];
+            std::ptrdiff_t nb_z = z + kCz[i];
+            if (periodic) {
+                nb_x = (nb_x + nx_s) % nx_s;
+                nb_y = (nb_y + ny_s) % ny_s;
+                nb_z = (nb_z + nz_s) % nz_s;
+            } else if (nb_x < 0 || nb_x >= nx_s || nb_y < 0 || nb_y >= ny_s ||
+                       nb_z < 0 || nb_z >= nz_s) {
+                continue;
+            }
+            const auto nb_cell = static_cast<std::size_t>((nb_z * ny_s + nb_y) * nx_s + nb_x);
+            const std::uint8_t bid = mask[nb_cell];
+            if (bid == 0) {
+                continue;
+            }
+            const double cx_d = static_cast<double>(kCx[i]);
+            const double cy_d = static_cast<double>(kCy[i]);
+            const double cz_d = static_cast<double>(kCz[i]);
+            double transfer =
+                2.0 * static_cast<double>(f_curr[static_cast<std::size_t>(kOpp[i]) * n + idx]);
+            if constexpr (kMovingWall) {
+                const double cu_w = cx_d * static_cast<double>(wall_ux[nb_cell]) +
+                                    cy_d * static_cast<double>(wall_uy[nb_cell]) +
+                                    cz_d * static_cast<double>(wall_uz[nb_cell]);
+                transfer += 6.0 * static_cast<double>(kW[i]) * rho0_d * cu_w;
+            }
+            const double dfx = cx_d * transfer;
+            const double dfy = cy_d * transfer;
+            const double dfz = cz_d * transfer;
+            const double rx = (static_cast<double>(x) + 0.5 * cx_d) - ref_x;
+            const double ry = (static_cast<double>(y) + 0.5 * cy_d) - ref_y;
+            const double rz = (static_cast<double>(z) + 0.5 * cz_d) - ref_z;
+            const double dmx = ry * dfz - rz * dfy;
+            const double dmy = rz * dfx - rx * dfz;
+            const double dmz = rx * dfy - ry * dfx;
+            if (cur_id == 0 || cur_id == bid) {
+                cur_id = bid;
+                lfx += dfx;
+                lfy += dfy;
+                lfz += dfz;
+                lmx += dmx;
+                lmy += dmy;
+                lmz += dmz;
+            } else {
+                double* dst = d_body_wrenches + static_cast<std::size_t>(bid) * 6;
+                atomicAdd(&dst[0], dfx);
+                atomicAdd(&dst[1], dfy);
+                atomicAdd(&dst[2], dfz);
+                atomicAdd(&dst[3], dmx);
+                atomicAdd(&dst[4], dmy);
+                atomicAdd(&dst[5], dmz);
+            }
+        }
+    }
+
+    const unsigned int active_ballot = __ballot_sync(0xffffffffu, cur_id != 0);
+    if (active_ballot == 0u) {
+        return;
+    }
+    const int first_lane = __ffs(static_cast<int>(active_ballot)) - 1;
+    const unsigned int ref_id =
+        __shfl_sync(0xffffffffu, static_cast<unsigned int>(cur_id), first_lane);
+    const bool uniform_id = (__all_sync(0xffffffffu, cur_id == 0 || cur_id == ref_id) != 0);
+
+    if (uniform_id) {
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            lfx += __shfl_down_sync(0xffffffffu, lfx, offset);
+            lfy += __shfl_down_sync(0xffffffffu, lfy, offset);
+            lfz += __shfl_down_sync(0xffffffffu, lfz, offset);
+            lmx += __shfl_down_sync(0xffffffffu, lmx, offset);
+            lmy += __shfl_down_sync(0xffffffffu, lmy, offset);
+            lmz += __shfl_down_sync(0xffffffffu, lmz, offset);
+        }
+        if ((threadIdx.x & 31U) == 0U) {
+            double* dst = d_body_wrenches + static_cast<std::size_t>(ref_id) * 6;
+            atomicAdd(&dst[0], lfx);
+            atomicAdd(&dst[1], lfy);
+            atomicAdd(&dst[2], lfz);
+            atomicAdd(&dst[3], lmx);
+            atomicAdd(&dst[4], lmy);
+            atomicAdd(&dst[5], lmz);
+        }
+    } else if (cur_id != 0) {
+        double* dst = d_body_wrenches + static_cast<std::size_t>(cur_id) * 6;
+        atomicAdd(&dst[0], lfx);
+        atomicAdd(&dst[1], lfy);
+        atomicAdd(&dst[2], lfz);
+        atomicAdd(&dst[3], lmx);
+        atomicAdd(&dst[4], lmy);
+        atomicAdd(&dst[5], lmz);
+    }
+}
+
 __global__ void total_mass_3d_kernel(
     const Scalar* __restrict__ rho,
     const std::uint8_t* __restrict__ mask,
@@ -217,6 +451,48 @@ void launch_momentum_exchange_forces_3d(
 void launch_accumulate_force_welford_3d(const CudaBuffers3D& buf) {
     accumulate_force_welford_3d_kernel<<<1, 1, 0, buf.stream>>>(
         buf.d_force_accum, buf.d_force_stats, buf.d_diverged);
+}
+
+void launch_momentum_exchange_wrench_3d(
+    const CudaBuffers3D& buf,
+    BoundaryCondition boundary,
+    Scalar rho0,
+    bool has_wall_velocity,
+    double ref_x,
+    double ref_y,
+    double ref_z) {
+    const unsigned int grid = grid_dim_1d(buf.num_cells, kBlockSize);
+    const bool periodic = (boundary == BoundaryCondition::Periodic);
+    if (has_wall_velocity) {
+        momentum_exchange_wrench_3d_kernel<true><<<grid, kBlockSize, 0, buf.stream>>>(
+            buf.d_f_curr, buf.d_mask, buf.d_wall_ux, buf.d_wall_uy, buf.d_wall_uz,
+            buf.nx, buf.ny, buf.nz, periodic, rho0, ref_x, ref_y, ref_z, buf.d_wrench_accum);
+    } else {
+        momentum_exchange_wrench_3d_kernel<false><<<grid, kBlockSize, 0, buf.stream>>>(
+            buf.d_f_curr, buf.d_mask, nullptr, nullptr, nullptr,
+            buf.nx, buf.ny, buf.nz, periodic, rho0, ref_x, ref_y, ref_z, buf.d_wrench_accum);
+    }
+}
+
+void launch_momentum_exchange_body_wrenches_3d(
+    const CudaBuffers3D& buf,
+    BoundaryCondition boundary,
+    Scalar rho0,
+    bool has_wall_velocity,
+    double ref_x,
+    double ref_y,
+    double ref_z) {
+    const unsigned int grid = grid_dim_1d(buf.num_cells, kBlockSize);
+    const bool periodic = (boundary == BoundaryCondition::Periodic);
+    if (has_wall_velocity) {
+        momentum_exchange_body_wrenches_3d_kernel<true><<<grid, kBlockSize, 0, buf.stream>>>(
+            buf.d_f_curr, buf.d_mask, buf.d_wall_ux, buf.d_wall_uy, buf.d_wall_uz,
+            buf.nx, buf.ny, buf.nz, periodic, rho0, ref_x, ref_y, ref_z, buf.d_body_wrenches);
+    } else {
+        momentum_exchange_body_wrenches_3d_kernel<false><<<grid, kBlockSize, 0, buf.stream>>>(
+            buf.d_f_curr, buf.d_mask, nullptr, nullptr, nullptr,
+            buf.nx, buf.ny, buf.nz, periodic, rho0, ref_x, ref_y, ref_z, buf.d_body_wrenches);
+    }
 }
 
 void launch_total_mass_3d(const CudaBuffers3D& buf) {

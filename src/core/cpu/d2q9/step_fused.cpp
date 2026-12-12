@@ -517,6 +517,9 @@ ForceStats dispatch_bc_2d(
         case BoundaryCondition::ClosedBox:
             return run_fused_driver_2d<kSampleForces, kMode, BoundaryCondition::ClosedBox, kMovingWall>(
                 grid, rho0, u_inlet, params, total_steps, sample_window, sample_stride, step_count, diverged, use_omp);
+        case BoundaryCondition::ChannelMovingGround:
+            return run_fused_driver_2d<kSampleForces, kMode, BoundaryCondition::ChannelMovingGround, kMovingWall>(
+                grid, rho0, u_inlet, params, total_steps, sample_window, sample_stride, step_count, diverged, use_omp);
     }
     return ForceStats{0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, true};
 }
@@ -538,6 +541,9 @@ ForceStats dispatch_all_2d(
             case CollisionMode::Les:
                 return dispatch_bc_2d<kSampleForces, CollisionMode::Les, true>(
                     grid, bc, rho0, u_inlet, params, total_steps, sample_window, sample_stride, step_count, diverged, use_omp);
+            case CollisionMode::RR:
+                return dispatch_bc_2d<kSampleForces, CollisionMode::RR, true>(
+                    grid, bc, rho0, u_inlet, params, total_steps, sample_window, sample_stride, step_count, diverged, use_omp);
         }
     } else {
         switch (mode) {
@@ -549,6 +555,9 @@ ForceStats dispatch_all_2d(
                     grid, bc, rho0, u_inlet, params, total_steps, sample_window, sample_stride, step_count, diverged, use_omp);
             case CollisionMode::Les:
                 return dispatch_bc_2d<kSampleForces, CollisionMode::Les, false>(
+                    grid, bc, rho0, u_inlet, params, total_steps, sample_window, sample_stride, step_count, diverged, use_omp);
+            case CollisionMode::RR:
+                return dispatch_bc_2d<kSampleForces, CollisionMode::RR, false>(
                     grid, bc, rho0, u_inlet, params, total_steps, sample_window, sample_stride, step_count, diverged, use_omp);
         }
     }

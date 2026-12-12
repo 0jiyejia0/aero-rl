@@ -35,7 +35,9 @@ BatchedCudaSolver::BatchedCudaSolver(const SolverConfig& config, std::size_t bat
     collide_params_.sponge_strength = rp.sponge_strength;
     collide_params_.is_trt = rp.is_trt;
 
-    if (rp.use_les) {
+    if (rp.is_rr) {
+        collision_mode_ = CollisionMode::RR;
+    } else if (rp.use_les) {
         collision_mode_ = CollisionMode::Les;
     } else if (rp.use_sponge) {
         collision_mode_ = CollisionMode::Sponge;
@@ -140,9 +142,7 @@ void BatchedCudaSolver::set_obstacle_mask_all(const std::uint8_t* mask, std::siz
 
     for (std::size_t b = 0; b < batch_size_; ++b) {
         const std::size_t off = b * buffers_.num_cells;
-        for (std::size_t idx = 0; idx < buffers_.num_cells; ++idx) {
-            h_mask_[off + idx] = (mask[idx] != 0) ? std::uint8_t{1} : std::uint8_t{0};
-        }
+        std::copy(mask, mask + buffers_.num_cells, h_mask_.begin() + static_cast<std::ptrdiff_t>(off));
     }
     std::fill(env_has_wall_.begin(), env_has_wall_.end(), std::uint8_t{0});
     any_wall_velocity_ = false;
@@ -165,9 +165,7 @@ void BatchedCudaSolver::set_obstacle_masks(const std::uint8_t* masks, std::size_
     AERO_CUDA_CHECK(cudaGetLastError());
     AERO_CUDA_CHECK(cudaStreamSynchronize(buffers_.stream));
 
-    for (std::size_t i = 0; i < total_size; ++i) {
-        h_mask_[i] = (masks[i] != 0) ? std::uint8_t{1} : std::uint8_t{0};
-    }
+    std::copy(masks, masks + total_size, h_mask_.begin());
     std::fill(env_has_wall_.begin(), env_has_wall_.end(), std::uint8_t{0});
     any_wall_velocity_ = false;
     last_shared_wall_indices_.clear();
@@ -187,9 +185,7 @@ void BatchedCudaSolver::set_obstacle_mask_env(
     AERO_CUDA_CHECK(cudaStreamSynchronize(buffers_.stream));
 
     const std::size_t off = env_id * buffers_.num_cells;
-    for (std::size_t idx = 0; idx < buffers_.num_cells; ++idx) {
-        h_mask_[off + idx] = (mask[idx] != 0) ? std::uint8_t{1} : std::uint8_t{0};
-    }
+    std::copy(mask, mask + buffers_.num_cells, h_mask_.begin() + static_cast<std::ptrdiff_t>(off));
     env_has_wall_[env_id] = 0;
     refresh_any_wall_velocity();
     host_fields_dirty_ = true;

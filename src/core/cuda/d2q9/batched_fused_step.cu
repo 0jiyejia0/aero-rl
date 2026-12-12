@@ -272,6 +272,12 @@ void dispatch_batched_fused_bc(
                     f_curr, f_next, buf.d_mask, wux, wuy,
                     buf.d_diverged, active, b_offset, nx, ny, rho0, u_inlet, params);
             break;
+        case BoundaryCondition::ChannelMovingGround:
+            batched_pull_bc_macro_collide_kernel<kMode, BoundaryCondition::ChannelMovingGround, kMovingWall>
+                <<<grid, kBlockSize, 0, buf.stream>>>(
+                    f_curr, f_next, buf.d_mask, wux, wuy,
+                    buf.d_diverged, active, b_offset, nx, ny, rho0, u_inlet, params);
+            break;
     }
 }
 
@@ -323,6 +329,13 @@ void dispatch_batched_epilogue_bc(
                     buf.d_mask, wux, wuy, buf.d_diverged, active, b_offset, copy_inactive,
                     nx, ny, rho0, u_inlet);
             break;
+        case BoundaryCondition::ChannelMovingGround:
+            batched_epilogue_pull_macro_kernel<BoundaryCondition::ChannelMovingGround, kMovingWall>
+                <<<grid, kBlockSize, 0, buf.stream>>>(
+                    f_curr, f_next, buf.d_rho, buf.d_ux, buf.d_uy,
+                    buf.d_mask, wux, wuy, buf.d_diverged, active, b_offset, copy_inactive,
+                    nx, ny, rho0, u_inlet);
+            break;
     }
 }
 
@@ -355,6 +368,12 @@ void launch_batched_prologue_collide(
             break;
         case CollisionMode::Les:
             batched_prologue_collide_kernel<CollisionMode::Les>
+                <<<grid, kBlockSize, 0, buf.stream>>>(
+                    f_curr, buf.d_rho, buf.d_ux, buf.d_uy, buf.d_mask,
+                    buf.d_diverged, active, b_offset, nx, buf.num_cells, params);
+            break;
+        case CollisionMode::RR:
+            batched_prologue_collide_kernel<CollisionMode::RR>
                 <<<grid, kBlockSize, 0, buf.stream>>>(
                     f_curr, buf.d_rho, buf.d_ux, buf.d_uy, buf.d_mask,
                     buf.d_diverged, active, b_offset, nx, buf.num_cells, params);
@@ -392,6 +411,11 @@ void launch_batched_fused_pull_collide(
                     buf, f_curr, f_next, boundary, rho0, u_inlet, params,
                     use_active_mask, b_offset, b_count);
                 break;
+            case CollisionMode::RR:
+                dispatch_batched_fused_bc<CollisionMode::RR, true>(
+                    buf, f_curr, f_next, boundary, rho0, u_inlet, params,
+                    use_active_mask, b_offset, b_count);
+                break;
         }
     } else {
         switch (mode) {
@@ -407,6 +431,11 @@ void launch_batched_fused_pull_collide(
                 break;
             case CollisionMode::Les:
                 dispatch_batched_fused_bc<CollisionMode::Les, false>(
+                    buf, f_curr, f_next, boundary, rho0, u_inlet, params,
+                    use_active_mask, b_offset, b_count);
+                break;
+            case CollisionMode::RR:
+                dispatch_batched_fused_bc<CollisionMode::RR, false>(
                     buf, f_curr, f_next, boundary, rho0, u_inlet, params,
                     use_active_mask, b_offset, b_count);
                 break;

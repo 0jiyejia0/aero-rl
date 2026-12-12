@@ -1,6 +1,7 @@
 """aero-rl: Lightweight C++23 / Python 2D & 3D LBM CFD environment for Reinforcement Learning."""
 
 from aero_rl._core import (
+    BodyWrenchResult,
     BoundaryCondition,
     CollisionModel,
     DeviceFieldView,
@@ -10,6 +11,7 @@ from aero_rl._core import (
     IBatchedSolver,
     ISolver,
     SolverConfig,
+    WrenchResult,
     available_backends,
     create_batched_solver,
     create_solver,
@@ -44,6 +46,7 @@ __version__ = "0.4.0"
 __all__ = [
     "AirfoilOptEnv",
     "AirfoilParams",
+    "BodyWrenchResult",
     "BoundaryCondition",
     "CollisionModel",
     "CylinderAFCEnv",
@@ -63,6 +66,7 @@ __all__ = [
     "WakeControlEnv",
     "Wing3DOptEnv",
     "Wing3DParams",
+    "WrenchResult",
     "__version__",
     "available_backends",
     "compute_slice_speed_xz",

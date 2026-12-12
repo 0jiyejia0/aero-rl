@@ -175,6 +175,115 @@ __device__ inline void collide_scalars_3d(
     Scalar wp = p.wp;
     Scalar wm = p.wm;
 
+    if constexpr (kMode == CollisionMode::RR) {
+        // Local 3rd-order Recursive Regularized (RR) collision on D3Q19 using the Coreixas et al.
+        // (2017) orthogonalized dual Hermite basis. Input f0..f18 die right after Pi_neq so peak
+        // register pressure stays low (compatible with Smagorinsky LES & east sponge).
+        Scalar pi_xx = 0.0f;
+        Scalar pi_yy = 0.0f;
+        Scalar pi_zz = 0.0f;
+        Scalar pi_xy = 0.0f;
+        Scalar pi_xz = 0.0f;
+        Scalar pi_yz = 0.0f;
+        accum_stress_pair_3d<1>(f1, f2, rho, ux, uy, uz, u_sq_term, pi_xx, pi_yy, pi_zz, pi_xy, pi_xz, pi_yz);
+        accum_stress_pair_3d<3>(f3, f4, rho, ux, uy, uz, u_sq_term, pi_xx, pi_yy, pi_zz, pi_xy, pi_xz, pi_yz);
+        accum_stress_pair_3d<5>(f5, f6, rho, ux, uy, uz, u_sq_term, pi_xx, pi_yy, pi_zz, pi_xy, pi_xz, pi_yz);
+        accum_stress_pair_3d<7>(f7, f8, rho, ux, uy, uz, u_sq_term, pi_xx, pi_yy, pi_zz, pi_xy, pi_xz, pi_yz);
+        accum_stress_pair_3d<9>(f9, f10, rho, ux, uy, uz, u_sq_term, pi_xx, pi_yy, pi_zz, pi_xy, pi_xz, pi_yz);
+        accum_stress_pair_3d<11>(f11, f12, rho, ux, uy, uz, u_sq_term, pi_xx, pi_yy, pi_zz, pi_xy, pi_xz, pi_yz);
+        accum_stress_pair_3d<13>(f13, f14, rho, ux, uy, uz, u_sq_term, pi_xx, pi_yy, pi_zz, pi_xy, pi_xz, pi_yz);
+        accum_stress_pair_3d<15>(f15, f16, rho, ux, uy, uz, u_sq_term, pi_xx, pi_yy, pi_zz, pi_xy, pi_xz, pi_yz);
+        accum_stress_pair_3d<17>(f17, f18, rho, ux, uy, uz, u_sq_term, pi_xx, pi_yy, pi_zz, pi_xy, pi_xz, pi_yz);
+
+        Scalar delta_tau = 0.0f;
+        if (p.smag_coeff > 0.0f) {
+            const Scalar q_neq = sqrtf(
+                pi_xx * pi_xx + pi_yy * pi_yy + pi_zz * pi_zz +
+                2.0f * (pi_xy * pi_xy + pi_xz * pi_xz + pi_yz * pi_yz));
+            const Scalar inv_rho = (rho > 0.0f) ? (1.0f / rho) : 0.0f;
+            const Scalar smag_term = p.smag_coeff * q_neq * inv_rho;
+            const Scalar root = sqrtf(p.tau0 * p.tau0 + smag_term);
+            delta_tau = smag_term / (2.0f * (p.tau0 + root));
+        }
+        if (p.sponge_strength > 0.0f && x >= p.sponge_x0) {
+            const Scalar s = static_cast<Scalar>(x - p.sponge_x0) * p.sponge_inv_w;
+            delta_tau += p.sponge_strength * s * s;
+        }
+        const Scalar omega_eff = (delta_tau > 0.0f) ? (1.0f / (p.tau0 + delta_tau)) : p.wp;
+        const Scalar one_m_w = 1.0f - omega_eff;
+
+        const Scalar a_xx = rho * ux * ux + one_m_w * pi_xx;
+        const Scalar a_yy = rho * uy * uy + one_m_w * pi_yy;
+        const Scalar a_zz = rho * uz * uz + one_m_w * pi_zz;
+        const Scalar a_xy = rho * ux * uy + one_m_w * pi_xy;
+        const Scalar a_xz = rho * ux * uz + one_m_w * pi_xz;
+        const Scalar a_yz = rho * uy * uz + one_m_w * pi_yz;
+
+        const Scalar b_xxy = rho * ux * ux * uy + one_m_w * (2.0f * ux * pi_xy + uy * pi_xx);
+        const Scalar b_xyy = rho * ux * uy * uy + one_m_w * (2.0f * uy * pi_xy + ux * pi_yy);
+        const Scalar b_xxz = rho * ux * ux * uz + one_m_w * (2.0f * ux * pi_xz + uz * pi_xx);
+        const Scalar b_xzz = rho * ux * uz * uz + one_m_w * (2.0f * uz * pi_xz + ux * pi_zz);
+        const Scalar b_yyz = rho * uy * uy * uz + one_m_w * (2.0f * uy * pi_yz + uz * pi_yy);
+        const Scalar b_yzz = rho * uy * uz * uz + one_m_w * (2.0f * uz * pi_yz + uy * pi_zz);
+
+        const Scalar base = rho - 1.5f * (a_xx + a_yy + a_zz);
+        constexpr Scalar kWf = kW[1];
+        constexpr Scalar kWe = kW[7];
+        const Scalar c3f_rho = (3.0f * kWf) * rho;
+        const Scalar c3e_rho = (3.0f * kWe) * rho;
+
+        f0 = kW[0] * base;
+
+        const Scalar e1 = kWf * (base + 4.5f * a_xx);
+        const Scalar o1 = c3f_rho * ux - 0.5f * (b_xyy + b_xzz);
+        f1 = e1 + o1;
+        f2 = e1 - o1;
+
+        const Scalar e3 = kWf * (base + 4.5f * a_yy);
+        const Scalar o3 = c3f_rho * uy - 0.5f * (b_xxy + b_yzz);
+        f3 = e3 + o3;
+        f4 = e3 - o3;
+
+        const Scalar e5 = kWf * (base + 4.5f * a_zz);
+        const Scalar o5 = c3f_rho * uz - 0.5f * (b_xxz + b_yyz);
+        f5 = e5 + o5;
+        f6 = e5 - o5;
+
+        const Scalar base_xy = base + 4.5f * (a_xx + a_yy);
+        const Scalar e7 = kWe * (base_xy + 9.0f * a_xy);
+        const Scalar o7 = c3e_rho * (ux + uy) + 0.25f * (b_xyy + b_xxy);
+        f7 = e7 + o7;
+        f8 = e7 - o7;
+
+        const Scalar e9 = kWe * (base_xy - 9.0f * a_xy);
+        const Scalar o9 = c3e_rho * (ux - uy) + 0.25f * (b_xyy - b_xxy);
+        f9 = e9 + o9;
+        f10 = e9 - o9;
+
+        const Scalar base_xz = base + 4.5f * (a_xx + a_zz);
+        const Scalar e11 = kWe * (base_xz + 9.0f * a_xz);
+        const Scalar o11 = c3e_rho * (ux + uz) + 0.25f * (b_xzz + b_xxz);
+        f11 = e11 + o11;
+        f12 = e11 - o11;
+
+        const Scalar e13 = kWe * (base_xz - 9.0f * a_xz);
+        const Scalar o13 = c3e_rho * (ux - uz) + 0.25f * (b_xzz - b_xxz);
+        f13 = e13 + o13;
+        f14 = e13 - o13;
+
+        const Scalar base_yz = base + 4.5f * (a_yy + a_zz);
+        const Scalar e15 = kWe * (base_yz + 9.0f * a_yz);
+        const Scalar o15 = c3e_rho * (uy + uz) + 0.25f * (b_yzz + b_yyz);
+        f15 = e15 + o15;
+        f16 = e15 - o15;
+
+        const Scalar e17 = kWe * (base_yz - 9.0f * a_yz);
+        const Scalar o17 = c3e_rho * (uy - uz) + 0.25f * (b_yzz - b_yyz);
+        f17 = e17 + o17;
+        f18 = e17 - o17;
+        return;
+    }
+
     if constexpr (kMode == CollisionMode::Les) {
         Scalar pi_xx = 0.0f;
         Scalar pi_yy = 0.0f;

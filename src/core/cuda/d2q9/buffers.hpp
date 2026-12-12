@@ -33,6 +33,12 @@ struct CudaBuffers {
     double* d_force_stats = nullptr; // [count, fx_mean, fy_mean, fx_m2, fy_m2]
     double* d_mass_accum = nullptr;
 
+    // Lazy-allocated 6-DoF wrench (48 B) and per-body wrench (256 * 6 * 8 = 12 KB) buffers.
+    double* d_wrench_accum = nullptr;
+    double* h_wrench_accum = nullptr;
+    double* d_body_wrenches = nullptr;
+    double* h_body_wrenches = nullptr;
+
     // Lazy-allocated moving-wall / synthetic-jet device buffers (allocated on first use).
     Scalar* d_wall_ux = nullptr;
     Scalar* d_wall_uy = nullptr;
@@ -108,6 +114,22 @@ struct CudaBuffers {
     }
 
     void swap_populations() noexcept { std::swap(d_f_curr, d_f_next); }
+
+    void ensure_wrench_allocated() {
+        if (d_wrench_accum != nullptr) {
+            return;
+        }
+        alloc_device(d_wrench_accum, 6);
+        alloc_pinned(h_wrench_accum, 6);
+    }
+
+    void ensure_body_wrenches_allocated() {
+        if (d_body_wrenches != nullptr) {
+            return;
+        }
+        alloc_device(d_body_wrenches, 256 * 6);
+        alloc_pinned(h_body_wrenches, 256 * 6);
+    }
 
     void ensure_wall_velocities_allocated() {
         if (d_wall_ux != nullptr) {
@@ -194,6 +216,8 @@ struct CudaBuffers {
         free_device_nothrow(d_force_accum);
         free_device_nothrow(d_force_stats);
         free_device_nothrow(d_mass_accum);
+        free_device_nothrow(d_wrench_accum);
+        free_device_nothrow(d_body_wrenches);
         free_device_nothrow(d_wall_ux);
         free_device_nothrow(d_wall_uy);
         free_device_nothrow(d_active_wall_idx);
@@ -213,6 +237,8 @@ struct CudaBuffers {
         free_pinned_nothrow(h_force_accum);
         free_pinned_nothrow(h_force_stats);
         free_pinned_nothrow(h_mass_accum);
+        free_pinned_nothrow(h_wrench_accum);
+        free_pinned_nothrow(h_body_wrenches);
 
         if (sync_event != nullptr) {
             (void)cudaEventDestroy(sync_event);

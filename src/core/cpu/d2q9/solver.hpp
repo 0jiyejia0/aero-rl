@@ -1,8 +1,10 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 #include "core/cpu/d2q9/collide.hpp"
 #include "core/cpu/d2q9/grid.hpp"
@@ -43,6 +45,14 @@ public:
     }
 
     [[nodiscard]] ForceResult compute_forces() override;
+    [[nodiscard]] WrenchResult compute_wrench(
+        double ref_x,
+        double ref_y,
+        double ref_z = 0.0) override;
+    [[nodiscard]] std::vector<BodyWrenchResult> compute_body_wrenches(
+        double ref_x,
+        double ref_y,
+        double ref_z = 0.0) override;
     [[nodiscard]] ForceStats step_and_sample_forces(
         std::size_t total_steps,
         std::size_t sample_window,
@@ -64,6 +74,7 @@ private:
     std::size_t step_count_ = 0;
     bool diverged_ = false;
     bool has_wall_velocity_ = false;
+    std::array<bool, 256> present_body_ids_{};
     std::vector<std::size_t> active_wall_indices_;
     CpuSnapshot snapshot_;
 };

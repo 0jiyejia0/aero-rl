@@ -25,7 +25,9 @@ CpuSolver3D::CpuSolver3D(const SolverConfig& config) : config_(config) {
     collide_params_.sponge_strength = rp.sponge_strength;
     collide_params_.is_trt = rp.is_trt;
 
-    if (rp.use_les) {
+    if (rp.is_rr) {
+        collision_mode_ = CollisionMode::RR;
+    } else if (rp.use_les) {
         collision_mode_ = CollisionMode::Les;
     } else if (rp.use_sponge) {
         collision_mode_ = CollisionMode::Sponge;
@@ -51,11 +53,15 @@ void CpuSolver3D::set_obstacle_mask(const std::uint8_t* mask, std::size_t size) 
     detail::validate_obstacle_mask(mask, size, grid_.num_cells, /*is_3d=*/true);
     clear_wall_velocities();
 
+    present_body_ids_.fill(false);
     for (std::size_t idx = 0; idx < grid_.num_cells; ++idx) {
-        const std::uint8_t new_solid = (mask[idx] != 0) ? std::uint8_t{1} : std::uint8_t{0};
-        const std::uint8_t old_solid = grid_.mask[idx];
-        grid_.mask[idx] = new_solid;
-        if (new_solid != 0 || old_solid != 0) {
+        const std::uint8_t new_label = mask[idx];
+        const std::uint8_t old_label = grid_.mask[idx];
+        grid_.mask[idx] = new_label;
+        if (new_label != 0) {
+            present_body_ids_[new_label] = true;
+        }
+        if (new_label != 0 || old_label != 0) {
             set_cell_equilibrium(grid_, idx, config_.rho0, Scalar{0}, Scalar{0}, Scalar{0});
         }
     }
@@ -143,6 +149,7 @@ void CpuSolver3D::restore_snapshot() {
     grid_.uz = snapshot_.uz;
     grid_.mask = snapshot_.mask;
     grid_.update_row_solid_flags();
+    detail::collect_active_body_ids(grid_.mask.data(), grid_.num_cells, present_body_ids_);
     step_count_ = snapshot_.step_count;
     diverged_ = false;
 
@@ -192,6 +199,36 @@ ForceResult CpuSolver3D::compute_forces() {
     return compute_obstacle_forces(
         grid_, config_.boundary, config_.rho0, has_wall_velocity_, diverged_,
         /*from_post_collision=*/false);
+}
+
+WrenchResult CpuSolver3D::compute_wrench(double ref_x, double ref_y, double ref_z) {
+    detail::validate_reference_point(ref_x, ref_y, ref_z);
+    if (diverged_ || step_count_ == 0 || !detail::any_active_body_id(present_body_ids_)) {
+        return WrenchResult{};
+    }
+    return compute_obstacle_wrench(
+        grid_, config_.boundary, config_.rho0, has_wall_velocity_,
+        ref_x, ref_y, ref_z, diverged_);
+}
+
+std::vector<BodyWrenchResult> CpuSolver3D::compute_body_wrenches(
+    double ref_x, double ref_y, double ref_z) {
+    detail::validate_reference_point(ref_x, ref_y, ref_z);
+    if (diverged_ || !detail::any_active_body_id(present_body_ids_)) {
+        return {};
+    }
+    if (step_count_ == 0) {
+        std::vector<BodyWrenchResult> zeros;
+        for (std::size_t id = 1; id < present_body_ids_.size(); ++id) {
+            if (present_body_ids_[id]) {
+                zeros.push_back(BodyWrenchResult{static_cast<std::uint8_t>(id), WrenchResult{}});
+            }
+        }
+        return zeros;
+    }
+    return compute_obstacle_body_wrenches(
+        grid_, present_body_ids_, config_.boundary, config_.rho0, has_wall_velocity_,
+        ref_x, ref_y, ref_z, diverged_);
 }
 
 ForceStats CpuSolver3D::step_and_sample_forces(

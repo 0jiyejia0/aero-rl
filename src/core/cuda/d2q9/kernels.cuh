@@ -12,6 +12,7 @@ enum class CollisionMode : std::uint8_t {
     Laminar,
     Sponge,
     Les,
+    RR,
 };
 
 struct CollideParams {
@@ -62,6 +63,20 @@ void launch_momentum_exchange_forces(
     Scalar rho0,
     bool has_wall_velocity,
     bool from_post_collision = false);
+void launch_momentum_exchange_wrench(
+    const CudaBuffers& buf,
+    BoundaryCondition boundary,
+    Scalar rho0,
+    bool has_wall_velocity,
+    double ref_x,
+    double ref_y);
+void launch_momentum_exchange_body_wrenches(
+    const CudaBuffers& buf,
+    BoundaryCondition boundary,
+    Scalar rho0,
+    bool has_wall_velocity,
+    double ref_x,
+    double ref_y);
 void launch_accumulate_force_welford(const CudaBuffers& buf);
 void launch_total_mass(const CudaBuffers& buf);
 

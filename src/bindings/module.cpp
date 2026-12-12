@@ -19,6 +19,7 @@ namespace py = pybind11;
 
 namespace {
 
+using aero_rl::BodyWrenchResult;
 using aero_rl::BoundaryCondition;
 using aero_rl::CollisionModel;
 using aero_rl::DeviceType;
@@ -28,6 +29,7 @@ using aero_rl::ForceStats;
 using aero_rl::ISolver;
 using aero_rl::Scalar;
 using aero_rl::SolverConfig;
+using aero_rl::WrenchResult;
 
 py::array_t<Scalar> make_readonly_view(const FieldView& view, py::handle owner) {
     if (view.device != DeviceType::CPU) {
@@ -108,13 +110,15 @@ void bind_enums(py::module_& m) {
 
     py::enum_<CollisionModel>(m, "CollisionModel")
         .value("BGK", CollisionModel::BGK)
-        .value("TRT", CollisionModel::TRT);
+        .value("TRT", CollisionModel::TRT)
+        .value("RR", CollisionModel::RR);
 
     py::enum_<BoundaryCondition>(m, "BoundaryCondition")
         .value("ChannelFreeSlip", BoundaryCondition::ChannelFreeSlip)
         .value("ChannelNoSlip", BoundaryCondition::ChannelNoSlip)
         .value("Periodic", BoundaryCondition::Periodic)
-        .value("ClosedBox", BoundaryCondition::ClosedBox);
+        .value("ClosedBox", BoundaryCondition::ClosedBox)
+        .value("ChannelMovingGround", BoundaryCondition::ChannelMovingGround);
 }
 
 void bind_structs(py::module_& m) {
@@ -172,6 +176,41 @@ void bind_structs(py::module_& m) {
         .def("__repr__", [](const ForceResult& f) {
             std::ostringstream oss;
             oss << "ForceResult(fx=" << f.fx << ", fy=" << f.fy << ", fz=" << f.fz << ")";
+            return oss.str();
+        });
+
+    py::class_<WrenchResult>(m, "WrenchResult")
+        .def(py::init<double, double, double, double, double, double>(),
+             py::arg("fx") = 0.0, py::arg("fy") = 0.0, py::arg("fz") = 0.0,
+             py::arg("mx") = 0.0, py::arg("my") = 0.0, py::arg("mz") = 0.0)
+        .def_readonly("fx", &WrenchResult::fx)
+        .def_readonly("fy", &WrenchResult::fy)
+        .def_readonly("fz", &WrenchResult::fz)
+        .def_readonly("mx", &WrenchResult::mx)
+        .def_readonly("my", &WrenchResult::my)
+        .def_readonly("mz", &WrenchResult::mz)
+        .def("__repr__", [](const WrenchResult& w) {
+            std::ostringstream oss;
+            oss << "WrenchResult(fx=" << w.fx << ", fy=" << w.fy << ", fz=" << w.fz
+                << ", mx=" << w.mx << ", my=" << w.my << ", mz=" << w.mz << ")";
+            return oss.str();
+        });
+
+    py::class_<BodyWrenchResult>(m, "BodyWrenchResult")
+        .def(
+            py::init([](std::uint8_t body_id, const WrenchResult& wrench) {
+                return BodyWrenchResult{body_id, wrench};
+            }),
+            py::arg("body_id") = std::uint8_t{0},
+            py::arg("wrench") = WrenchResult{})
+        .def_readonly("body_id", &BodyWrenchResult::body_id)
+        .def_readonly("wrench", &BodyWrenchResult::wrench)
+        .def("__repr__", [](const BodyWrenchResult& bw) {
+            std::ostringstream oss;
+            oss << "BodyWrenchResult(body_id=" << static_cast<int>(bw.body_id)
+                << ", fx=" << bw.wrench.fx << ", fy=" << bw.wrench.fy << ", fz=" << bw.wrench.fz
+                << ", mx=" << bw.wrench.mx << ", my=" << bw.wrench.my << ", mz=" << bw.wrench.mz
+                << ")";
             return oss.str();
         });
 
@@ -280,6 +319,24 @@ void bind_solver(py::module_& m) {
              py::call_guard<py::gil_scoped_release>())
         .def("compute_forces", &ISolver::compute_forces,
              py::call_guard<py::gil_scoped_release>())
+        .def("compute_wrench", &ISolver::compute_wrench,
+             py::arg("ref_x"), py::arg("ref_y"), py::arg("ref_z") = 0.0,
+             py::call_guard<py::gil_scoped_release>())
+        .def(
+            "compute_body_wrenches",
+            [](ISolver& s, double ref_x, double ref_y, double ref_z) {
+                std::vector<BodyWrenchResult> wrenches;
+                {
+                    py::gil_scoped_release release;
+                    wrenches = s.compute_body_wrenches(ref_x, ref_y, ref_z);
+                }
+                py::list out(wrenches.size());
+                for (std::size_t i = 0; i < wrenches.size(); ++i) {
+                    out[i] = wrenches[i];
+                }
+                return out;
+            },
+            py::arg("ref_x"), py::arg("ref_y"), py::arg("ref_z") = 0.0)
         .def("step_and_sample_forces", &ISolver::step_and_sample_forces,
              py::arg("total_steps"), py::arg("sample_window"), py::arg("sample_stride") = 1,
              py::call_guard<py::gil_scoped_release>())

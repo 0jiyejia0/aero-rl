@@ -168,6 +168,12 @@ void dispatch_fused_bc(
                     buf.d_f_curr, buf.d_f_next, buf.d_mask, wux, wuy, buf.d_diverged,
                     nx, ny, rho0, u_inlet, params);
             break;
+        case BoundaryCondition::ChannelMovingGround:
+            pull_bc_macro_collide_kernel<kMode, BoundaryCondition::ChannelMovingGround, kMovingWall>
+                <<<grid, kBlockSize, 0, buf.stream>>>(
+                    buf.d_f_curr, buf.d_f_next, buf.d_mask, wux, wuy, buf.d_diverged,
+                    nx, ny, rho0, u_inlet, params);
+            break;
     }
 }
 
@@ -207,6 +213,12 @@ void dispatch_epilogue_bc(
                     buf.d_f_curr, buf.d_f_next, buf.d_rho, buf.d_ux, buf.d_uy,
                     buf.d_mask, wux, wuy, buf.d_diverged, nx, ny, rho0, u_inlet);
             break;
+        case BoundaryCondition::ChannelMovingGround:
+            pull_bc_macro_kernel<BoundaryCondition::ChannelMovingGround, kMovingWall>
+                <<<grid, kBlockSize, 0, buf.stream>>>(
+                    buf.d_f_curr, buf.d_f_next, buf.d_rho, buf.d_ux, buf.d_uy,
+                    buf.d_mask, wux, wuy, buf.d_diverged, nx, ny, rho0, u_inlet);
+            break;
     }
 }
 
@@ -231,6 +243,9 @@ void launch_fused_pull_collide(
             case CollisionMode::Les:
                 dispatch_fused_bc<CollisionMode::Les, true>(buf, boundary, rho0, u_inlet, params);
                 break;
+            case CollisionMode::RR:
+                dispatch_fused_bc<CollisionMode::RR, true>(buf, boundary, rho0, u_inlet, params);
+                break;
         }
     } else {
         switch (mode) {
@@ -242,6 +257,9 @@ void launch_fused_pull_collide(
                 break;
             case CollisionMode::Les:
                 dispatch_fused_bc<CollisionMode::Les, false>(buf, boundary, rho0, u_inlet, params);
+                break;
+            case CollisionMode::RR:
+                dispatch_fused_bc<CollisionMode::RR, false>(buf, boundary, rho0, u_inlet, params);
                 break;
         }
     }

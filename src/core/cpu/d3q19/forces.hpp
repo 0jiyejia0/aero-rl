@@ -1,6 +1,8 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
+#include <vector>
 
 #include "core/cpu/d3q19/grid.hpp"
 #include "core/solver_interface.hpp"
@@ -82,5 +84,29 @@ inline void accumulate_row_force_3d(
     bool has_wall_velocity,
     bool& diverged,
     bool from_post_collision = false) noexcept;
+
+// Compute total 3D 6-DoF wrench (fx, fy, fz, mx, my, mz) about (ref_x, ref_y, ref_z)
+// using exact half-way bounce-back wall midpoints x_w = x_f + 0.5 * c_i.
+[[nodiscard]] WrenchResult compute_obstacle_wrench(
+    const CpuGrid3D& grid,
+    BoundaryCondition boundary,
+    Scalar rho0,
+    bool has_wall_velocity,
+    double ref_x,
+    double ref_y,
+    double ref_z,
+    bool& diverged) noexcept;
+
+// Compute per-part 3D 6-DoF wrenches grouped by active uint8 mask label (1..255), sorted ascending.
+[[nodiscard]] std::vector<BodyWrenchResult> compute_obstacle_body_wrenches(
+    const CpuGrid3D& grid,
+    const std::array<bool, 256>& present_body_ids,
+    BoundaryCondition boundary,
+    Scalar rho0,
+    bool has_wall_velocity,
+    double ref_x,
+    double ref_y,
+    double ref_z,
+    bool& diverged);
 
 } // namespace aero_rl::cpu::d3q19

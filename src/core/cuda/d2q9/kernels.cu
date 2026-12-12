@@ -42,10 +42,10 @@ __global__ void apply_mask_kernel(
     if (idx >= n) {
         return;
     }
-    const std::uint8_t new_solid = (mask_staging[idx] != 0) ? 1 : 0;
-    const std::uint8_t old_solid = mask[idx];
-    mask[idx] = new_solid;
-    if (new_solid != 0 || old_solid != 0) {
+    const std::uint8_t new_label = mask_staging[idx];
+    const std::uint8_t old_label = mask[idx];
+    mask[idx] = new_label;
+    if (new_label != 0 || old_label != 0) {
         write_equilibrium(f_curr, rho, ux, uy, n, idx, rho0, 0.0f, 0.0f);
     }
 }
@@ -123,6 +123,10 @@ void launch_prologue_collide(
             break;
         case CollisionMode::Les:
             prologue_collide_kernel<CollisionMode::Les><<<grid, kBlockSize, 0, buf.stream>>>(
+                buf.d_f_curr, buf.d_rho, buf.d_ux, buf.d_uy, buf.d_mask, nx, buf.num_cells, params);
+            break;
+        case CollisionMode::RR:
+            prologue_collide_kernel<CollisionMode::RR><<<grid, kBlockSize, 0, buf.stream>>>(
                 buf.d_f_curr, buf.d_rho, buf.d_ux, buf.d_uy, buf.d_mask, nx, buf.num_cells, params);
             break;
     }

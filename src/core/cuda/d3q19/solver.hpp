@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -40,6 +41,14 @@ public:
     [[nodiscard]] FieldView velocity_z_device() const noexcept override;
 
     [[nodiscard]] ForceResult compute_forces() override;
+    [[nodiscard]] WrenchResult compute_wrench(
+        double ref_x,
+        double ref_y,
+        double ref_z = 0.0) override;
+    [[nodiscard]] std::vector<BodyWrenchResult> compute_body_wrenches(
+        double ref_x,
+        double ref_y,
+        double ref_z = 0.0) override;
     [[nodiscard]] ForceStats step_and_sample_forces(
         std::size_t total_steps,
         std::size_t sample_window,
@@ -70,6 +79,7 @@ private:
     std::size_t step_count_ = 0;
     // Host mirror of obstacle mask (1 B/cell) enables synchronous solid-cell validation without GPU sync.
     std::vector<std::uint8_t> h_mask_;
+    std::array<bool, 256> present_body_ids_{};
     bool has_wall_velocity_ = false;
     std::vector<std::size_t> active_wall_indices_;
     std::vector<Scalar> active_wall_ux_;

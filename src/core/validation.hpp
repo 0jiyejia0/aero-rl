@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -27,6 +28,7 @@ struct RelaxationParams {
     Scalar sponge_inv_w = Scalar{0};
     Scalar sponge_strength = Scalar{0};
     bool is_trt = true;
+    bool is_rr = false;
     bool use_les = false;
     bool use_sponge = false;
 };
@@ -37,6 +39,7 @@ struct RelaxationParams {
     p.tau0 = p.three_nu + Scalar{0.5f};
     p.omega_plus = Scalar{1} / p.tau0;
     p.is_trt = (cfg.collision == CollisionModel::TRT);
+    p.is_rr = (cfg.collision == CollisionModel::RR);
     if (p.is_trt) {
         const Scalar tau_minus = cfg.trt_magic / p.three_nu + Scalar{0.5f};
         p.omega_minus = Scalar{1} / tau_minus;
@@ -106,6 +109,35 @@ inline void validate_obstacle_mask(
             is_3d ? "Obstacle mask size must equal nx * ny * nz."
                   : "Obstacle mask size must equal nx * ny.");
     }
+}
+
+inline void validate_reference_point(double ref_x, double ref_y, double ref_z) {
+    if (!std::isfinite(ref_x) || !std::isfinite(ref_y) || !std::isfinite(ref_z)) {
+        throw std::invalid_argument("Reference point coordinates must be finite.");
+    }
+}
+
+inline void collect_active_body_ids(
+    const std::uint8_t* mask,
+    std::size_t num_cells,
+    std::array<bool, 256>& present_body_ids) noexcept {
+    present_body_ids.fill(false);
+    for (std::size_t idx = 0; idx < num_cells; ++idx) {
+        const std::uint8_t label = mask[idx];
+        if (label != 0) {
+            present_body_ids[label] = true;
+        }
+    }
+}
+
+[[nodiscard]] inline bool any_active_body_id(
+    const std::array<bool, 256>& present_body_ids) noexcept {
+    for (std::size_t id = 1; id < present_body_ids.size(); ++id) {
+        if (present_body_ids[id]) {
+            return true;
+        }
+    }
+    return false;
 }
 
 inline void validate_sampling_args(

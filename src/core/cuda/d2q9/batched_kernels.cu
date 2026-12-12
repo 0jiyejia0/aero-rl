@@ -65,11 +65,10 @@ __global__ void batched_apply_mask_kernel(
         return;
     }
     const std::size_t env_off = b * n;
-    const std::uint8_t raw = kBroadcast ? mask_staging[idx] : mask_staging[env_off + idx];
-    const std::uint8_t new_solid = (raw != 0) ? 1 : 0;
-    const std::uint8_t old_solid = mask[env_off + idx];
-    mask[env_off + idx] = new_solid;
-    if (new_solid != 0 || old_solid != 0) {
+    const std::uint8_t new_label = kBroadcast ? mask_staging[idx] : mask_staging[env_off + idx];
+    const std::uint8_t old_label = mask[env_off + idx];
+    mask[env_off + idx] = new_label;
+    if (new_label != 0 || old_label != 0) {
         Scalar* f_b = f_curr + b * static_cast<std::size_t>(kQ) * n;
         write_equilibrium(
             f_b, rho + env_off, ux + env_off, uy + env_off, n, idx, rho0, 0.0f, 0.0f);
@@ -95,10 +94,10 @@ __global__ void apply_mask_single_env_kernel(
     if (idx >= n) {
         return;
     }
-    const std::uint8_t new_solid = (mask_staging[idx] != 0) ? 1 : 0;
-    const std::uint8_t old_solid = mask_b[idx];
-    mask_b[idx] = new_solid;
-    if (new_solid != 0 || old_solid != 0) {
+    const std::uint8_t new_label = mask_staging[idx];
+    const std::uint8_t old_label = mask_b[idx];
+    mask_b[idx] = new_label;
+    if (new_label != 0 || old_label != 0) {
         write_equilibrium(f_curr_b, rho_b, ux_b, uy_b, n, idx, rho0, 0.0f, 0.0f);
     }
     if (wall_ux_b != nullptr) {

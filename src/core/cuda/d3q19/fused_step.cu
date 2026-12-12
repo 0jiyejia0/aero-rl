@@ -23,6 +23,7 @@ __device__ inline Scalar pull_dir_3d(
     const Scalar* __restrict__ wall_uy,
     const Scalar* __restrict__ wall_uz,
     Scalar rho0,
+    Scalar u_inlet,
     int nx,
     int ny,
     int nz,
@@ -70,6 +71,74 @@ __device__ inline Scalar pull_dir_3d(
             const bool oob_z = (cz == 1 && sz < 0) || (cz == -1 && sz >= nz);
             if (oob_y || oob_z) {
                 return f_curr[static_cast<std::size_t>(opp) * n + dst];
+            }
+        } else if constexpr (kBC == BoundaryCondition::ChannelMovingGround) {
+            // Moving ground at y = 0 (u_ground = (u_inlet, 0, 0)), free-slip top & z-sides.
+            if constexpr (cy == 1) {
+                if (sy < 0) {
+                    Scalar f_val = f_curr[static_cast<std::size_t>(opp) * n + dst];
+                    if constexpr (cx != 0) {
+                        f_val += (6.0f * kW[kDir]) * rho0 * (static_cast<Scalar>(cx) * u_inlet);
+                    }
+                    return f_val;
+                }
+                if constexpr (cz != 0) {
+                    const bool oob_z = (cz == 1) ? (sz < 0) : (sz >= nz);
+                    if (oob_z) {
+                        const std::size_t slip_src =
+                            (static_cast<std::size_t>(z) * static_cast<std::size_t>(ny) +
+                             static_cast<std::size_t>(sy)) * static_cast<std::size_t>(nx) +
+                            static_cast<std::size_t>(sx);
+                        return (mask[slip_src] != 0)
+                                   ? f_curr[static_cast<std::size_t>(opp) * n + dst]
+                                   : f_curr[static_cast<std::size_t>(kFlipZ[kDir]) * n + slip_src];
+                    }
+                }
+            } else if constexpr (cy == -1 && cz != 0) {
+                const bool oob_y = (sy >= ny);
+                const bool oob_z = (cz == 1) ? (sz < 0) : (sz >= nz);
+                if (oob_y && oob_z) {
+                    return f_curr[static_cast<std::size_t>(opp) * n + dst];
+                }
+                if (oob_y) {
+                    const std::size_t slip_src =
+                        (static_cast<std::size_t>(sz) * static_cast<std::size_t>(ny) +
+                         static_cast<std::size_t>(y)) * static_cast<std::size_t>(nx) +
+                        static_cast<std::size_t>(sx);
+                    return (mask[slip_src] != 0)
+                               ? f_curr[static_cast<std::size_t>(opp) * n + dst]
+                               : f_curr[static_cast<std::size_t>(kFlipY[kDir]) * n + slip_src];
+                }
+                if (oob_z) {
+                    const std::size_t slip_src =
+                        (static_cast<std::size_t>(z) * static_cast<std::size_t>(ny) +
+                         static_cast<std::size_t>(sy)) * static_cast<std::size_t>(nx) +
+                        static_cast<std::size_t>(sx);
+                    return (mask[slip_src] != 0)
+                               ? f_curr[static_cast<std::size_t>(opp) * n + dst]
+                               : f_curr[static_cast<std::size_t>(kFlipZ[kDir]) * n + slip_src];
+                }
+            } else if constexpr (cy == -1) {
+                if (sy >= ny) {
+                    const std::size_t slip_src =
+                        (static_cast<std::size_t>(z) * static_cast<std::size_t>(ny) +
+                         static_cast<std::size_t>(y)) * static_cast<std::size_t>(nx) +
+                        static_cast<std::size_t>(sx);
+                    return (mask[slip_src] != 0)
+                               ? f_curr[static_cast<std::size_t>(opp) * n + dst]
+                               : f_curr[static_cast<std::size_t>(kFlipY[kDir]) * n + slip_src];
+                }
+            } else if constexpr (cz != 0) {
+                const bool oob_z = (cz == 1) ? (sz < 0) : (sz >= nz);
+                if (oob_z) {
+                    const std::size_t slip_src =
+                        (static_cast<std::size_t>(z) * static_cast<std::size_t>(ny) +
+                         static_cast<std::size_t>(y)) * static_cast<std::size_t>(nx) +
+                        static_cast<std::size_t>(sx);
+                    return (mask[slip_src] != 0)
+                               ? f_curr[static_cast<std::size_t>(opp) * n + dst]
+                               : f_curr[static_cast<std::size_t>(kFlipZ[kDir]) * n + slip_src];
+                }
             }
         } else {
             // ChannelFreeSlip: specular reflection on y/z lateral faces and double reflection on edges.
@@ -205,31 +274,33 @@ __device__ inline void pull_and_bc_3d(
     Scalar& f13, Scalar& f14, Scalar& f15, Scalar& f16, Scalar& f17, Scalar& f18) {
     // cx == 0 populations (always in-bounds in x).
     f0 = f_curr[idx];
-    f3 = pull_dir_3d<kBC, kMovingWall, 3>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, nx, ny, nz, n, x, y, z, idx);
-    f4 = pull_dir_3d<kBC, kMovingWall, 4>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, nx, ny, nz, n, x, y, z, idx);
-    f5 = pull_dir_3d<kBC, kMovingWall, 5>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, nx, ny, nz, n, x, y, z, idx);
-    f6 = pull_dir_3d<kBC, kMovingWall, 6>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, nx, ny, nz, n, x, y, z, idx);
-    f15 = pull_dir_3d<kBC, kMovingWall, 15>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, nx, ny, nz, n, x, y, z, idx);
-    f16 = pull_dir_3d<kBC, kMovingWall, 16>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, nx, ny, nz, n, x, y, z, idx);
-    f17 = pull_dir_3d<kBC, kMovingWall, 17>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, nx, ny, nz, n, x, y, z, idx);
-    f18 = pull_dir_3d<kBC, kMovingWall, 18>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, nx, ny, nz, n, x, y, z, idx);
+    f3 = pull_dir_3d<kBC, kMovingWall, 3>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, u_inlet, nx, ny, nz, n, x, y, z, idx);
+    f4 = pull_dir_3d<kBC, kMovingWall, 4>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, u_inlet, nx, ny, nz, n, x, y, z, idx);
+    f5 = pull_dir_3d<kBC, kMovingWall, 5>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, u_inlet, nx, ny, nz, n, x, y, z, idx);
+    f6 = pull_dir_3d<kBC, kMovingWall, 6>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, u_inlet, nx, ny, nz, n, x, y, z, idx);
+    f15 = pull_dir_3d<kBC, kMovingWall, 15>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, u_inlet, nx, ny, nz, n, x, y, z, idx);
+    f16 = pull_dir_3d<kBC, kMovingWall, 16>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, u_inlet, nx, ny, nz, n, x, y, z, idx);
+    f17 = pull_dir_3d<kBC, kMovingWall, 17>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, u_inlet, nx, ny, nz, n, x, y, z, idx);
+    f18 = pull_dir_3d<kBC, kMovingWall, 18>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, u_inlet, nx, ny, nz, n, x, y, z, idx);
 
     constexpr bool kIsChannel =
-        (kBC == BoundaryCondition::ChannelFreeSlip || kBC == BoundaryCondition::ChannelNoSlip);
+        (kBC == BoundaryCondition::ChannelFreeSlip ||
+         kBC == BoundaryCondition::ChannelNoSlip ||
+         kBC == BoundaryCondition::ChannelMovingGround);
     if constexpr (kIsChannel) {
         if (x > 0) {
-            f1 = pull_dir_3d<kBC, kMovingWall, 1>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, nx, ny, nz, n, x, y, z, idx);
-            f7 = pull_dir_3d<kBC, kMovingWall, 7>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, nx, ny, nz, n, x, y, z, idx);
-            f9 = pull_dir_3d<kBC, kMovingWall, 9>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, nx, ny, nz, n, x, y, z, idx);
-            f11 = pull_dir_3d<kBC, kMovingWall, 11>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, nx, ny, nz, n, x, y, z, idx);
-            f13 = pull_dir_3d<kBC, kMovingWall, 13>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, nx, ny, nz, n, x, y, z, idx);
+            f1 = pull_dir_3d<kBC, kMovingWall, 1>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, u_inlet, nx, ny, nz, n, x, y, z, idx);
+            f7 = pull_dir_3d<kBC, kMovingWall, 7>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, u_inlet, nx, ny, nz, n, x, y, z, idx);
+            f9 = pull_dir_3d<kBC, kMovingWall, 9>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, u_inlet, nx, ny, nz, n, x, y, z, idx);
+            f11 = pull_dir_3d<kBC, kMovingWall, 11>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, u_inlet, nx, ny, nz, n, x, y, z, idx);
+            f13 = pull_dir_3d<kBC, kMovingWall, 13>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, u_inlet, nx, ny, nz, n, x, y, z, idx);
         }
         if (x < nx - 1) {
-            f2 = pull_dir_3d<kBC, kMovingWall, 2>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, nx, ny, nz, n, x, y, z, idx);
-            f8 = pull_dir_3d<kBC, kMovingWall, 8>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, nx, ny, nz, n, x, y, z, idx);
-            f10 = pull_dir_3d<kBC, kMovingWall, 10>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, nx, ny, nz, n, x, y, z, idx);
-            f12 = pull_dir_3d<kBC, kMovingWall, 12>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, nx, ny, nz, n, x, y, z, idx);
-            f14 = pull_dir_3d<kBC, kMovingWall, 14>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, nx, ny, nz, n, x, y, z, idx);
+            f2 = pull_dir_3d<kBC, kMovingWall, 2>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, u_inlet, nx, ny, nz, n, x, y, z, idx);
+            f8 = pull_dir_3d<kBC, kMovingWall, 8>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, u_inlet, nx, ny, nz, n, x, y, z, idx);
+            f10 = pull_dir_3d<kBC, kMovingWall, 10>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, u_inlet, nx, ny, nz, n, x, y, z, idx);
+            f12 = pull_dir_3d<kBC, kMovingWall, 12>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, u_inlet, nx, ny, nz, n, x, y, z, idx);
+            f14 = pull_dir_3d<kBC, kMovingWall, 14>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, u_inlet, nx, ny, nz, n, x, y, z, idx);
         }
         if (x == 0) {
             apply_west_inlet_3d(
@@ -241,16 +312,16 @@ __device__ inline void pull_and_bc_3d(
                 f11, f12, f13, f14, f15, f16, f17, f18, rho0);
         }
     } else {
-        f1 = pull_dir_3d<kBC, kMovingWall, 1>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, nx, ny, nz, n, x, y, z, idx);
-        f2 = pull_dir_3d<kBC, kMovingWall, 2>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, nx, ny, nz, n, x, y, z, idx);
-        f7 = pull_dir_3d<kBC, kMovingWall, 7>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, nx, ny, nz, n, x, y, z, idx);
-        f8 = pull_dir_3d<kBC, kMovingWall, 8>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, nx, ny, nz, n, x, y, z, idx);
-        f9 = pull_dir_3d<kBC, kMovingWall, 9>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, nx, ny, nz, n, x, y, z, idx);
-        f10 = pull_dir_3d<kBC, kMovingWall, 10>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, nx, ny, nz, n, x, y, z, idx);
-        f11 = pull_dir_3d<kBC, kMovingWall, 11>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, nx, ny, nz, n, x, y, z, idx);
-        f12 = pull_dir_3d<kBC, kMovingWall, 12>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, nx, ny, nz, n, x, y, z, idx);
-        f13 = pull_dir_3d<kBC, kMovingWall, 13>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, nx, ny, nz, n, x, y, z, idx);
-        f14 = pull_dir_3d<kBC, kMovingWall, 14>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, nx, ny, nz, n, x, y, z, idx);
+        f1 = pull_dir_3d<kBC, kMovingWall, 1>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, u_inlet, nx, ny, nz, n, x, y, z, idx);
+        f2 = pull_dir_3d<kBC, kMovingWall, 2>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, u_inlet, nx, ny, nz, n, x, y, z, idx);
+        f7 = pull_dir_3d<kBC, kMovingWall, 7>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, u_inlet, nx, ny, nz, n, x, y, z, idx);
+        f8 = pull_dir_3d<kBC, kMovingWall, 8>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, u_inlet, nx, ny, nz, n, x, y, z, idx);
+        f9 = pull_dir_3d<kBC, kMovingWall, 9>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, u_inlet, nx, ny, nz, n, x, y, z, idx);
+        f10 = pull_dir_3d<kBC, kMovingWall, 10>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, u_inlet, nx, ny, nz, n, x, y, z, idx);
+        f11 = pull_dir_3d<kBC, kMovingWall, 11>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, u_inlet, nx, ny, nz, n, x, y, z, idx);
+        f12 = pull_dir_3d<kBC, kMovingWall, 12>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, u_inlet, nx, ny, nz, n, x, y, z, idx);
+        f13 = pull_dir_3d<kBC, kMovingWall, 13>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, u_inlet, nx, ny, nz, n, x, y, z, idx);
+        f14 = pull_dir_3d<kBC, kMovingWall, 14>(f_curr, mask, wall_ux, wall_uy, wall_uz, rho0, u_inlet, nx, ny, nz, n, x, y, z, idx);
     }
 }
 
@@ -435,6 +506,12 @@ void dispatch_fused_bc_3d(
                     buf.d_f_curr, buf.d_f_next, buf.d_mask, wux, wuy, wuz, buf.d_diverged,
                     nx, ny, nz, rho0, u_inlet, params);
             break;
+        case BoundaryCondition::ChannelMovingGround:
+            pull_bc_macro_collide_3d_kernel<kMode, BoundaryCondition::ChannelMovingGround, kMovingWall>
+                <<<grid, kBlockSize, 0, buf.stream>>>(
+                    buf.d_f_curr, buf.d_f_next, buf.d_mask, wux, wuy, wuz, buf.d_diverged,
+                    nx, ny, nz, rho0, u_inlet, params);
+            break;
     }
 }
 
@@ -476,6 +553,12 @@ void dispatch_epilogue_bc_3d(
                     buf.d_f_curr, buf.d_f_next, buf.d_rho, buf.d_ux, buf.d_uy, buf.d_uz,
                     buf.d_mask, wux, wuy, wuz, buf.d_diverged, nx, ny, nz, rho0, u_inlet);
             break;
+        case BoundaryCondition::ChannelMovingGround:
+            pull_bc_macro_3d_kernel<BoundaryCondition::ChannelMovingGround, kMovingWall>
+                <<<grid, kBlockSize, 0, buf.stream>>>(
+                    buf.d_f_curr, buf.d_f_next, buf.d_rho, buf.d_ux, buf.d_uy, buf.d_uz,
+                    buf.d_mask, wux, wuy, wuz, buf.d_diverged, nx, ny, nz, rho0, u_inlet);
+            break;
     }
 }
 
@@ -500,6 +583,9 @@ void launch_fused_pull_collide_3d(
             case CollisionMode::Les:
                 dispatch_fused_bc_3d<CollisionMode::Les, true>(buf, boundary, rho0, u_inlet, params);
                 break;
+            case CollisionMode::RR:
+                dispatch_fused_bc_3d<CollisionMode::RR, true>(buf, boundary, rho0, u_inlet, params);
+                break;
         }
     } else {
         switch (mode) {
@@ -511,6 +597,9 @@ void launch_fused_pull_collide_3d(
                 break;
             case CollisionMode::Les:
                 dispatch_fused_bc_3d<CollisionMode::Les, false>(buf, boundary, rho0, u_inlet, params);
+                break;
+            case CollisionMode::RR:
+                dispatch_fused_bc_3d<CollisionMode::RR, false>(buf, boundary, rho0, u_inlet, params);
                 break;
         }
     }

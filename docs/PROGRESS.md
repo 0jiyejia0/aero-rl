@@ -4,8 +4,8 @@
 
 ## 1. Current Phase
 
-- **阶段：** **v0.4c 完成（`v0.4.0` 正式封版：全显存 GPU-Native 向量化环境 `VectorizedCylinderAFCEnv` + 纯 PyTorch GPU-Native Batched PPO + 单卡多环境 vs. 单环境端到端 RL 提速实测）**——严守零改动 `src/core/` 与 `src/bindings/` 源码（仅同步项目版本号至 `0.4.0`）；RTX 4070 Ti SUPER CUDA 端到端实测 `B = 16` GPU-Native Batched PPO 达 **1,100 env steps/s**（$Re=100$，**7.1×** vs `v0.3d` SB3 PPO / **4.85×** vs `v0.4` 单环境 PPO，3 种子均耗时 **23.3 s**，4 相位均值 `return +10.58±0.37, Cd -10.19±0.06%, Cl_rms -53.04±4.07%`）与 **1,184 env steps/s**（$Re=800, C_s=0.14$ LES，**27.0 s** / **7.3×** 墙壁时间提速 vs `v0.3d` SAC 197.3 s，4 相位 `return +8.60, Cd -26.26%, Cl_rms -24.05%`，零发散）。
-- **当前目标：** `v0.4.0` 全部目标达成；后续可按需拓展 3D 批量引擎（`BatchedCudaSolver3D` + `VectorizedSphere3DAFCEnv`）或基于 `flow_gpu_tensor()` 的端到端 GPU-Native CNN 策略。
+- **阶段：** **v0.5a 完成（面向真实 STL 工程风洞的物理核心升级）**——在 100% 保持既有 API、151 项旧 Pytest 与 TRT/BGK 吞吐零回退的前提下，落地四大工程风洞物理能力：① 全后端原样保留 `uint8` 多部件掩码标签（`1..255`）并新增 6-DoF 气动力/力矩 `WrenchResult` / `BodyWrenchResult`、`compute_wrench()` 与 `compute_body_wrenches()`（精确半步壁面中点力臂、CUDA 懒分配 12 KB 缓冲 + Warp 聚合并发归约）；② `BoundaryCondition::ChannelMovingGround` 移动路面风洞边界（2D+3D 单实例及 2D 批量，CPU+CUDA）；③ `CollisionModel::RR` 局域 3 阶递归正则化碰撞核（2D+3D 单实例及 2D 批量，CPU+CUDA，兼容 LES 与海绵出口，保持单 Pass 融合与全 193 个 CUDA 核函数 **0 字节 local spill**，3D `RR` 仅占 `56–64` 寄存器，3D `128×64×64` `RR + MovingGround + LES` 实测 **`2,071.2 MLUPS`** / 2D 批量 `B=16` 达 **`12,876.1 MLUPS`**）；④ `README.md` 补充 2D 批量 vs. 3D 单实例的硬件权衡说明。
+- **当前目标：** 进入 **v0.5b（零依赖 STL 3D 虚拟风洞）**，基于 v0.5a 底座构建纯 Python/NumPy 二进制+ASCII STL 扫描线体素化与多部件装配件导入，落地经典 3D Ahmed Body 移动路面汽车风洞与飞行器 6-DoF 配平分析。
 
 ## 2. Completed
 
@@ -85,12 +85,17 @@
     - $Re=100$（3 种子，25,600 步）：**`1,100 env steps/s`**、纯训练 **`23.3 ± 0.5 s`**（同机 `v0.4` 单环境 SB3 PPO 为 `227 env steps/s` / `53.0 s`，`v0.3d` SB3 PPO 为 `155 env steps/s` / `77.5 s`，`v0.3d` SAC 为 `74 env steps/s` / `161.6 s`），4 相位均值 **`return +10.58±0.37, Cd -10.19±0.06%, Cl_rms -53.04±4.07%`** 全面超越单环境 PPO/SAC；
     - $Re=800, C_s=0.14$ LES（32,000 步）：**`1,184 env steps/s`**、纯训练 **`27.0 s`**（较 `v0.3d` SAC `197.3 s` 墙壁时间提速 **7.3×**、吞吐 **16.7×**），4 相位 **`return +8.60, Cd -26.26%, Cl_rms -24.05%`** 且零发散；导出双联对比图 `docs/assets/batched_ppo_benchmark.png`（152.8 KB，已目检）。
   - **测试覆盖**：新增 `tests/python/test_vec_cylinder_afc_env.py`（9 项，覆盖 CPU/CUDA 4 槽单环境等价性、GPU-Native DLPack 探针与自动重置一致性、单槽截断与发散隔离恢复、随机相位复现及零重依赖）及 `test_examples.py::test_train_afc_batched_smoke`。
-- **当前代码与测试状态：** `build/` CTest（10/10）、`build-cuda/` CTest（12/12）、`ruff check python/ tests/ examples/` 与 `pytest tests/python/`（151/151）全部零告警全绿。
+- [x] **v0.5a（面向真实 STL 工程风洞的物理核心升级：6-DoF 力矩与多部件 `uint8` 掩码 + `ChannelMovingGround` + 局域 3 阶 `RR` 碰撞核）**：
+  - **多部件 `uint8` 掩码与 6-DoF 力矩接口**：`src/core/solver_interface.hpp` 新增 `WrenchResult`、`BodyWrenchResult` 与 `ISolver::compute_wrench(ref_x, ref_y, ref_z=0.0)` / `compute_body_wrenches(...)`（完全保留既有 `ForceResult`/`ForceStats`/`compute_forces`/`step_and_sample_forces`）；全后端（2D/3D CPU & CUDA 单实例 + 2D 批量）`set_obstacle_mask` / `apply_mask_kernel` / `h_mask_` 原样保留 `uint8` 部件 ID（`0` 流体，`1..255` 固体部件），流固分支仍判 `mask[idx] != 0` 对 `step()` 零开销，快照恢复同步刷新活跃 `present_body_ids_`；力矩以半步壁面中点 $\mathbf{x}_w = \mathbf{x}_f + 0.5\mathbf{c}_i$、右手定则 $\Delta\mathbf{M} = (\mathbf{x}_w - \mathbf{x}_{\text{ref}}) \times \Delta\mathbf{F}$ 全程 `double` 归约（含可选 Ladd 动壁面项），CUDA 端懒分配 48 B / 12 KB 缓冲并以线程主 ID 聚合并发 + `__ballot_sync` 跳过非表面 Warp + `__all_sync`/`__shfl_down_sync` 同部件 Warp 规约降原子争用。
+  - **移动路面边界 `BoundaryCondition::ChannelMovingGround`**：2D/3D 单实例与 2D 批量（CPU & CUDA）新增西速度入口 `(u_inlet, 0[, 0])`、东恒压出口 `rho = rho0`、顶面及 3D 侧面半步自由滑移、底面 `y = 0`（`sy < 0`）以 `u_ground = (u_inlet, 0[, 0])` 执行 Ladd 动壁面反弹（3D 底棱角 `c_ix == 0` 自动保持侧面自由滑移 + 底面反弹，零额外分支）。
+  - **局域 3 阶递归正则化碰撞核 `CollisionModel::RR`**：2D/3D 单实例与 2D 批量（CPU & CUDA）新增 `CollisionMode::RR`，兼容 `smagorinsky_cs >= 0` 有理化 $\Delta\tau_{\text{les}}$ 与海绵出口 $\Delta\tau_{\text{sponge}}$，Prologue 与单 Pass 融合热核共用内联标量实现；D2Q9 采用正交 $(xxy, xyy)$ 3 阶 Hermite 项，D3Q19 采用 Coreixas et al. (2017) 2×2 Gram 矩阵求逆正交化对偶基底（精确恢复全部 6 个 3 阶矩并在平面流严格退化至 D2Q9）；`nvcc --ptxas-options=-v` 实测 8 个 `.cu` 共 **193 个核函数全部 `0` 字节 stack frame / `0` 字节 local spill**，其中 3D `RR` 仅占 `56–64` 寄存器（低于 3D `LES` 的 `70–78` 寄存器）。
+  - **实测吞吐与物理校验**：RTX 4070 Ti SUPER CUDA 上 3D `128×64×64` `TRT` `2,025.4` / `RR` `2,004.2` / `RR+MovingGround+LES` **`2,071.2 MLUPS`**（`144×64×64` 达 `1,994.8 MLUPS`，相对 `TRT+LES` `2,022.9` 几乎零算术损耗），2D `512×256` `RR` `9,877.7` / `RR+MovingGround+LES` `9,300.3 MLUPS`，2D 批量 `320×128 B=16` `RR+MovingGround+LES` 达 **`12,876.1 MLUPS`**；新增 `tests/cpp/test_engineering_physics.cpp` 与 `tests/python/test_engineering_physics.py`，验证 2D/3D 对称零力矩、参考点平移恒等式（`< 1e-10`）、旋转圆柱离散角冲量-动量定理（6 位有效数字吻合）及反对称粘性力矩、多部件 `1, 2, 7` 之和对齐（`< 1e-11`）、`ChannelMovingGround` 空风洞不动点与近地物理对比、`RR` 融合等价性及 2D `Re=1600` / 3D `Re=500` 稳定性（3D `Re=500, Cs=0.08` 下 `BGK`/`TRT` 均发散而 `RR` 稳跑）；`README.md` 同步补充 2D 批量 vs. 3D 单实例硬件权衡设计说明。
+- **当前代码与测试状态：** `build/` 纯 CPU CTest（11/11）、`-DENABLE_OPENMP=OFF` 纯 C++23 编译、`build-cuda/` CUDA CTest（13/13）、`ruff check python/ tests/ examples/` 与 `pytest tests/python/`（157/157）全部零告警全绿。
 
 ## 3. Next Up
 
-1. **v0.5（规划方向）**：3D D3Q19 多环境批量引擎（`BatchedCudaSolver3D` + `VectorizedSphere3DAFCEnv`）及基于 `flow_gpu_tensor()` 的端到端 GPU-Native CNN 视觉策略训练。
+1. **v0.5b（STL 3D 虚拟风洞）**：零第三方依赖 STL（Binary + ASCII）扫描线体素化与多部件 `uint8` 标签装配工具，基于 v0.5a（6-DoF 力矩 + 多部件掩码 + `ChannelMovingGround` + 3 阶 `RR`）构建经典 3D Ahmed Body 汽车风洞与飞行器 6-DoF 配平分析。
 
 ## 4. Open Questions / Blockers
 
-- 无阻塞；2D D2Q9 + 3D D3Q19 双维度 CPU/CUDA 求解器（含 Smagorinsky LES、Ladd 动壁面/合成射流、海绵出口、设备端 Welford 聚合与 VRAM D2D 快照）、2D/3D DLPack 零拷贝导出、四大 Gymnasium 环境（2D 翼型、2D 被动抑涡、2D 合成射流闭环 AFC、3D 有限展长机翼）、CEM/PPO 基线与 README 可视化展示已全部就绪。
+- 无阻塞；2D D2Q9 + 3D D3Q19 双维度 CPU/CUDA 求解器（含 TRT/BGK/3 阶 RR、Smagorinsky LES、Ladd 动壁面/合成射流、海绵出口、`ChannelMovingGround`、6-DoF 力矩与多部件 `uint8` 掩码、设备端 Welford 聚合与 VRAM D2D 快照）、2D 批量引擎、2D/3D/批量 DLPack 零拷贝导出、六大 Gymnasium 环境与 README 可视化展示已全部就绪。

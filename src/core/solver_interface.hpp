@@ -20,13 +20,15 @@ enum class DeviceType : std::uint8_t {
 enum class CollisionModel : std::uint8_t {
     BGK, // Single-relaxation-time (omega_minus == omega_plus)
     TRT, // Two-relaxation-time with tunable magic parameter Lambda
+    RR,  // Local 3rd-order Recursive Regularized collision (compatible with LES & sponge)
 };
 
 enum class BoundaryCondition : std::uint8_t {
-    ChannelFreeSlip, // West velocity inlet, East pressure outlet, top/bottom free-slip
-    ChannelNoSlip,   // West velocity inlet, East pressure outlet, top/bottom no-slip
-    Periodic,        // Periodic wrap on all four outer boundaries
-    ClosedBox,       // Half-way bounce-back no-slip walls on all four outer boundaries
+    ChannelFreeSlip,     // West velocity inlet, East pressure outlet, top/bottom/side free-slip
+    ChannelNoSlip,       // West velocity inlet, East pressure outlet, top/bottom/side no-slip
+    Periodic,            // Periodic wrap on all outer boundaries
+    ClosedBox,           // Half-way bounce-back no-slip walls on all outer boundaries
+    ChannelMovingGround, // West inlet, East outlet, moving ground (y=0) at u_inlet, free-slip top/sides
 };
 
 // Lightweight read-only view over a row-major scalar field:
@@ -64,6 +66,24 @@ struct ForceResult {
     double fz = 0.0; // Spanwise force along +z (always 0.0 for 2D solvers)
 };
 
+// Raw 6-DoF hydrodynamic force and right-hand-rule torque about a reference point (ref_x, ref_y, ref_z).
+// Moments use exact half-way bounce-back wall midpoints x_w = x_f + 0.5 * c_i and r = x_w - x_ref.
+// On 2D solvers, fz = mx = my = 0.0 and mz = sum(r_x * dFy - r_y * dFx).
+struct WrenchResult {
+    double fx = 0.0;
+    double fy = 0.0;
+    double fz = 0.0;
+    double mx = 0.0;
+    double my = 0.0;
+    double mz = 0.0;
+};
+
+// Per-part 6-DoF wrench for a single non-zero uint8 obstacle label in [1, 255].
+struct BodyWrenchResult {
+    std::uint8_t body_id = 0; // Non-zero mask label in [1, 255]
+    WrenchResult wrench{};
+};
+
 // Aggregated hydrodynamic force statistics over a trailing sampling window.
 // f*_rms are mean-centered (fluctuating) RMS values: sqrt(mean((f_k - f_mean)^2)).
 struct ForceStats {
@@ -85,7 +105,8 @@ public:
     // and divergence flag, while preserving the current obstacle mask.
     virtual void reset() = 0;
 
-    // Set obstacle mask as a flat row-major byte buffer (size == nx * ny * nz; 0 = fluid, non-zero = solid).
+    // Set obstacle mask as a flat row-major byte buffer (size == nx * ny * nz;
+    // 0 = fluid, 1..255 = solid part label preserved for per-body force/torque integration).
     // Clears any active moving-wall velocities while preserving saved snapshots.
     virtual void set_obstacle_mask(const std::uint8_t* mask, std::size_t size) = 0;
 
@@ -130,6 +151,21 @@ public:
     // Compute hydrodynamic force on obstacle cells via the momentum-exchange method.
     // Non-const so implementations can flag divergence on non-finite values or use scratch buffers.
     [[nodiscard]] virtual ForceResult compute_forces() = 0;
+
+    // Compute total 6-DoF hydrodynamic force and torque about (ref_x, ref_y, ref_z) across all solid cells.
+    // On 2D solvers, fz = mx = my = 0.0 and only (fx, fy, mz) are populated.
+    [[nodiscard]] virtual WrenchResult compute_wrench(
+        double ref_x,
+        double ref_y,
+        double ref_z = 0.0) = 0;
+
+    // Compute per-part 6-DoF wrenches grouped by non-zero uint8 mask label (1..255).
+    // Returns active labels present in the current mask sorted by ascending body_id;
+    // their sum matches compute_wrench(ref_x, ref_y, ref_z). Returns empty if diverged.
+    [[nodiscard]] virtual std::vector<BodyWrenchResult> compute_body_wrenches(
+        double ref_x,
+        double ref_y,
+        double ref_z = 0.0) = 0;
 
     // Advance total_steps iterations and aggregate obstacle forces every sample_stride steps
     // over the trailing sample_window (n_samples = sample_window / sample_stride, zero heap alloc).

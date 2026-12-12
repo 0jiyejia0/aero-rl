@@ -35,7 +35,9 @@ CudaSolver3D::CudaSolver3D(const SolverConfig& config) : config_(config) {
     collide_params_.sponge_strength = rp.sponge_strength;
     collide_params_.is_trt = rp.is_trt;
 
-    if (rp.use_les) {
+    if (rp.is_rr) {
+        collision_mode_ = CollisionMode::RR;
+    } else if (rp.use_les) {
         collision_mode_ = CollisionMode::Les;
     } else if (rp.use_sponge) {
         collision_mode_ = CollisionMode::Sponge;
@@ -62,9 +64,8 @@ void CudaSolver3D::reset() {
 void CudaSolver3D::set_obstacle_mask(const std::uint8_t* mask, std::size_t size) {
     detail::validate_obstacle_mask(mask, size, buffers_.num_cells, /*is_3d=*/true);
     clear_wall_velocities();
-    for (std::size_t i = 0; i < size; ++i) {
-        h_mask_[i] = (mask[i] != 0) ? std::uint8_t{1} : std::uint8_t{0};
-    }
+    std::copy(mask, mask + size, h_mask_.begin());
+    detail::collect_active_body_ids(h_mask_.data(), size, present_body_ids_);
 
     AERO_CUDA_CHECK(cudaMemcpyAsync(
         buffers_.d_mask_staging, mask, size * sizeof(std::uint8_t),
@@ -164,6 +165,7 @@ void CudaSolver3D::restore_snapshot() {
 
     step_count_ = snap_step_count_;
     h_mask_ = snap_h_mask_;
+    detail::collect_active_body_ids(h_mask_.data(), h_mask_.size(), present_body_ids_);
     diverged_ = false;
     host_fields_dirty_ = true;
 
@@ -343,6 +345,77 @@ ForceResult CudaSolver3D::compute_forces() {
         return ForceResult{0.0, 0.0, 0.0};
     }
     return ForceResult{fx, fy, fz};
+}
+
+WrenchResult CudaSolver3D::compute_wrench(double ref_x, double ref_y, double ref_z) {
+    detail::validate_reference_point(ref_x, ref_y, ref_z);
+    if (diverged_ || step_count_ == 0 || !detail::any_active_body_id(present_body_ids_)) {
+        return WrenchResult{};
+    }
+    buffers_.ensure_wrench_allocated();
+    AERO_CUDA_CHECK(
+        cudaMemsetAsync(buffers_.d_wrench_accum, 0, 6 * sizeof(double), buffers_.stream));
+    launch_momentum_exchange_wrench_3d(
+        buffers_, config_.boundary, config_.rho0, has_wall_velocity_, ref_x, ref_y, ref_z);
+    AERO_CUDA_CHECK(cudaGetLastError());
+    AERO_CUDA_CHECK(cudaMemcpyAsync(
+        buffers_.h_wrench_accum, buffers_.d_wrench_accum, 6 * sizeof(double),
+        cudaMemcpyDeviceToHost, buffers_.stream));
+    AERO_CUDA_CHECK(cudaStreamSynchronize(buffers_.stream));
+
+    const double* w = buffers_.h_wrench_accum;
+    if (!std::isfinite(w[0]) || !std::isfinite(w[1]) || !std::isfinite(w[2]) ||
+        !std::isfinite(w[3]) || !std::isfinite(w[4]) || !std::isfinite(w[5])) {
+        diverged_ = true;
+        return WrenchResult{};
+    }
+    return WrenchResult{w[0], w[1], w[2], w[3], w[4], w[5]};
+}
+
+std::vector<BodyWrenchResult> CudaSolver3D::compute_body_wrenches(
+    double ref_x, double ref_y, double ref_z) {
+    detail::validate_reference_point(ref_x, ref_y, ref_z);
+    if (diverged_ || !detail::any_active_body_id(present_body_ids_)) {
+        return {};
+    }
+    if (step_count_ == 0) {
+        std::vector<BodyWrenchResult> zeros;
+        for (std::size_t id = 1; id < present_body_ids_.size(); ++id) {
+            if (present_body_ids_[id]) {
+                zeros.push_back(BodyWrenchResult{static_cast<std::uint8_t>(id), WrenchResult{}});
+            }
+        }
+        return zeros;
+    }
+
+    buffers_.ensure_body_wrenches_allocated();
+    constexpr std::size_t kBodyBytes = 256 * 6 * sizeof(double);
+    AERO_CUDA_CHECK(cudaMemsetAsync(buffers_.d_body_wrenches, 0, kBodyBytes, buffers_.stream));
+    launch_momentum_exchange_body_wrenches_3d(
+        buffers_, config_.boundary, config_.rho0, has_wall_velocity_, ref_x, ref_y, ref_z);
+    AERO_CUDA_CHECK(cudaGetLastError());
+    AERO_CUDA_CHECK(cudaMemcpyAsync(
+        buffers_.h_body_wrenches, buffers_.d_body_wrenches, kBodyBytes,
+        cudaMemcpyDeviceToHost, buffers_.stream));
+    AERO_CUDA_CHECK(cudaStreamSynchronize(buffers_.stream));
+
+    std::vector<BodyWrenchResult> out;
+    for (std::size_t id = 1; id < present_body_ids_.size(); ++id) {
+        if (!present_body_ids_[id]) {
+            continue;
+        }
+        const double* w = buffers_.h_body_wrenches + id * 6;
+        if (!std::isfinite(w[0]) || !std::isfinite(w[1]) || !std::isfinite(w[2]) ||
+            !std::isfinite(w[3]) || !std::isfinite(w[4]) || !std::isfinite(w[5])) {
+            diverged_ = true;
+            return {};
+        }
+        out.push_back(BodyWrenchResult{
+            static_cast<std::uint8_t>(id),
+            WrenchResult{w[0], w[1], w[2], w[3], w[4], w[5]},
+        });
+    }
+    return out;
 }
 
 ForceStats CudaSolver3D::step_and_sample_forces(
