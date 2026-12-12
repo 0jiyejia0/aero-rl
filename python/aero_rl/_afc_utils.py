@@ -1,12 +1,13 @@
 """Internal actuation geometry and force-statistics helpers for AFC environments."""
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 from numpy.typing import NDArray
 
 from aero_rl._core import ForceStats
+from aero_rl.probes import ProbeArray
 
 JetProfile = Literal["cosine", "uniform"]
 
@@ -104,3 +105,156 @@ def merge_force_stats(chunks: list[ForceStats]) -> tuple[float, float, float]:
         / total_n
     )
     return float(fx_mean), float(fy_mean), float(np.sqrt(max(0.0, fy_var)))
+
+
+class BatchedProbeObserver:
+    """Batched NumPy and GPU-Native DLPack probe sampler with per-slot sliding history."""
+
+    def __init__(
+        self,
+        probes: ProbeArray,
+        num_envs: int,
+        history_len: int,
+        include_prev_action: bool,
+        obs_bound: float,
+    ) -> None:
+        self._probes = probes
+        self._num_envs = int(num_envs)
+        self._history_len = int(history_len)
+        self._include_prev_action = bool(include_prev_action)
+        self._obs_bound = float(obs_bound)
+        self._hist_np = np.zeros(
+            (self._num_envs, self._history_len, probes.n_features), dtype=np.float32
+        )
+        # Lazy GPU-resident tensors (zero torch import unless *_gpu is invoked).
+        self._gpu_device: Any = None
+        self._ys_gpu: Any = None
+        self._xs_gpu: Any = None
+        self._hist_gpu: Any = None
+        self._prev_action_gpu: Any = None
+
+    def _sample_np(self, solver: Any) -> NDArray[np.float32]:
+        rho, ux, uy = solver.density(), solver.velocity_x(), solver.velocity_y()
+        ys, xs = self._probes.ys, self._probes.xs
+        m = self._probes.n_probes
+        frame = np.empty((self._num_envs, self._probes.n_features), dtype=np.float32)
+        for ch_idx, field in enumerate(self._probes.fields):
+            sl = slice(ch_idx * m, (ch_idx + 1) * m)
+            if field == "pressure":
+                frame[:, sl] = (rho[:, ys, xs] - self._probes._rho0) * self._probes._pressure_scale
+            elif field == "ux":
+                frame[:, sl] = ux[:, ys, xs] * self._probes._inv_u
+            elif field == "uy":
+                frame[:, sl] = uy[:, ys, xs] * self._probes._inv_u
+            else:
+                duy_2 = uy[:, ys, xs + 1] - uy[:, ys, xs - 1]
+                dux_2 = ux[:, ys + 1, xs] - ux[:, ys - 1, xs]
+                frame[:, sl] = (duy_2 - dux_2) * self._probes._vort_scale
+        div_flags = solver.diverged_flags()
+        if np.any(div_flags) or not np.all(np.isfinite(frame)):
+            np.nan_to_num(frame, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+            frame[div_flags] = 0.0
+        np.clip(frame, -self._obs_bound, self._obs_bound, out=frame)
+        return frame
+
+    def observe_np(
+        self,
+        solver: Any,
+        prev_action: NDArray[np.float64],
+        reset_mask: NDArray[np.bool_] | None = None,
+    ) -> NDArray[np.float32]:
+        frame = self._sample_np(solver)
+        if reset_mask is None:
+            if self._history_len > 1:
+                self._hist_np[:, :-1, :] = self._hist_np[:, 1:, :]
+            self._hist_np[:, -1, :] = frame
+        elif bool(np.all(reset_mask)):
+            self._hist_np[:] = frame[:, None, :]
+        else:
+            self._hist_np[reset_mask] = frame[reset_mask, None, :]
+        flat = self._hist_np.reshape(self._num_envs, -1)
+        if not self._include_prev_action:
+            return flat.copy()
+        out = np.empty((self._num_envs, flat.shape[1] + 1), dtype=np.float32)
+        out[:, :-1] = flat
+        out[:, -1] = prev_action.astype(np.float32)
+        return out
+
+    def sync_gpu_from_np(self) -> None:
+        if self._hist_gpu is not None:
+            import torch
+
+            self._hist_gpu.copy_(torch.as_tensor(self._hist_np, device=self._gpu_device))
+            self._prev_action_gpu.zero_()
+
+    def _ensure_gpu(self, torch_mod: Any, device: Any, prev_action: NDArray[np.float64]) -> None:
+        if self._hist_gpu is not None and self._gpu_device == device:
+            return
+        self._gpu_device = device
+        self._ys_gpu = torch_mod.tensor(self._probes.ys, dtype=torch_mod.long, device=device)
+        self._xs_gpu = torch_mod.tensor(self._probes.xs, dtype=torch_mod.long, device=device)
+        self._hist_gpu = torch_mod.as_tensor(
+            self._hist_np, dtype=torch_mod.float32, device=device
+        ).clone()
+        self._prev_action_gpu = torch_mod.as_tensor(
+            prev_action.astype(np.float32)[:, None], device=device
+        ).clone()
+
+    def observe_gpu(
+        self,
+        solver: Any,
+        prev_action: NDArray[np.float64],
+        reset_mask: NDArray[np.bool_] | None = None,
+    ) -> Any:
+        """Gather probes directly from VRAM DLPack fields and update GPU history (zero D2H)."""
+        import torch
+
+        rho_t = torch.from_dlpack(solver.density_device())
+        ux_t = torch.from_dlpack(solver.velocity_x_device())
+        uy_t = torch.from_dlpack(solver.velocity_y_device())
+        dev = rho_t.device
+        self._ensure_gpu(torch, dev, prev_action)
+
+        ys, xs = self._ys_gpu, self._xs_gpu
+        parts: list[Any] = []
+        rho0_f = float(self._probes._rho0)
+        p_scale = float(self._probes._pressure_scale)
+        inv_u = float(self._probes._inv_u)
+        vort_scale = float(self._probes._vort_scale)
+        for field in self._probes.fields:
+            if field == "pressure":
+                parts.append((rho_t[:, ys, xs] - rho0_f) * p_scale)
+            elif field == "ux":
+                parts.append(ux_t[:, ys, xs] * inv_u)
+            elif field == "uy":
+                parts.append(uy_t[:, ys, xs] * inv_u)
+            else:
+                duy_2 = uy_t[:, ys, xs + 1] - uy_t[:, ys, xs - 1]
+                dux_2 = ux_t[:, ys + 1, xs] - ux_t[:, ys - 1, xs]
+                parts.append((duy_2 - dux_2) * vort_scale)
+
+        frame = torch.cat(parts, dim=1)
+        torch.nan_to_num_(frame, nan=0.0, posinf=0.0, neginf=0.0)
+        div_flags = solver.diverged_flags()
+        if np.any(div_flags):
+            div_t = torch.as_tensor(div_flags, dtype=torch.bool, device=dev)
+            frame[div_t] = 0.0
+        frame.clamp_(-self._obs_bound, self._obs_bound)
+
+        if reset_mask is None:
+            if self._history_len > 1:
+                self._hist_gpu[:, :-1, :] = self._hist_gpu[:, 1:, :].clone()
+            self._hist_gpu[:, -1, :] = frame
+        elif bool(np.all(reset_mask)):
+            self._hist_gpu[:] = frame.unsqueeze(1)
+        else:
+            rm_t = torch.as_tensor(reset_mask, dtype=torch.bool, device=dev)
+            self._hist_gpu[rm_t] = frame[rm_t].unsqueeze(1)
+
+        flat = self._hist_gpu.reshape(self._num_envs, -1)
+        if not self._include_prev_action:
+            return flat.clone()
+        self._prev_action_gpu.copy_(
+            torch.as_tensor(prev_action.astype(np.float32)[:, None], device=dev)
+        )
+        return torch.cat([flat, self._prev_action_gpu], dim=1)

@@ -40,7 +40,7 @@ def test_config_enums_and_metadata() -> None:
     )
     assert "SolverConfig" in repr(cfg)
     assert cfg.smagorinsky_cs == pytest.approx(0.0)
-    assert aero_rl.__version__ == "0.3.1"
+    assert aero_rl.__version__ == "0.4.0"
 
     solver = create_solver("cpu", cfg)
     assert solver.device() == DeviceType.CPU

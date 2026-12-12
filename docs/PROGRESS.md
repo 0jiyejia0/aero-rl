@@ -4,8 +4,8 @@
 
 ## 1. Current Phase
 
-- **阶段：** **v0.4b 完成（单卡多环境批量并行引擎：`IBatchedSolver` + 2D `BatchedCudaSolver` / `BatchedCpuSolver` + 批量 DLPack `(B, ny, nx)` + 1× 共享 VRAM 选择性快照恢复）**——100% 保持既有单实例 `ISolver` 兼容零回退；RTX 4070 Ti SUPER 上 `160×64` 批量吞吐达 **17,292 MLUPS**（**1.69M env steps/s**，14.5× vs `B×ISolver`），`320×128` LES+海绵+动壁面 AFC 经 L2 感知批分块达 **12,744 MLUPS**（`B=16`）/ **10,251 MLUPS**（`B=64`，+148% vs 无分块），`restore_snapshot_masked(10%)` 仅 **0.12–0.18 ms**，`B=64` 批量 DLPack `(64, 3, 128, 320)` 导出仅 **0.370 ms**（**22.5×** 加速）；CPU OpenMP 批量达 **781.5 MLUPS**（`160×64`，3.1×）与 **470.9 MLUPS**（`320×128` AFC，1.5×）。
-- **当前目标：** 下一里程碑 `v0.4c`（基于 `IBatchedSolver` + 批量 DLPack 的全显存 GPU-Native 向量化 RL 环境与端到端策略训练）。
+- **阶段：** **v0.4c 完成（`v0.4.0` 正式封版：全显存 GPU-Native 向量化环境 `VectorizedCylinderAFCEnv` + 纯 PyTorch GPU-Native Batched PPO + 单卡多环境 vs. 单环境端到端 RL 提速实测）**——严守零改动 `src/core/` 与 `src/bindings/` 源码（仅同步项目版本号至 `0.4.0`）；RTX 4070 Ti SUPER CUDA 端到端实测 `B = 16` GPU-Native Batched PPO 达 **1,100 env steps/s**（$Re=100$，**7.1×** vs `v0.3d` SB3 PPO / **4.85×** vs `v0.4` 单环境 PPO，3 种子均耗时 **23.3 s**，4 相位均值 `return +10.58±0.37, Cd -10.19±0.06%, Cl_rms -53.04±4.07%`）与 **1,184 env steps/s**（$Re=800, C_s=0.14$ LES，**27.0 s** / **7.3×** 墙壁时间提速 vs `v0.3d` SAC 197.3 s，4 相位 `return +8.60, Cd -26.26%, Cl_rms -24.05%`，零发散）。
+- **当前目标：** `v0.4.0` 全部目标达成；后续可按需拓展 3D 批量引擎（`BatchedCudaSolver3D` + `VectorizedSphere3DAFCEnv`）或基于 `flow_gpu_tensor()` 的端到端 GPU-Native CNN 策略。
 
 ## 2. Completed
 
@@ -78,11 +78,18 @@
   - **2D CUDA 批量后端（`src/core/cuda/d2q9/batched_*` + 共享 `device_ops.cuh`）**：将单实例 `pull_dir_2d` / `pull_and_bc_2d` / `apply_west_inlet_2d` / `apply_east_outlet_2d` / `cell_obstacle_force` 统一提升至 `device_ops.cuh` 供单实例与批量核零分叉共享；采用 `[B][Q][N]`（`f`）与 `[B][N]`（`rho/ux/uy/mask/wall`）布局、`dim3((N+255)/256, B)` 零 Warp 分化每槽发散隔离、奇偶安全 `step_masked` 非活动槽保护、1× 单槽共享 VRAM 快照与单 Launch `restore_snapshot_masked`、批量双精度规约 + 设备端 `B` 线程 Welford 聚合；新增基于 `cudaDevAttrL2CacheSize` 的 **L2 感知批分块（L2-aware batch chunking）**，消除 `B=32/64` 在 `320×128` 超出 48 MB L2 后的 DRAM 回落（吞吐由 4,133 跃升至 **10,251 MLUPS**）；`nvcc --ptxas-options=-v` 实测全部 48 个批量核 `10–54` 寄存器、**0 字节 stack frame / 0 字节 local spill**。
   - **2D CPU 批量后端（`src/core/cpu/d2q9/batched_solver.{hpp,cpp}` + `CpuGridSlice`）**：在 `grid.hpp` 抽离非拥有 `CpuGridSlice` 视图，零代码重复复用 `step_fused.cpp` / `forces.cpp`；`rho/ux/uy/mask` 采用平铺连续 `[B][N]` 向量保证 `(B, ny, nx)` Host 与 DLPack 真正零拷贝，每槽独立 `f_curr/f_next` 实现 `step_masked` O(1) 独立交换；`B>=2` 时外层按槽 OpenMP 并行（零步间屏障 + L2 驻留，遵守 `OMP_NUM_THREADS`），单活动槽自动回退行级 OpenMP。
   - **pybind11 绑定、4D DLPack 与测试/Benchmark**：扩展 `dlpack_bridge.hpp` 至 4 维统一支持 `FieldView` 与 `BatchedFieldView`；新增 `src/bindings/batched_bridge.hpp` 并在 `aero_rl/__init__.py` 公开导出 `IBatchedSolver` 与 `create_batched_solver`；新增 `tests/cpp/test_batched_solver.cpp`（含异构 4 掩码/4 射流/全边界/LES/海绵单实例对齐、CPU-CUDA 对齐、单槽发散位级隔离、掩码快照恢复、奇偶 `step_masked` 与多块 L2 分块校验）、`tests/python/test_batched_solver.py`（含自定义流批量 DLPack `(B, 3, ny, nx)` `Conv2d`、GPU 批量探针索引与 `del solver` 显存安全）与 `examples/benchmark_batched.py`。
-- **当前代码与测试状态：** `build/` CTest（10/10）、`build-cuda/` CTest（12/12）、`ruff check python/ tests/ examples/` 与 `pytest tests/python/`（141/141）全部零告警全绿。
+- [x] **v0.4c（`v0.4.0` 封版：全显存 GPU-Native 向量化环境 `VectorizedCylinderAFCEnv` + 纯 PyTorch GPU-Native Batched PPO + 端到端实测对比）**：
+  - **零改动 C++/CUDA 核心与零强依赖**：`src/core/` 与 `src/bindings/` 零代码改动；项目版本号统一同步至 **`0.4.0`**（`CMakeLists.txt`、`pyproject.toml`、`__init__.py`、`test_bindings.py`）；`import aero_rl` 经子进程守卫验证零 `torch` / `stable_baselines3` / `matplotlib` / `PIL` / `pyvista` 导入。
+  - **向量化闭环流控环境（`python/aero_rl/vec_cylinder_afc_env.py` + `_afc_utils.py::BatchedProbeObserver`）**：基于 `gymnasium.vector.VectorEnv`（`SAME_STEP` 自动重置）与 `create_batched_solver` 封装，公开导出 `VectorizedCylinderAFCEnv`；采用 **1× 0 号槽冷启预热**（`step_masked` + 单遍 Welford 基线 + 1× 共享快照）、**排序差分错峰随机相位**（总推进 $\le \text{max\_phase\_steps}$）、步内线性斜坡 + 单槽发散隔离（`-20.0` 惩罚并经 `restore_snapshot_masked` 瞬时恢复），以及无整场 D2H 拷贝的 `flow_gpu_tensor()` / `probe_obs_gpu()` / `reset_gpu()` / `step_gpu()`（直接稀疏索引批量 DLPack 显存并维护常驻显存 `_hist_gpu`，自动重置前导出 `final_obs_gpu` 保障截断无偏 GAE 引导）。
+  - **纯 PyTorch GPU-Native Batched PPO 与端到端实跑（`examples/train_afc_batched.py` + `examples/benchmark_afc_batched.py`）**：零 SB3 依赖的 CleanRL 风格全显存 Batched PPO（`B=16, T=40, 128×128` Tanh MLP，评测耗时严格剔除出训练计时）在 RTX 4070 Ti SUPER CUDA 实测：
+    - $Re=100$（3 种子，25,600 步）：**`1,100 env steps/s`**、纯训练 **`23.3 ± 0.5 s`**（同机 `v0.4` 单环境 SB3 PPO 为 `227 env steps/s` / `53.0 s`，`v0.3d` SB3 PPO 为 `155 env steps/s` / `77.5 s`，`v0.3d` SAC 为 `74 env steps/s` / `161.6 s`），4 相位均值 **`return +10.58±0.37, Cd -10.19±0.06%, Cl_rms -53.04±4.07%`** 全面超越单环境 PPO/SAC；
+    - $Re=800, C_s=0.14$ LES（32,000 步）：**`1,184 env steps/s`**、纯训练 **`27.0 s`**（较 `v0.3d` SAC `197.3 s` 墙壁时间提速 **7.3×**、吞吐 **16.7×**），4 相位 **`return +8.60, Cd -26.26%, Cl_rms -24.05%`** 且零发散；导出双联对比图 `docs/assets/batched_ppo_benchmark.png`（152.8 KB，已目检）。
+  - **测试覆盖**：新增 `tests/python/test_vec_cylinder_afc_env.py`（9 项，覆盖 CPU/CUDA 4 槽单环境等价性、GPU-Native DLPack 探针与自动重置一致性、单槽截断与发散隔离恢复、随机相位复现及零重依赖）及 `test_examples.py::test_train_afc_batched_smoke`。
+- **当前代码与测试状态：** `build/` CTest（10/10）、`build-cuda/` CTest（12/12）、`ruff check python/ tests/ examples/` 与 `pytest tests/python/`（151/151）全部零告警全绿。
 
 ## 3. Next Up
 
-1. **v0.4c（规划）**：基于 `IBatchedSolver` + 批量 DLPack `(B, 3, ny, nx)` 构建全显存 GPU-Native 向量化 CFD-RL 环境（批量 AFC 与批量翼型/尾迹探索）及单卡高吞吐端到端深 RL 训练。
+1. **v0.5（规划方向）**：3D D3Q19 多环境批量引擎（`BatchedCudaSolver3D` + `VectorizedSphere3DAFCEnv`）及基于 `flow_gpu_tensor()` 的端到端 GPU-Native CNN 视觉策略训练。
 
 ## 4. Open Questions / Blockers
 

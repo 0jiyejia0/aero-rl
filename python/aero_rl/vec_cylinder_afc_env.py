@@ -1,0 +1,514 @@
+"""Vectorized single-process Gymnasium CFD environment for 2D cylinder active flow control."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import gymnasium as gym
+import numpy as np
+from gymnasium import spaces
+from gymnasium.vector.utils import batch_space
+from numpy.typing import NDArray
+
+from aero_rl._afc_utils import (
+    BatchedProbeObserver,
+    JetProfile,
+    build_znmf_cylinder_jets,
+    merge_force_stats,
+)
+from aero_rl._core import (
+    BoundaryCondition,
+    CollisionModel,
+    ForceStats,
+    SolverConfig,
+    create_batched_solver,
+)
+from aero_rl.cylinder_afc_env import (
+    _DIVERGENCE_PENALTY,
+    _OBS_BOUND,
+    _REWARD_CLIP,
+    _SYMMETRY_BREAK_ACTION,
+    _validate_afc_args,
+)
+from aero_rl.geometry import cylinder_mask
+from aero_rl.probes import ProbeArray, ProbeField, cylinder_wake_probes
+
+
+class VectorizedCylinderAFCEnv(gym.vector.VectorEnv):
+    """Batched 2D cylinder ZNMF active flow control environment backed by IBatchedSolver.
+
+    Provides both standard NumPy Gymnasium VectorEnv API (`reset`/`step`, SAME_STEP autoreset)
+    and zero-full-field-PCIe GPU-Native DLPack API (`reset_gpu`/`step_gpu`/`probe_obs_gpu`).
+    """
+
+    metadata: dict[str, Any] = {"autoreset_mode": gym.vector.AutoresetMode.SAME_STEP}
+
+    def __init__(
+        self,
+        num_envs: int = 16,
+        nx: int = 320,
+        ny: int = 128,
+        diameter: float = 20.0,
+        u_inlet: float = 0.08,
+        reynolds: float = 100.0,
+        backend: str = "cpu",
+        sponge_width: int = 32,
+        sponge_strength: float = 0.5,
+        smagorinsky_cs: float = 0.0,
+        probe_coords: NDArray[np.integer] | None = None,
+        probe_fields: tuple[ProbeField, ...] = ("pressure", "ux", "uy"),
+        history_len: int = 2,
+        include_prev_action: bool = True,
+        jet_half_angle_deg: float = 12.0,
+        max_jet_speed_ratio: float = 0.5,
+        jet_profile: JetProfile = "cosine",
+        warmup_steps: int = 6000,
+        baseline_window: int = 1500,
+        n_substeps: int = 100,
+        ramp_chunks: int = 5,
+        force_sample_stride: int = 5,
+        max_steps: int = 80,
+        randomize_phase: bool = True,
+        max_phase_steps: int = 1300,
+        reset_phase_steps: int | None = None,
+        w_lift: float = 0.2,
+        w_act: float = 0.05,
+    ) -> None:
+        if int(num_envs) < 1:
+            raise ValueError(f"num_envs must be >= 1, got {num_envs}.")
+        _validate_afc_args(
+            diameter=diameter, u_inlet=u_inlet, reynolds=reynolds,
+            sponge_width=sponge_width, sponge_strength=sponge_strength,
+            smagorinsky_cs=smagorinsky_cs, obs_mode="probes",
+            jet_half_angle_deg=jet_half_angle_deg,
+            max_jet_speed_ratio=max_jet_speed_ratio, jet_profile=jet_profile,
+            history_len=history_len, warmup_steps=warmup_steps,
+            baseline_window=baseline_window, n_substeps=n_substeps,
+            ramp_chunks=ramp_chunks, force_sample_stride=force_sample_stride,
+            max_steps=max_steps, max_phase_steps=max_phase_steps,
+            w_lift=w_lift, w_act=w_act, render_mode=None,
+        )
+        if reset_phase_steps is not None and int(reset_phase_steps) < 0:
+            raise ValueError(f"reset_phase_steps must be >= 0, got {reset_phase_steps}.")
+
+        self.num_envs = int(num_envs)
+        self._nx, self._ny = int(nx), int(ny)
+        self._diameter = float(diameter)
+        self._u_inlet = float(u_inlet)
+        self._rho0 = 1.0
+        self._history_len = int(history_len)
+        self._include_prev_action = bool(include_prev_action)
+        self._warmup_steps = int(warmup_steps)
+        self._baseline_window = int(baseline_window)
+        self._n_substeps = int(n_substeps)
+        self._ramp_chunks = int(ramp_chunks)
+        self._force_sample_stride = int(force_sample_stride)
+        self._max_steps = int(max_steps)
+        self._randomize_phase = bool(randomize_phase)
+        self._max_phase_steps = int(max_phase_steps)
+        self._reset_phase_steps = (
+            self._max_phase_steps if reset_phase_steps is None else int(reset_phase_steps)
+        )
+        self._w_lift, self._w_act = float(w_lift), float(w_act)
+
+        self._cx = 0.20 * self._nx
+        self._cy = 0.5 * (self._ny - 1)
+        self._mask = cylinder_mask(self._nx, self._ny, self._cx, self._cy, 0.5 * self._diameter)
+        v_jet_max = float(max_jet_speed_ratio) * self._u_inlet
+        self._jets = build_znmf_cylinder_jets(
+            self._mask, self._cx, self._cy, float(jet_half_angle_deg), v_jet_max, jet_profile
+        )
+
+        x_probe_max = (self._nx - int(sponge_width) - 2) if sponge_width > 0 else (self._nx - 2)
+        coords = (
+            cylinder_wake_probes(
+                self._nx, self._ny, self._cx, self._cy, self._diameter,
+                mask=self._mask, margin=1, x_max=max(2, x_probe_max),
+            )
+            if probe_coords is None
+            else probe_coords
+        )
+        self._probes = ProbeArray(
+            coords=coords, nx=self._nx, ny=self._ny, mask=self._mask,
+            fields=probe_fields, rho0=self._rho0, u_inlet=self._u_inlet,
+            char_length=self._diameter,
+        )
+
+        nu = (self._u_inlet * self._diameter) / float(reynolds)
+        cfg = SolverConfig(
+            nx=self._nx, ny=self._ny, nu=nu, u_inlet=self._u_inlet, rho0=self._rho0,
+            collision=CollisionModel.TRT, trt_magic=0.25,
+            boundary=BoundaryCondition.ChannelFreeSlip,
+            smagorinsky_cs=float(smagorinsky_cs),
+            sponge_width=int(sponge_width), sponge_strength=float(sponge_strength),
+        )
+        self._solver = create_batched_solver(backend, cfg, self.num_envs)
+
+        obs_dim = self._history_len * self._probes.n_features + (
+            1 if self._include_prev_action else 0
+        )
+        self.single_action_space = spaces.Box(low=-1.0, high=1.0, shape=(1,), dtype=np.float32)
+        self.single_observation_space = spaces.Box(
+            low=-_OBS_BOUND, high=_OBS_BOUND, shape=(obs_dim,), dtype=np.float32
+        )
+        self.action_space = batch_space(self.single_action_space, self.num_envs)
+        self.observation_space = batch_space(self.single_observation_space, self.num_envs)
+
+        self._initialized = False
+        self._ep_steps = np.zeros(self.num_envs, dtype=np.int64)
+        self._ep_returns = np.zeros(self.num_envs, dtype=np.float64)
+        self._prev_action = np.zeros(self.num_envs, dtype=np.float64)
+        self._observer = BatchedProbeObserver(
+            probes=self._probes,
+            num_envs=self.num_envs,
+            history_len=self._history_len,
+            include_prev_action=self._include_prev_action,
+            obs_bound=_OBS_BOUND,
+        )
+        self._cd_baseline = 0.0
+        self._cl_rms_baseline = 0.0
+        self._reset_cl_mean = 0.0
+
+    @property
+    def probes(self) -> ProbeArray:
+        return self._probes
+
+    @property
+    def mask(self) -> NDArray[np.uint8]:
+        return self._mask
+
+    @property
+    def cd_baseline(self) -> float:
+        return self._cd_baseline
+
+    @property
+    def cl_rms_baseline(self) -> float:
+        return self._cl_rms_baseline
+
+    def _forces_to_coeffs(
+        self, fx_mean: float, fy_mean: float, fy_rms: float, is_diverged: bool
+    ) -> tuple[float, float, float, bool]:
+        vals = (fx_mean, fy_mean, fy_rms)
+        if is_diverged or not all(np.isfinite(v) for v in vals):
+            return 0.0, 0.0, 0.0, True
+        q_inf = 0.5 * self._rho0 * (self._u_inlet**2) * self._diameter
+        cd, cl, cl_rms = fx_mean / q_inf, fy_mean / q_inf, fy_rms / q_inf
+        if not (np.isfinite(cd) and np.isfinite(cl) and np.isfinite(cl_rms)):
+            return 0.0, 0.0, 0.0, True
+        return round(float(cd), 11), round(float(cl), 11), round(float(cl_rms), 11), False
+
+    def _apply_jet_actions_batched(self, actions_1d: NDArray[np.float64]) -> None:
+        if not np.any(actions_1d != 0.0):
+            self._solver.clear_wall_velocities()
+            return
+        scale = actions_1d.astype(np.float32)[:, None]
+        wux = np.ascontiguousarray(scale * self._jets.ux_unit[None, :])
+        wuy = np.ascontiguousarray(scale * self._jets.uy_unit[None, :])
+        self._solver.set_wall_velocity_cells_batched(self._jets.flat_indices, wux, wuy)
+
+    def _cold_warmup_slot0(self) -> None:
+        """Warm up ONLY slot 0 via step_masked, compute baseline via Welford, and snapshot it."""
+        self._solver.set_obstacle_mask_all(self._mask)
+        self._solver.reset_all()
+        slot0 = np.zeros(self.num_envs, dtype=np.uint8)
+        slot0[0] = 1
+
+        if self._warmup_steps >= 20:
+            pulse_steps = min(200, max(1, self._warmup_steps // 10))
+            pulse_act = np.zeros(self.num_envs, dtype=np.float64)
+            pulse_act[0] = _SYMMETRY_BREAK_ACTION
+            self._apply_jet_actions_batched(pulse_act)
+            self._solver.step_masked(slot0, pulse_steps)
+            self._solver.clear_wall_velocities()
+            rem_steps = self._warmup_steps - pulse_steps
+        else:
+            rem_steps = self._warmup_steps
+
+        win = min(self._baseline_window, rem_steps)
+        stride = min(self._force_sample_stride, win)
+        n_samples = win // stride
+        settling = rem_steps - n_samples * stride
+        if settling > 0:
+            self._solver.step_masked(slot0, settling)
+
+        fx_mean = fy_mean = fy_m2 = 0.0
+        for k in range(1, n_samples + 1):
+            self._solver.step_masked(slot0, stride)
+            if self._solver.diverged_flags()[0]:
+                break
+            f0 = self._solver.compute_forces()[0]
+            inv_k = 1.0 / k
+            dx = f0.fx - fx_mean
+            fx_mean += dx * inv_k
+            dy = f0.fy - fy_mean
+            fy_mean += dy * inv_k
+            fy_m2 += dy * (f0.fy - fy_mean)
+
+        div0 = bool(self._solver.diverged_flags()[0])
+        fy_rms = float(np.sqrt(max(0.0, fy_m2 / max(1, n_samples))))
+        cd_b, cl_b, cl_rms_b, div0 = self._forces_to_coeffs(fx_mean, fy_mean, fy_rms, div0)
+        self._cd_baseline = cd_b
+        self._cl_rms_baseline = cl_rms_b
+        self._reset_cl_mean = cl_b
+        if not div0:
+            self._solver.save_snapshot_from_env(0)
+
+    def _advance_staggered_phases(
+        self, env_mask: NDArray[np.bool_], target_phases: NDArray[np.int64]
+    ) -> None:
+        """Advance selected slots to distinct phases using sorted differential step_masked calls."""
+        phases = np.where(env_mask, target_phases, 0)
+        unique_pos = np.unique(phases[phases > 0])
+        prev = 0
+        for p in unique_pos:
+            delta = int(p) - prev
+            active = env_mask & (phases >= p)
+            self._solver.step_masked(active, delta)
+            prev = int(p)
+
+    def _sample_phases(
+        self, count_mask: NDArray[np.bool_], max_phase: int, override: Any = None
+    ) -> NDArray[np.int64]:
+        if override is not None:
+            arr = np.asarray(override, dtype=np.int64)
+            if arr.ndim == 0:
+                arr = np.full(self.num_envs, int(arr), dtype=np.int64)
+            if arr.shape != (self.num_envs,) or np.any(arr < 0):
+                raise ValueError(f"phase_steps must be non-negative scalar or ({self.num_envs},).")
+            return np.where(count_mask, arr, 0)
+        if not self._randomize_phase or max_phase <= 0:
+            return np.zeros(self.num_envs, dtype=np.int64)
+        drawn = self.np_random.integers(0, max_phase + 1, size=self.num_envs, dtype=np.int64)
+        return np.where(count_mask, drawn, 0)
+
+    def flow_gpu_tensor(self, device_id: int | None = None) -> Any:
+        """Export (B, 3, ny, nx) [rho, ux, uy] tensor via zero-copy batched 4D DLPack."""
+        import torch
+
+        views = (
+            self._solver.density_device(),
+            self._solver.velocity_x_device(),
+            self._solver.velocity_y_device(),
+        )
+        tensor = torch.stack([torch.from_dlpack(v) for v in views], dim=1)
+        if device_id is not None:
+            target = f"cuda:{int(device_id)}"
+            if not tensor.is_cuda or tensor.device.index != int(device_id):
+                tensor = tensor.to(target)
+        return tensor
+
+    def probe_obs_gpu(self, reset_mask: NDArray[np.bool_] | None = None) -> Any:
+        """Gather dimensionless probes directly from VRAM DLPack fields (zero full-field D2H)."""
+        return self._observer.observe_gpu(self._solver, self._prev_action, reset_mask=reset_mask)
+
+    def _validate_actions(self, actions: Any) -> NDArray[np.float64]:
+        arr = np.asarray(actions, dtype=np.float64)
+        if arr.shape == (self.num_envs, 1):
+            arr = arr[:, 0]
+        elif arr.shape != (self.num_envs,):
+            raise ValueError(
+                f"Actions must have shape ({self.num_envs}, 1) or ({self.num_envs},), "
+                f"got {arr.shape}."
+            )
+        if not np.all(np.isfinite(arr)):
+            raise ValueError("All actions must be finite.")
+        return np.clip(arr, -1.0, 1.0)
+
+    def _step_physics(
+        self, target_actions: NDArray[np.float64]
+    ) -> tuple[
+        NDArray[np.float32], NDArray[np.bool_], NDArray[np.bool_], dict[str, Any]
+    ]:
+        base_steps, rem_steps = divmod(self._n_substeps, self._ramp_chunks)
+        prev = self._prev_action.copy()
+        last_applied = prev.copy()
+        active_healthy = ~self._solver.diverged_flags()
+        per_env_chunks: list[list[ForceStats]] = [[] for _ in range(self.num_envs)]
+
+        for idx in range(self._ramp_chunks):
+            if not np.any(active_healthy):
+                break
+            chunk_steps = base_steps + (1 if idx < rem_steps else 0)
+            alpha = (idx + 1) / self._ramp_chunks
+            act_c = (1.0 - alpha) * prev + alpha * target_actions
+            self._apply_jet_actions_batched(act_c)
+            eff_stride = min(self._force_sample_stride, chunk_steps)
+            stats_list = self._solver.step_and_sample_forces(chunk_steps, chunk_steps, eff_stride)
+            for b in range(self.num_envs):
+                if active_healthy[b]:
+                    per_env_chunks[b].append(stats_list[b])
+                    last_applied[b] = act_c[b]
+                    if stats_list[b].diverged:
+                        active_healthy[b] = False
+
+        self._prev_action = last_applied
+        self._ep_steps += 1
+
+        div_flags = self._solver.diverged_flags()
+        cd_arr = np.zeros(self.num_envs, dtype=np.float64)
+        cl_arr = np.zeros(self.num_envs, dtype=np.float64)
+        cl_rms_arr = np.zeros(self.num_envs, dtype=np.float64)
+        diverged = np.zeros(self.num_envs, dtype=np.bool_)
+        rewards = np.zeros(self.num_envs, dtype=np.float32)
+
+        for b in range(self.num_envs):
+            fx_m, fy_m, fy_rms = merge_force_stats(per_env_chunks[b])
+            cd_m, cl_m, cl_rms, is_div = self._forces_to_coeffs(
+                fx_m, fy_m, fy_rms, bool(div_flags[b])
+            )
+            cd_arr[b], cl_arr[b], cl_rms_arr[b], diverged[b] = cd_m, cl_m, cl_rms, is_div
+            if is_div:
+                rewards[b] = np.float32(_DIVERGENCE_PENALTY)
+            else:
+                raw_r = (
+                    (self._cd_baseline - cd_m)
+                    - self._w_lift * abs(cl_m)
+                    - self._w_act * (target_actions[b] ** 2)
+                )
+                rewards[b] = np.float32(np.clip(raw_r, -_REWARD_CLIP, _REWARD_CLIP))
+
+        self._ep_returns += rewards.astype(np.float64)
+        terminated = diverged.copy()
+        truncated = (~terminated) & (self._ep_steps >= self._max_steps)
+        drag_red = np.where(
+            (~diverged) & (self._cd_baseline > 1e-12),
+            100.0 * (self._cd_baseline - cd_arr) / max(self._cd_baseline, 1e-12),
+            0.0,
+        )
+        info: dict[str, Any] = {
+            "cd_mean": cd_arr,
+            "cl_mean": cl_arr,
+            "cl_rms": cl_rms_arr,
+            "cd_baseline": float(self._cd_baseline),
+            "cl_rms_baseline": float(self._cl_rms_baseline),
+            "drag_reduction_pct": drag_red,
+            "jet_action": last_applied.copy(),
+            "diverged": diverged.copy(),
+            "step_counts": self._solver.step_counts(),
+        }
+        return rewards, terminated, truncated, info
+
+    def _reset_done_slots(self, done_mask: NDArray[np.bool_], info: dict[str, Any]) -> None:
+        info["final_mask"] = done_mask.copy()
+        info["final_cd_mean"] = np.where(done_mask, info["cd_mean"], 0.0)
+        info["final_cl_mean"] = np.where(done_mask, info["cl_mean"], 0.0)
+        info["final_cl_rms"] = np.where(done_mask, info["cl_rms"], 0.0)
+        info["final_drag_reduction_pct"] = np.where(done_mask, info["drag_reduction_pct"], 0.0)
+        info["episode_return"] = np.where(done_mask, self._ep_returns, 0.0)
+        info["episode_length"] = np.where(done_mask, self._ep_steps, 0)
+
+        self._solver.restore_snapshot_masked(done_mask)
+        if self._randomize_phase and self._reset_phase_steps > 0:
+            phases = self._sample_phases(done_mask, self._reset_phase_steps)
+            self._advance_staggered_phases(done_mask, phases)
+        self._ep_steps[done_mask] = 0
+        self._ep_returns[done_mask] = 0.0
+        self._prev_action[done_mask] = 0.0
+
+    def _reset_core(
+        self, seed: int | None, options: dict[str, Any] | None
+    ) -> dict[str, Any]:
+        super().reset(seed=seed)
+        opts = options or {}
+        cold_reset = bool(opts.get("cold_reset", False))
+
+        self._ep_steps.fill(0)
+        self._ep_returns.fill(0.0)
+        self._prev_action.fill(0.0)
+
+        if cold_reset or not self._solver.has_snapshot():
+            self._cold_warmup_slot0()
+        all_ones = np.ones(self.num_envs, dtype=np.bool_)
+        if self._solver.has_snapshot():
+            self._solver.restore_snapshot_masked(all_ones)
+        self._solver.clear_wall_velocities()
+
+        phases = self._sample_phases(
+            all_ones, self._max_phase_steps, override=opts.get("phase_steps")
+        )
+        self._advance_staggered_phases(all_ones, phases)
+        self._initialized = True
+
+        div_flags = self._solver.diverged_flags()
+        return {
+            "cd_mean": np.where(div_flags, 0.0, self._cd_baseline),
+            "cl_mean": np.where(div_flags, 0.0, self._reset_cl_mean),
+            "cl_rms": np.where(div_flags, 0.0, self._cl_rms_baseline),
+            "cd_baseline": float(self._cd_baseline),
+            "cl_rms_baseline": float(self._cl_rms_baseline),
+            "drag_reduction_pct": np.zeros(self.num_envs, dtype=np.float64),
+            "jet_action": np.zeros(self.num_envs, dtype=np.float64),
+            "diverged": div_flags.copy(),
+            "step_counts": self._solver.step_counts(),
+        }
+
+    def reset(
+        self,
+        *,
+        seed: int | None = None,
+        options: dict[str, Any] | None = None,
+    ) -> tuple[NDArray[np.float32], dict[str, Any]]:
+        info = self._reset_core(seed=seed, options=options)
+        all_ones = np.ones(self.num_envs, dtype=np.bool_)
+        obs = self._observer.observe_np(self._solver, self._prev_action, reset_mask=all_ones)
+        self._observer.sync_gpu_from_np()
+        return obs, info
+
+    def step(
+        self, actions: NDArray[np.float32]
+    ) -> tuple[
+        NDArray[np.float32],
+        NDArray[np.float32],
+        NDArray[np.bool_],
+        NDArray[np.bool_],
+        dict[str, Any],
+    ]:
+        if not self._initialized:
+            raise RuntimeError("Environment must be reset() before calling step().")
+        target_actions = self._validate_actions(actions)
+        rewards, terminated, truncated, info = self._step_physics(target_actions)
+        obs = self._observer.observe_np(self._solver, self._prev_action, reset_mask=None)
+        done_mask = terminated | truncated
+        if np.any(done_mask):
+            info["final_obs"] = obs.copy()
+            self._reset_done_slots(done_mask, info)
+            obs = self._observer.observe_np(self._solver, self._prev_action, reset_mask=done_mask)
+        return obs, rewards, terminated, truncated, info
+
+    def reset_gpu(
+        self,
+        *,
+        seed: int | None = None,
+        options: dict[str, Any] | None = None,
+    ) -> tuple[Any, dict[str, Any]]:
+        """Reset all B envs and return GPU-resident (B, obs_dim) Tensor (zero full-field D2H)."""
+        info = self._reset_core(seed=seed, options=options)
+        all_ones = np.ones(self.num_envs, dtype=np.bool_)
+        obs_gpu = self.probe_obs_gpu(reset_mask=all_ones)
+        return obs_gpu, info
+
+    def step_gpu(
+        self, actions: Any
+    ) -> tuple[Any, Any, Any, Any, dict[str, Any]]:
+        """Advance all B environments and return GPU-resident tensors without full-field D2H."""
+        if not self._initialized:
+            raise RuntimeError("Environment must be reset() or reset_gpu() before step_gpu().")
+        import torch
+
+        act_np = (
+            actions.detach().cpu().numpy() if isinstance(actions, torch.Tensor) else actions
+        )
+        target_actions = self._validate_actions(act_np)
+        rewards, terminated, truncated, info = self._step_physics(target_actions)
+        obs_gpu = self.probe_obs_gpu(reset_mask=None)
+        done_mask = terminated | truncated
+        if np.any(done_mask):
+            info["final_obs_gpu"] = obs_gpu.clone()
+            self._reset_done_slots(done_mask, info)
+            obs_gpu = self.probe_obs_gpu(reset_mask=done_mask)
+
+        dev = obs_gpu.device
+        rewards_gpu = torch.as_tensor(rewards, dtype=torch.float32, device=dev)
+        terminated_gpu = torch.as_tensor(terminated, dtype=torch.bool, device=dev)
+        truncated_gpu = torch.as_tensor(truncated, dtype=torch.bool, device=dev)
+        return obs_gpu, rewards_gpu, terminated_gpu, truncated_gpu, info

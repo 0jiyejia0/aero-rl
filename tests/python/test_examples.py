@@ -237,3 +237,40 @@ def test_sphere3d_afc_demo_smoke(tmp_path: Path) -> None:
     )
     assert bench["cd_mean"] > 0.0 and unc_m["cd_mean"] > 0.0 and ctl_m["cd_mean"] > 0.0
     assert gif_path is not None and gif_path.exists() and gif_path.stat().st_size > 0
+
+
+def test_train_afc_batched_smoke(tmp_path: Path) -> None:
+    pytest.importorskip("torch")
+    _ensure_examples_on_path()
+    import json
+
+    import train_afc_batched
+
+    fig_path = tmp_path / "batched_curve.png"
+    res = train_afc_batched.run_train_afc_batched(
+        num_envs=2,
+        rollout_steps=3,
+        reynolds=60.0,
+        smagorinsky_cs=0.0,
+        backend="cpu",
+        total_timesteps=12,
+        seed=0,
+        eval_every_updates=1,
+        eval_phases=(0, 4),
+        out_dir=tmp_path / "run",
+        export_fig=fig_path,
+        grid=(80, 32, 8.0),
+        sponge=(8, 0.4),
+        warmup_steps=20,
+        n_substeps=10,
+        ramp_chunks=2,
+        max_steps=3,
+        verbose=0,
+    )
+    json_path = tmp_path / "run" / "batched_ppo_seed0.json"
+    assert json_path.exists()
+    loaded = json.loads(json_path.read_text(encoding="utf-8"))
+    assert loaded["algo"] == "batched_ppo_gpu"
+    assert len(loaded["learning_curve"]) >= 2
+    assert np.isfinite(res["eval_4phase"]["mean_return"])
+    assert fig_path.exists() and fig_path.stat().st_size > 0

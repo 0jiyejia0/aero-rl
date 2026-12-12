@@ -1,6 +1,6 @@
 # aero-rl
 
-> **Status:** **v0.4b Complete (Single-GPU Multi-Environment Batched Engine)** — Full **2D & 3D × Passive Shape / Active Flow Control** 5-environment suite (`Sphere3DAFCEnv`, `CylinderAFCEnv`, `Wing3DOptEnv`, `WakeControlEnv`, `AirfoilOptEnv`) powered by pure C++23 / optional CUDA single-pass fused D2Q9 & D3Q19 LBM (**13,843 MLUPS** 2D / **5,810 MLUPS** 3D single-instance; **17,292 MLUPS** / **1.69M env steps/s** 2D batched via `IBatchedSolver` on RTX 4070 Ti SUPER; up to **845 MLUPS** batched / **523 MLUPS** single-instance on CPU OpenMP) with L2-aware batch chunking, zero-spill register-only Smagorinsky LES, symmetric 2D/3D Ladd synthetic jets, quadratic sponge outlet, fused post-collision Welford force aggregation, selective masked VRAM D2D state snapshots (**0.12–0.18 ms**), zero-copy NumPy & batched `(B, 3, ny, nx)` / 2D / 3D DLPack GPU Tensor bindings (**22.5×** faster at `B=64`), multi-algorithm deep RL benchmarks (PPO / SAC / TD3), and ParaView-style PyVista 3D renders.
+> **Status:** **v0.4.0 Complete (Single-GPU HPC Fusion + Multi-Environment Batched Engine + GPU-Native RL)** — Full **2D & 3D × Passive Shape / Active Flow Control** environment suite (`Sphere3DAFCEnv`, `CylinderAFCEnv`, `VectorizedCylinderAFCEnv`, `Wing3DOptEnv`, `WakeControlEnv`, `AirfoilOptEnv`) powered by pure C++23 / optional CUDA single-pass fused D2Q9 & D3Q19 LBM (**13,843 MLUPS** 2D / **5,810 MLUPS** 3D single-instance; **17,292 MLUPS** / **1.69M env steps/s** 2D batched via `IBatchedSolver` on RTX 4070 Ti SUPER; up to **782 MLUPS** batched / **523 MLUPS** single-instance on CPU OpenMP), delivering **1,100–1,184 env steps/s** end-to-end GPU-Native Batched PPO (**7.1×–16.7×** higher RL throughput; `Re=100` `Cd -10.19%` in **23.3 s** and `Re=800` LES `Cd -26.26%`, `Cl_rms -24.05%` in **27.0 s**), zero-spill Smagorinsky LES, symmetric 2D/3D Ladd synthetic jets, selective VRAM D2D state snapshots (**0.12–0.18 ms**), zero-copy NumPy & batched `(B, 3, ny, nx)` / 2D / 3D DLPack GPU Tensor bindings (**22.5×** faster at `B=64`), and ParaView-style PyVista 3D renders.
 
 A lightweight **C++23 / Python Computational Fluid Dynamics (CFD) environment for Reinforcement Learning**, built on the Lattice Boltzmann Method (LBM) and exposed as a standard [Gymnasium](https://gymnasium.farama.org/) interface.
 
@@ -57,16 +57,32 @@ All three deep RL algorithms train with `randomize_phase=True` (0.05 ms VRAM sna
 | **TD3** (`MlpPolicy`, 128×128) | `+9.91 ± 0.19` | `+8.53 ± 0.18` | **`+58.03 ± 2.50`** | `0.180 ± 0.015` | `111.7 ± 1.4` |
 | **CEM (13-D Symmetry Prior, v0.3c)** | `+11.30` | `+10.20` | `+64.69` | `0.209` | `~48.0` |
 
-### High-$Re$ Smagorinsky LES Turbulent Active Flow Control (`Re = 800`, `smagorinsky_cs = 0.14`, SAC)
+### GPU-Native Batched PPO vs. Single-Env Deep RL (`examples/benchmark_afc_batched.py`, `B = 16`, Zero Full-Field PCIe)
+
+![GPU-Native Batched PPO vs Single-Env SB3 PPO Benchmark](docs/assets/batched_ppo_benchmark.png)
+
+Driving `VectorizedCylinderAFCEnv(num_envs=16)` directly via `reset_gpu()` / `step_gpu()` keeps batched DLPack probe observations, sliding history buffers, GAE, and the `128×128` Actor-Critic MLP entirely in VRAM with zero full-field D2H copies and `0.17 ms` selective snapshot resets. Evaluated on the exact same single-environment 4-phase deterministic protocol (RTX 4070 Ti SUPER CUDA):
+
+| Method & Regime | Timesteps | Throughput (env steps/s) | Train Wall Time (s) | 4-Phase Return | Drag Reduction (%) | Lift RMS Suppression (%) |
+|---|---:|---:|---:|---:|---:|---:|
+| **v0.3d Single-Env SB3 SAC** (`Re = 100`, 3 seeds) | 12,000 | 74 | 161.6 ± 4.1 | `+10.49 ± 0.10` | `+9.06 ± 0.08` | `+57.63 ± 1.83` |
+| **v0.3d Single-Env SB3 PPO** (`Re = 100`, 3 seeds) | 12,000 | 155 | 77.5 ± 1.5 | `+10.28 ± 0.40` | `+10.15 ± 0.13` | `+51.12 ± 4.33` |
+| **v0.4 Single-Env SB3 PPO** (`Re = 100`, 3 seeds) | 12,000 | 227 | 53.0 ± 1.8 | `+9.96 ± 0.64` | `+10.12 ± 0.14` | `+41.81 ± 7.72` |
+| **v0.4.0 GPU-Native Batched PPO (`B=16`)** (`Re = 100`, 3 seeds) | 25,600 | **1,100** (**7.1×** vs v0.3d) | **23.3 ± 0.5** (**3.3×** faster) | **`+10.58 ± 0.37`** | **`+10.19 ± 0.06`** | **`+53.04 ± 4.07`** |
+| **v0.3d Single-Env SB3 SAC** (`Re = 800`, LES $C_s = 0.14$) | 14,000 | 71 | 197.3 | `+8.35` | `+25.03` | `+17.25` |
+| **v0.4.0 GPU-Native Batched PPO (`B=16`)** (`Re = 800`, LES $C_s = 0.14$) | 32,000 | **1,184** (**16.7×** vs SAC) | **27.0** (**7.3×** faster) | **`+8.60`** | **`+26.26`** | **`+24.05`** |
+
+### High-$Re$ Smagorinsky LES Turbulent Active Flow Control (`Re = 800`, `smagorinsky_cs = 0.14`)
 
 ![High-Re Smagorinsky LES Turbulent Cylinder Active Flow Control](docs/assets/cylinder_afc_les.gif)
 
-Without Smagorinsky LES (`smagorinsky_cs = 0`), `Re = 800` diverges at step `1,160`. With register-level LES (`smagorinsky_cs = 0.14`, `sponge=(32, 0.5)`, uncontrolled $St = 0.2402$, $T = 1041$ steps, $C_d = 2.260$, $C_{l,\text{rms}} = 1.029$), **SAC** trains for `14,000` steps in **197.3 s** with zero divergences and achieves strong 4-phase turbulent drag & lift suppression across `(0, 260, 520, 780)`:
+Without Smagorinsky LES (`smagorinsky_cs = 0`), `Re = 800` diverges at step `1,160`. With register-level LES (`smagorinsky_cs = 0.14`, `sponge=(32, 0.5)`, uncontrolled $St = 0.2402$, $T = 1041$ steps, $C_d = 2.260$, $C_{l,\text{rms}} = 1.029$), both single-env **SAC** (`197.3 s`) and GPU-Native **Batched PPO (`B=16`)** (**27.0 s**, zero divergences) achieve strong 4-phase turbulent drag & lift suppression across `(0, 260, 520, 780)`:
 
 | Configuration (`Re = 800`, LES $C_s = 0.14$) | 4-Phase Return | 4-Phase Mean $C_d$ | Drag Change | 4-Phase Mean $C_{l,\text{rms}}$ | Lift RMS Change |
 |---|---:|---:|---:|---:|---:|
 | **Uncontrolled LES** | `-33.99` | `2.2596` | — | `1.0287` | — |
-| **SAC ZNMF AFC (`train_afc.py`, 14k steps)** | **`+8.35`** | **`1.6942`** | **`-25.03%`** | **`0.8497`** | **`-17.25%`** |
+| **SAC ZNMF AFC (`train_afc.py`, 14k steps, 197.3 s)** | `+8.35` | `1.6942` | `-25.03%` | `0.8497` | `-17.25%` |
+| **GPU-Native Batched PPO (`train_afc_batched.py`, `B=16`, 32k steps, 27.0 s)** | **`+8.60`** | **`1.6660`** | **`-26.26%`** | **`0.7778`** | **`-24.05%`** |
 
 ## Demo 3: 3D Finite-Span Wing Optimization & Wingtip Vortices (`Wing3DOptEnv`)
 
@@ -233,8 +249,8 @@ aero-rl/
 │       ├── wall_velocity_bridge.hpp # Sparse 1D index / (K,2)/(K,3) moving-wall validation bridge
 │       ├── batched_bridge.hpp    # IBatchedSolver bindings, masked ops & zero-copy (B, ny, nx) views
 │       └── module.cpp            # Thin pybind11 zero-copy layer (depends ONLY on public solver interfaces)
-├── python/aero_rl/               # 5 2D/3D envs (Sphere3DAFCEnv, CylinderAFCEnv, Wing3DOptEnv, WakeControlEnv, AirfoilOptEnv), 2D/3D probes, geometry & render
-├── examples/                     # 3D sphere AFC + PyVista, 2D AFC CEM/PPO/SAC/TD3 benchmarks, 3D wing, 2D wake/airfoil, MLUPS benchmarks
+├── python/aero_rl/               # 6 2D/3D envs (Sphere3DAFCEnv, CylinderAFCEnv, VectorizedCylinderAFCEnv, Wing3DOptEnv, WakeControlEnv, AirfoilOptEnv), 2D/3D probes, geometry & render
+├── examples/                     # GPU-Native Batched PPO, 3D sphere AFC + PyVista, 2D AFC CEM/PPO/SAC/TD3 benchmarks, 3D wing, 2D wake/airfoil, MLUPS & batched benchmarks
 ├── tests/                        # CTest (physics/conservation/CPU-CUDA parity) & Pytest (bindings, envs)
 └── docs/                         # Progress board, ADRs, and README visual assets
 ```
@@ -260,11 +276,13 @@ python examples/demo_wing3d_opt.py --backend auto --out-dir outputs/wing3d
 python examples/demo_wake_control.py --backend auto --out-dir outputs/wake
 python examples/demo_optimize_airfoil.py --objective lift_to_drag --out-dir outputs/demo
 
-# 3. (Optional) Install RL extras and run SB3 deep RL training / multi-seed AFC benchmarks
+# 3. (Optional) Install RL extras and run GPU-Native Batched PPO or SB3 deep RL benchmarks
 pip install -e ".[rl]"   # Or install CPU/CUDA PyTorch wheel first for your hardware
+python examples/train_afc_batched.py --num-envs 16 --reynolds 100 --backend auto --out-dir outputs/afc_batched
+python examples/train_afc_batched.py --num-envs 16 --reynolds 800 --smagorinsky-cs 0.14 \
+  --warmup-steps 10000 --eval-phases 0 260 520 780 --total-timesteps 32000 --backend auto
+python examples/benchmark_afc_batched.py --backend auto
 python examples/train_afc.py --algo sac --reynolds 100 --backend auto --out-dir outputs/afc_sac
-python examples/train_afc.py --algo sac --reynolds 800 --smagorinsky-cs 0.14 --warmup-steps 10000 \
-  --eval-phases 0 260 520 780 --total-timesteps 14000 --save-gif outputs/afc_les.gif
 python examples/benchmark_afc.py --algos ppo sac td3 --seeds 0 1 2 --total-timesteps 12000
 python examples/train_ppo.py --device auto --n-envs 4 --total-timesteps 2048 --out-dir outputs/ppo
 
@@ -307,6 +325,7 @@ ruff check python/ tests/ examples/ && pytest tests/python/
 - [x] **v0.3.1 — 3D Active Flow Control (`Sphere3DAFCEnv`, `ProbeArray3D`) & PyVista 3D Hairpin-Vortex Showcase:** Zero C++/CUDA algorithm edits; 4-fold `y/z` symmetric `ProbeArray3D` / `sphere_wake_probes`, 4-nozzle discrete 3D ZNMF spherical-cap jets (`_afc_utils_3d.py`), `Sphere3DAFCEnv` (`144×64×64`, `Re=500`, `Cs=0.18`, `0.31 ms` 3D VRAM snapshot resets, `probes`/`slices` obs + 3D DLPack `flow_gpu_tensor()`), 11-param 90°-equivariant CEM demo (`|C_perp| -41.1%–-50.7%`, `C_perp_rms -49.1%–-62.6%` across 3 phases), and ParaView-style PyVista Q-criterion 3D comparison GIF (`sphere3d_afc_3d.gif`), completing the full 2D/3D × Passive/Active 5-environment matrix
 - [x] **v0.4a — Single-Instance HPC Fusion (2D/3D CUDA + CPU OpenMP):** Zero public API/Python/binding edits; Prologue + single-pass fused `Pull-BC-Macro-Collide` + Epilogue with inline Zou-He/Hecht-Harting, zero intermediate macro writes, explicit-scalar 0-byte-spill 3D CUDA kernels (36–48 regs 2D / 48–78 regs 3D), fused post-collision `step_and_sample_forces()`, persistent 1-barrier CPU OpenMP teams with pure-fluid SIMD interior sweeps & SMT-aware adaptive thread caps, plus shared `src/core/validation.hpp` — boosting RTX 4070 Ti SUPER to **13,843 MLUPS** (2D, `4.1×`) / **5,810 MLUPS** (3D, `4.2×`) and CPU OpenMP up to **523 MLUPS** (2D, `19.9×`) / **163 MLUPS** (3D, `11.2×`)
 - [x] **v0.4b — Single-GPU Multi-Environment Batched Parallel Engine (`IBatchedSolver`):** Added pure C++23 `batched_solver_interface.hpp`, 2D `BatchedCudaSolver` (`[B][Q][N]` / `[B][N]` layout, shared `device_ops.cuh`, 0-byte-spill batched kernels, L2-aware batch chunking, per-slot divergence isolation, batched device-side Welford force stats, and 1× shared VRAM snapshot with parallel `restore_snapshot_masked`), 2D `BatchedCpuSolver` (zero-copy contiguous `[B][N]` views + outer batch-level OpenMP sharing `CpuGridSlice`), and 4D-capable batched DLPack `(B, ny, nx)` export — reaching **17,292 MLUPS** (`1.69M env steps/s` on `160×64`), **12,744 MLUPS** on `320×128` LES+sponge+jet AFC, **0.12–0.18 ms** selective VRAM snapshot restores, and **22.5×** faster batched DLPack export at `B = 64`
+- [x] **v0.4c (`v0.4.0` Release) — GPU-Native Vectorized AFC (`VectorizedCylinderAFCEnv`) & Pure-PyTorch Batched PPO:** Zero C++/CUDA core edits (version synced to `0.4.0`); Gymnasium `VectorEnv` with 1× slot-0 cold warmup, sorted-differential staggered phase randomization, `SAME_STEP` masked VRAM autoresets with exact truncation bootstrapping (`final_obs_gpu`), and zero-full-field-D2H GPU-Native DLPack probes (`reset_gpu`/`step_gpu`/`probe_obs_gpu`); pure-PyTorch CleanRL-style Batched PPO (`examples/train_afc_batched.py`, `B=16`) achieves **1,100 env steps/s** (**7.1×** vs v0.3d PPO / **4.85×** vs v0.4 single-env PPO; `Re=100` 3-seed return **`+10.58`**, `Cd -10.19%`, `Cl_rms -53.04%` in **23.3 s**) and **1,184 env steps/s** on `Re=800` LES (`Cd -26.26%`, `Cl_rms -24.05%` in **27.0 s**, **7.3×** faster wall time than v0.3d SAC)
 
 ## Documentation
 
