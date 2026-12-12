@@ -1,6 +1,6 @@
 # aero-rl
 
-> **Status:** **v0.5a Complete (Engineering Wind-Tunnel Physics Core Upgrade on v0.4.0)** — Full **2D & 3D × Passive Shape / Active Flow Control** environment suite (`Sphere3DAFCEnv`, `CylinderAFCEnv`, `VectorizedCylinderAFCEnv`, `Wing3DOptEnv`, `WakeControlEnv`, `AirfoilOptEnv`) powered by pure C++23 / optional CUDA single-pass fused D2Q9 & D3Q19 LBM (**13,843 MLUPS** 2D / **5,810 MLUPS** 3D single-instance; **2,071 MLUPS** 3D & **12,876 MLUPS** 2D batched `RR + MovingGround + LES`; **17,292 MLUPS** / **1.69M env steps/s** 2D batched via `IBatchedSolver` on RTX 4070 Ti SUPER; up to **782 MLUPS** batched / **597 MLUPS** single-instance on CPU OpenMP), with **6-DoF wrenches & multi-part `uint8` (`1..255`) body decomposition**, **moving-ground road boundary (`ChannelMovingGround`)**, **local 3rd-order Recursive Regularized (`CollisionModel::RR`) collision** (0-byte CUDA spill across all 193 kernels), zero-spill Smagorinsky LES, symmetric 2D/3D Ladd synthetic jets, **1,100–1,184 env steps/s** GPU-Native Batched PPO, selective VRAM D2D snapshots (**0.12–0.18 ms**), zero-copy NumPy & DLPack GPU Tensors (**22.5×** faster at `B=64`), and ParaView-style PyVista 3D renders.
+> **Status:** **v0.5b Complete (Zero-Dependency Real-CAD STL 3D Virtual Wind Tunnel + ParaView VTK Export on v0.5a/v0.4.0)** — Full **2D & 3D × Passive Shape / Active Flow Control** environment suite plus **zero-dependency 3D STL CAD import with thin-wall surface voxelization (`mesh_3d.py`), standard VTK `.vti`/`.vtp` ParaView export (`io_vtk.py`), drop-in external STL virtual wind tunnel (`wind_tunnel_stl.py`, 644k-tri Aston Martin F1 AMR23 on `320×92×120` at **2,181 MLUPS** / `8.1 s` on RTX 4070 Ti SUPER), and multi-part 3D Ahmed Body validation (`demo_ahmed_body.py`)**, powered by pure C++23 / optional CUDA single-pass fused D2Q9 & D3Q19 LBM (**13,843 MLUPS** 2D / **5,810 MLUPS** 3D single-instance; **2,071–2,181 MLUPS** 3D & **12,876 MLUPS** 2D batched `RR + MovingGround + LES`; **17,292 MLUPS** / **1.69M env steps/s** 2D batched via `IBatchedSolver`; up to **782 MLUPS** batched / **597 MLUPS** single-instance on CPU OpenMP), with **6-DoF wrenches & multi-part `uint8` (`1..255`) body decomposition**, **moving-ground road boundary (`ChannelMovingGround`)**, **local 3rd-order Recursive Regularized (`CollisionModel::RR`) collision** (0-byte CUDA spill across all 193 kernels), zero-spill Smagorinsky LES, symmetric 2D/3D Ladd synthetic jets, **1,100–1,184 env steps/s** GPU-Native Batched PPO, selective VRAM D2D snapshots (**0.12–0.18 ms**), zero-copy NumPy & DLPack GPU Tensors (**22.5×** faster at `B=64`), and ParaView-style PyVista 3D renders.
 
 A lightweight **C++23 / Python Computational Fluid Dynamics (CFD) environment for Reinforcement Learning**, built on the Lattice Boltzmann Method (LBM) and exposed as a standard [Gymnasium](https://gymnasium.farama.org/) interface.
 
@@ -10,6 +10,70 @@ A lightweight **C++23 / Python Computational Fluid Dynamics (CFD) environment fo
 |---|---|---|
 | **2D (D2Q9)** | `AirfoilOptEnv` (NACA 4-digit airfoil) & `WakeControlEnv` (detached splitter plate) | `CylinderAFCEnv` ($\pm 90^\circ$ ZNMF jets, `ProbeArray` / `full_field` + 2D DLPack) |
 | **3D (D3Q19)** | `Wing3DOptEnv` (finite-span wing twist/taper + 3D DLPack) | `Sphere3DAFCEnv` (4-nozzle $\pm y/\pm z$ ZNMF jets, `ProbeArray3D` / `slices` + 3D DLPack) |
+
+## Demo 0: Zero-Dependency STL 3D Virtual Wind Tunnel (`examples/wind_tunnel_stl.py` & `demo_ahmed_body.py`)
+
+### Real External CAD Showcase — Aston Martin F1 AMR23 (`320 × 92 × 120`, 3.53M Cells, **2,181 MLUPS** CUDA)
+
+![Aston Martin F1 AMR23 GPU 3D Virtual Wind Tunnel (Surface Cp + Animated 3D Flow Tracers)](docs/assets/stl_car_wind_tunnel.gif)
+
+Drop any external Binary/ASCII `.stl` vehicle or aircraft CAD directly into `aero-rl` with zero `trimesh`/`vtk` core dependencies. On the **644,736-triangle Aston Martin F1 AMR23** (`load_stl` in `0.22 s`, thin-wall 3-axis majority + surface voxelization `include_surface=True` in `0.86 s`, preserving multi-element front/rear wings, Halo, T-cam, mirrors, and double-wishbone suspension), RTX 4070 Ti SUPER CUDA solves **5,020 steps in `8.13 s` (`2,181 MLUPS`)** under `CollisionModel.RR + Smagorinsky LES (Cs=0.18) + ChannelMovingGround + East Sponge`:
+
+| Metric | Measured Value (`320 × 92 × 120`, `L = 132`, `Re_L = 2,000`, `u_inlet = 0.06`) |
+|---|---|
+| **Geometry & Mesh** | `644,736` triangles, `46,153` solid voxels, `A_front = 1,015.0`, blockage `9.19%` |
+| **6-DoF Aerodynamics** | **`Cd = 2.0265`**, **`Cl = -0.0655`** (net F1 downforce), `Cs = +0.0093`, `Cm = +0.0027` |
+| **GPU Performance** | **`2,181 MLUPS`** (`5,020` steps in **`8.13 s`** on RTX 4070 Ti SUPER, 0-byte local spill) |
+| **ParaView Export** | Zero-dependency `.vti` (`rho/cp/mask/velocity/vorticity/q_criterion`) + `.vtp` (smooth `Cp`) |
+
+```bash
+# Run the GPU 3D virtual wind tunnel on ANY external .stl model (+ optional ParaView .vti/.vtp export)
+python examples/wind_tunnel_stl.py --stl your_model.stl --export-vtk
+# Example with explicit CAD axis orientation (e.g., nose along -y, roof along +z)
+python examples/wind_tunnel_stl.py --stl path/to/aston_martin_amr23.stl \
+  --name "Aston Martin F1 AMR23" --nose-axis=-y --up-axis=z --export-vtk
+```
+
+*(3D F1 model attribution: [`Aston Martin F1 AMR23 2023.stl`](https://commons.wikimedia.org/wiki/File:Aston_Martin_F1_AMR23_2023.stl) by **Redgrund** via Wikimedia Commons, licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0). Third-party `.stl` files are not bundled in this repository; see [`docs/assets/stl_car_wind_tunnel.png`](docs/assets/stl_car_wind_tunnel.png) for the static HD cover.)*
+
+### Multi-Part Academic Validation — 3D Ahmed Body Slant-Angle Sweep (`examples/demo_ahmed_body.py`)
+
+![3D Ahmed Body Multi-Part Automotive Virtual Wind Tunnel (STL Cp + Q-Criterion)](docs/assets/ahmed_body_wind_tunnel.png)
+
+Full zero-dependency CAD workflow (`save_stl_binary` $\to$ `load_stl` $\to$ `place_mesh_in_tunnel` $\to$ `voxelize_assembly(allow_ground_touch=True)`) on canonical Ahmed et al. (1984) proportions ($1.044 : 0.389 : 0.288 : 0.050$) on `256 × 88 × 104` (`L = 84`, blockage `8.2%`, `Re_L = 1,500`, `CollisionModel.RR`, `Cs = 0.16`, `ChannelMovingGround`) with multi-part `uint8` labels (`body_id = 1` main shell, `body_id = 2` four cylindrical stilts). Running at **~1,900 MLUPS** (`~8.1 s` per angle for 6,550 steps on RTX 4070 Ti SUPER CUDA; where `TRT` diverges at lower `Cs`, local 3rd-order `RR` runs stably with zero spill) with exact 1-step quiescent hydrostatic gauge-pressure correction and Ladd 2-step parity-filtered sampling:
+
+| Rear Slant $\phi$ | Total $C_d$ | Body `id=1` $C_d$ (%) | 4 Stilts `id=2` $C_d$ (%) | Lift $C_l$ | Pitch $C_m$ | Slant $C_p$ | C-Pillar $\Gamma_C$ |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`15°`** | `1.4642` | `1.3426` (`91.7%`) | `0.1216` (`8.3%`) | `+0.8254` | `-0.2848` | `-0.528` | `0.514` |
+| **`25°` (Vortex Peak)** | `1.4637` | `1.3421` (`91.7%`) | `0.1216` (`8.3%`) | **`+0.8278`** | `-0.2842` | `-0.508` | **`0.530`** |
+| **`30°`** | `1.4622` | `1.3406` (`91.7%`) | `0.1216` (`8.3%`) | `+0.8148` | `-0.2866` | `-0.490` | `0.517` |
+| **`35°` (Separated)** | **`1.4617`** | **`1.3400`** (`91.7%`) | `0.1217` (`8.3%`) | **`+0.7884`** (`-4.8%`) | `-0.2905` | **`-0.475`** | **`0.488`** (`-8.0%`) |
+
+*(At `25°`, twin counter-rotating C-pillar longitudinal vortices roll cleanly down both slant edges, peaking $\Gamma_C = 0.530$ and lift $C_l = +0.828$; at `35°`, the upper vortex arch detaches into a separated wake, dropping $\Gamma_C$ by `-8.0%` and lift by `-4.8%` while stilt drag stays invariant at `0.1216–0.1217`. Standard ParaView `.vti` + `.vtp` files are exported with zero VTK/trimesh dependencies.)*
+
+```python
+from aero_rl import (
+    BoundaryCondition, CollisionModel, SolverConfig, create_solver,
+    export_solver_vti, export_vtp, load_stl, place_mesh_in_tunnel,
+    sample_surface_cp, voxelize_assembly,
+)
+
+# Zero-dependency STL -> multi-part uint8 mask -> 3D RR + MovingGround -> ParaView .vti/.vtp
+body, stilts = load_stl("car_body.stl"), load_stl("car_stilts.stl")
+placed = place_mesh_in_tunnel(body, 256, 88, 104, target_length=84.0, ground_clearance=0.0)
+mask = voxelize_assembly(
+    [(placed.apply(stilts), 2), (placed.mesh, 1)], 256, 88, 104, allow_ground_touch=True
+)
+solver = create_solver("cuda", SolverConfig(
+    nx=256, ny=88, nz=104, nu=0.0045, u_inlet=0.08, smagorinsky_cs=0.16,
+    collision=CollisionModel.RR, boundary=BoundaryCondition.ChannelMovingGround,
+))
+solver.set_obstacle_mask(mask); solver.reset(); solver.step(3000)
+parts = solver.compute_body_wrenches(*placed.ref_point)  # per-part 6-DoF (Fx..Mz)
+cp = sample_surface_cp(placed.mesh, solver.density(), mask, u_inlet=0.08)
+export_solver_vti("flow.vti", solver, mask=mask, include_vorticity=True)
+export_vtp("surface.vtp", placed.mesh, cell_scalars={"Cp": cp})
+```
 
 ## Demo 1: 3D Sphere Hairpin-Vortex Active Flow Control (`Sphere3DAFCEnv`, `Re = 500` LES)
 
@@ -233,7 +297,8 @@ On a single desktop GPU (e.g. RTX 4070 Ti SUPER: 66 SMs, 48 MB L2 cache, 672 GB/
 - **Zero-Dependency C++23 2D & 3D LBM Core (`src/core/`):** Pure C++23 D2Q9 (`nz == 1`) and standalone D3Q19 (`nz >= 4`, zero dimension templates per ADR-006) solvers using SoA memory layout, pre-allocated double buffering (zero heap allocations in `step()`), unified TRT/BGK and local 3rd-order Recursive Regularized (`CollisionModel::RR`) collisions, register-only Smagorinsky LES (`smagorinsky_cs`), quadratic east sponge outlet (`sponge_width`, `sponge_strength`), moving-ground road boundary (`BoundaryCondition::ChannelMovingGround`), sparse Ladd moving-wall / synthetic-jet BCs with momentum-exchange reaction force, Zou-He / Hecht-Harting inlet/outlet, 6-DoF aerodynamic wrenches (`compute_wrench`) and multi-part `uint8` (`1..255`) per-body decomposition (`compute_body_wrenches`), device-side Welford `step_and_sample_forces()`, and lazy single-slot VRAM D2D state snapshots (`save_snapshot` / `restore_snapshot`).
 - **Pluggable CPU & Optional CUDA Backends:** Default build (`ENABLE_CUDA=OFF`) requires zero CUDA Toolkit/drivers. Enabling `-DENABLE_CUDA=ON` compiles both 2D (`src/core/cuda/d2q9/`) and 3D (`src/core/cuda/d3q19/`) GPU backends with flat SoA device buffers, zero-spill fused kernels, GPU `double` reductions, and pinned host lazy staging.
 - **Zero-Copy Python & 2D/3D DLPack GPU Interop (`src/bindings/`):** Minimal `pybind11` glue (`aero_rl._core`, includes ONLY `solver_interface.hpp`, zero CUDA headers) exposing host NumPy read-only views (`(ny, nx)` / `(nz, ny, nx)`) plus zero-external-dependency DLPack device views (`*_device()`, compatible with `torch.from_dlpack` and `np.from_dlpack`) using CUDA Event stream ordering and GIL-safe lifetime management.
-- **Parallel-Safe & Numerically Guarded:** Zero global mutable state (safe for `SubprocVecEnv` and per-instance CUDA streams), Release-safe divergence detection (`is_diverged()`), and lazy-imported rendering (`matplotlib`/`PIL`/`torch` never loaded on `import aero_rl`).
+- **Zero-Dependency 3D STL CAD Import & ParaView VTK Export (`mesh_3d.py`, `io_vtk.py`):** Pure stdlib + NumPy Binary/ASCII STL loader (exact byte-length binary disambiguation, immune to `"solid "` binary headers), exact 2D silhouette union `projected_area()`, mirror-symmetric `z`-slice scanline vectorized voxelization (`voxelize_mesh`, `voxelize_assembly` with `allow_ground_touch` plus `include_surface=True` 3-axis majority + surface rasterization for thin F1 wings/open-seam real CAD), fluid-only trilinear surface pressure sampling (`sample_surface_cp`), and Little-Endian Base64 VTK XML `.vti` / `.vtp` export (`export_vti`, `export_solver_vti`, `export_vtp`, verified via `pyvista.read()`).
+- **Parallel-Safe & Numerically Guarded:** Zero global mutable state (safe for `SubprocVecEnv` and per-instance CUDA streams), Release-safe divergence detection (`is_diverged()`), and lazy-imported rendering (`matplotlib`/`PIL`/`torch`/`pyvista` never loaded on `import aero_rl`).
 - **Five Ready-to-Run 2D & 3D CFD-RL Environments:** Complete 2D/3D × Passive/Active matrix — `Sphere3DAFCEnv` (3D 4-nozzle ZNMF hairpin-vortex AFC with `ProbeArray3D`/`slices` + 3D DLPack `flow_gpu_tensor()`), `CylinderAFCEnv` (2D $\pm 90^\circ$ ZNMF AFC with `ProbeArray`/`full_field` + 2D DLPack `flow_gpu_tensor()`), `Wing3DOptEnv` (3D finite-span wing optimization), `WakeControlEnv` (2D detached splitter-plate wake suppression), and `AirfoilOptEnv` (2D NACA 4-digit optimization).
 
 ## Architecture
@@ -257,8 +322,8 @@ aero-rl/
 │       ├── wall_velocity_bridge.hpp # Sparse 1D index / (K,2)/(K,3) moving-wall validation bridge
 │       ├── batched_bridge.hpp    # IBatchedSolver bindings, masked ops & zero-copy (B, ny, nx) views
 │       └── module.cpp            # Thin pybind11 zero-copy layer (depends ONLY on public solver interfaces)
-├── python/aero_rl/               # 6 2D/3D envs (Sphere3DAFCEnv, CylinderAFCEnv, VectorizedCylinderAFCEnv, Wing3DOptEnv, WakeControlEnv, AirfoilOptEnv), 2D/3D probes, geometry & render
-├── examples/                     # GPU-Native Batched PPO, 3D sphere AFC + PyVista, 2D AFC CEM/PPO/SAC/TD3 benchmarks, 3D wing, 2D wake/airfoil, MLUPS & batched benchmarks
+├── python/aero_rl/               # 6 2D/3D envs, 2D/3D probes, geometry, zero-dep STL (mesh_3d.py) & VTK (io_vtk.py), and render
+├── examples/                     # External STL GPU wind tunnel (wind_tunnel_stl.py), 3D Ahmed Body, GPU-Native Batched PPO, 3D sphere AFC + PyVista, 2D AFC benchmarks, 3D wing, 2D wake/airfoil, MLUPS & batched benchmarks
 ├── tests/                        # CTest (physics/conservation/CPU-CUDA parity) & Pytest (bindings, envs)
 └── docs/                         # Progress board, ADRs, and README visual assets
 ```
@@ -277,7 +342,9 @@ pip install --no-build-isolation -e ".[dev]" \
   -Ccmake.define.ENABLE_CUDA=ON \
   -Ccmake.define.CMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc
 
-# 2. Run zero-PyTorch demos (3D sphere AFC, 2D cylinder AFC, 3D wing, 2D wake splitter, 2D airfoil)
+# 2. Run zero-PyTorch demos (external STL wind tunnel, 3D Ahmed Body, 3D sphere AFC, 2D cylinder AFC, 3D wing, 2D wake splitter, 2D airfoil)
+python examples/wind_tunnel_stl.py --stl your_model.stl --export-vtk
+python examples/demo_ahmed_body.py --backend auto --out-dir outputs/ahmed_body
 python examples/demo_sphere3d_afc.py --backend auto --out-dir outputs/sphere3d_afc
 python examples/demo_cylinder_afc.py --backend auto --out-dir outputs/afc
 python examples/demo_wing3d_opt.py --backend auto --out-dir outputs/wing3d
@@ -335,6 +402,7 @@ ruff check python/ tests/ examples/ && pytest tests/python/
 - [x] **v0.4b — Single-GPU Multi-Environment Batched Parallel Engine (`IBatchedSolver`):** Added pure C++23 `batched_solver_interface.hpp`, 2D `BatchedCudaSolver` (`[B][Q][N]` / `[B][N]` layout, shared `device_ops.cuh`, 0-byte-spill batched kernels, L2-aware batch chunking, per-slot divergence isolation, batched device-side Welford force stats, and 1× shared VRAM snapshot with parallel `restore_snapshot_masked`), 2D `BatchedCpuSolver` (zero-copy contiguous `[B][N]` views + outer batch-level OpenMP sharing `CpuGridSlice`), and 4D-capable batched DLPack `(B, ny, nx)` export — reaching **17,292 MLUPS** (`1.69M env steps/s` on `160×64`), **12,744 MLUPS** on `320×128` LES+sponge+jet AFC, **0.12–0.18 ms** selective VRAM snapshot restores, and **22.5×** faster batched DLPack export at `B = 64`
 - [x] **v0.4c (`v0.4.0` Release) — GPU-Native Vectorized AFC (`VectorizedCylinderAFCEnv`) & Pure-PyTorch Batched PPO:** Zero C++/CUDA core edits (version synced to `0.4.0`); Gymnasium `VectorEnv` with 1× slot-0 cold warmup, sorted-differential staggered phase randomization, `SAME_STEP` masked VRAM autoresets with exact truncation bootstrapping (`final_obs_gpu`), and zero-full-field-D2H GPU-Native DLPack probes (`reset_gpu`/`step_gpu`/`probe_obs_gpu`); pure-PyTorch CleanRL-style Batched PPO (`examples/train_afc_batched.py`, `B=16`) achieves **1,100 env steps/s** (**7.1×** vs v0.3d PPO / **4.85×** vs v0.4 single-env PPO; `Re=100` 3-seed return **`+10.58`**, `Cd -10.19%`, `Cl_rms -53.04%` in **23.3 s**) and **1,184 env steps/s** on `Re=800` LES (`Cd -26.26%`, `Cl_rms -24.05%` in **27.0 s**, **7.3×** faster wall time than v0.3d SAC)
 - [x] **v0.5a — Engineering Wind-Tunnel Physics Core Upgrade (6-DoF Wrenches, Multi-Part `uint8` Masks, `ChannelMovingGround` & 3rd-Order `RR`):** 100% backward-compatible physics foundation for upcoming STL 3D virtual wind tunnels — preserves raw `uint8` obstacle part labels (`0` = fluid, `1..255` = body ID) across all 2D/3D CPU/CUDA single & 2D batched backends; adds `WrenchResult`, `BodyWrenchResult`, `compute_wrench(ref_x, ref_y, ref_z=0)`, and `compute_body_wrenches(...)` using exact half-way wall midpoints ($\mathbf{x}_w = \mathbf{x}_f + 0.5\mathbf{c}_i$, lazy 12 KB warp-aggregated GPU reduction); adds `BoundaryCondition::ChannelMovingGround` (moving bottom road at `u_inlet`, free-slip sky/sides, Zou-He/Hecht-Harting inlet/outlet); adds local 3rd-order Recursive Regularized `CollisionModel::RR` (Coreixas et al. 2017 orthogonalized D3Q19 dual Hermite basis, compatible with Smagorinsky LES & east sponge, **0-byte local spill** across all 193 CUDA kernels with 3D `RR` at 56–64 regs, reaching **2,071 MLUPS** 3D `128×64×64` and **12,876 MLUPS** 2D batched `B=16` under `RR + MovingGround + LES` while stabilizing 3D `Re=500` sphere where both `BGK` and `TRT` diverge)
+- [x] **v0.5b — Zero-Dependency STL 3D CAD Import, ParaView VTK Export & Real-CAD / Ahmed Body Virtual Wind Tunnels:** Zero edits to `src/core/` or `src/bindings/` and zero new core dependencies (stdlib + NumPy only); adds `mesh_3d.py` / `_mesh_core.py` (robust Binary/ASCII STL loader with exact byte-size check, non-overlapping 2D silhouette `projected_area()`, mirror-symmetric `z`-slice scanline vectorized voxelization with `allow_ground_touch` plus `include_surface=True` 3-axis majority + surface rasterization for thin-walled real-world CAD, multi-part `voxelize_assembly`, `place_mesh_in_tunnel`, and fluid-only trilinear `sample_surface_cp`), `io_vtk.py` (Little-Endian Base64 VTK XML `.vti` / `.vtp` + `export_solver_vti`, verified via `pyvista.read()`), reusable `examples/wind_tunnel_stl.py` + `_stl_viz.py` (validated on 644k-tri CC BY 4.0 Aston Martin F1 AMR23 at **2,181 MLUPS** on `320×92×120` with `Cd=2.0265`, `Cl=-0.0655` downforce, `stl_car_wind_tunnel.gif`/`.png`), and multi-part `examples/demo_ahmed_body.py` (`256×88×104` at **1,900 MLUPS**, `25°` C-pillar vortex vs. `35°` separated wake, `Body 91.7% / Stilts 8.3%`)
 
 ## Documentation
 

@@ -26,6 +26,17 @@ from aero_rl.geometry import (
     naca4_mask,
 )
 from aero_rl.geometry_3d import Wing3DParams, sphere_mask, wing3d_mask
+from aero_rl.io_vtk import export_solver_vti, export_vti, export_vtp
+from aero_rl.mesh_3d import (
+    TriangleMesh,
+    TunnelPlacement,
+    load_stl,
+    place_mesh_in_tunnel,
+    sample_surface_cp,
+    save_stl_binary,
+    voxelize_assembly,
+    voxelize_mesh,
+)
 from aero_rl.probes import ProbeArray, ProbeHistoryBuffer, cylinder_wake_probes
 from aero_rl.probes_3d import ProbeArray3D, sphere_wake_probes
 from aero_rl.render import compute_vorticity, render_afc_frame, render_flow_frame, save_gif
@@ -62,6 +73,8 @@ __all__ = [
     "SolverConfig",
     "Sphere3DAFCEnv",
     "SplitterParams",
+    "TriangleMesh",
+    "TunnelPlacement",
     "VectorizedCylinderAFCEnv",
     "WakeControlEnv",
     "Wing3DOptEnv",
@@ -78,13 +91,22 @@ __all__ = [
     "cylinder_mask",
     "cylinder_splitter_mask",
     "cylinder_wake_probes",
+    "export_solver_vti",
+    "export_vti",
+    "export_vtp",
+    "load_stl",
     "naca4_mask",
+    "place_mesh_in_tunnel",
     "render_3d_comparison_frame",
     "render_3d_triview_frame",
     "render_afc_frame",
     "render_flow_frame",
+    "sample_surface_cp",
     "save_gif",
+    "save_stl_binary",
     "sphere_mask",
     "sphere_wake_probes",
+    "voxelize_assembly",
+    "voxelize_mesh",
     "wing3d_mask",
 ]

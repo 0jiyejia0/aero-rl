@@ -274,3 +274,106 @@ def test_train_afc_batched_smoke(tmp_path: Path) -> None:
     assert len(loaded["learning_curve"]) >= 2
     assert np.isfinite(res["eval_4phase"]["mean_return"])
     assert fig_path.exists() and fig_path.stat().st_size > 0
+
+
+def test_ahmed_body_demo_smoke(tmp_path: Path) -> None:
+    _ensure_examples_on_path()
+    import demo_ahmed_body
+
+    fig_path = tmp_path / "ahmed_smoke.png"
+    results, saved = demo_ahmed_body.run_demo(
+        backend="cpu",
+        angles=(25.0, 35.0),
+        hero_angles=(25.0, 35.0),
+        grid=(56, 22, 24),
+        target_length=22.0,
+        stilt_diameter=0.10,
+        reynolds_l=80.0,
+        u_inlet=0.05,
+        smagorinsky_cs=0.14,
+        sponge=(6, 0.4),
+        warmup_steps=15,
+        avg_steps=10,
+        sample_stride=5,
+        out_dir=tmp_path / "ahmed",
+        fig_path=fig_path,
+        export_vtk=True,
+        use_pyvista=False,
+    )
+    assert len(results) == 2
+    for row in results:
+        assert row["cd"] > 0.0
+        assert row["cd_body"] > 0.0 and row["cd_stilts"] > 0.0
+        assert abs(row["cd_body"] + row["cd_stilts"] - row["cd"]) < 1e-10
+    assert saved.exists() and saved.stat().st_size > 0
+    assert (tmp_path / "ahmed" / "vtk" / "ahmed_25deg_flow.vti").exists()
+    assert (tmp_path / "ahmed" / "vtk" / "ahmed_25deg_surface.vtp").exists()
+
+
+def test_wind_tunnel_stl_smoke(tmp_path: Path) -> None:
+    _ensure_examples_on_path()
+    import wind_tunnel_stl
+
+    from aero_rl import TriangleMesh, save_stl_binary
+
+    # Build a tiny car-like box oriented along y (length) and z (height) to exercise axis alignment.
+    c = np.array(
+        [
+            [-0.4, -1.0, 0.0],
+            [0.4, -1.0, 0.0],
+            [0.4, 1.0, 0.0],
+            [-0.4, 1.0, 0.0],
+            [-0.4, -1.0, 0.5],
+            [0.4, -1.0, 0.5],
+            [0.4, 1.0, 0.5],
+            [-0.4, 1.0, 0.5],
+        ],
+        dtype=np.float64,
+    )
+    faces = [
+        (0, 2, 1),
+        (0, 3, 2),
+        (4, 5, 6),
+        (4, 6, 7),
+        (0, 1, 5),
+        (0, 5, 4),
+        (3, 7, 6),
+        (3, 6, 2),
+        (0, 4, 7),
+        (0, 7, 3),
+        (1, 2, 6),
+        (1, 6, 5),
+    ]
+    tris = np.array([[c[a], c[b], c[d]] for a, b, d in faces], dtype=np.float64)
+    stl_path = save_stl_binary(TriangleMesh.from_triangles(tris), tmp_path / "mini_car.stl")
+
+    png_path = tmp_path / "mini_car.png"
+    res = wind_tunnel_stl.run_stl_wind_tunnel(
+        stl_path,
+        model_name="Mini Car",
+        backend="cpu",
+        nose_axis="auto",
+        up_axis="auto",
+        grid=(44, 18, 20),
+        target_length=16.0,
+        ground_clearance=0.0,
+        reynolds_l=60.0,
+        u_inlet=0.05,
+        smagorinsky_cs=0.14,
+        sponge=(6, 0.4),
+        warmup_steps=12,
+        avg_steps=8,
+        sample_stride=4,
+        out_dir=tmp_path / "out",
+        png_path=png_path,
+        gif_path=None,
+        export_vtk=True,
+        mask_check=True,
+        use_pyvista=False,
+    )
+    assert res["nose_axis"] == "-y" and res["up_axis"] == "+z"
+    assert res["cd"] > 0.0 and np.isfinite(res["cl"]) and np.isfinite(res["cm"])
+    assert png_path.exists() and png_path.stat().st_size > 0
+    assert (tmp_path / "out" / "mask_check.png").exists()
+    assert (tmp_path / "out" / "vtk" / "mini_car_flow.vti").exists()
+    assert (tmp_path / "out" / "vtk" / "mini_car_surface.vtp").exists()
