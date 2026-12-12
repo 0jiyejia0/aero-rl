@@ -14,6 +14,7 @@ include(CTest)
 
 add_library(aero_rl_core STATIC
     src/core/factory.cpp
+    src/core/cpu/d2q9/batched_solver.cpp
     src/core/cpu/d2q9/forces.cpp
     src/core/cpu/d2q9/solver.cpp
     src/core/cpu/d2q9/step_fused.cpp
@@ -57,6 +58,10 @@ if(ENABLE_CUDA)
     find_package(CUDAToolkit REQUIRED)
 
     target_sources(aero_rl_core PRIVATE
+        src/core/cuda/d2q9/batched_fused_step.cu
+        src/core/cuda/d2q9/batched_kernels.cu
+        src/core/cuda/d2q9/batched_reductions.cu
+        src/core/cuda/d2q9/batched_solver.cpp
         src/core/cuda/d2q9/boundaries.cu
         src/core/cuda/d2q9/fused_step.cu
         src/core/cuda/d2q9/kernels.cu

@@ -52,4 +52,27 @@ namespace aero_rl::cpu {
 #endif
 }
 
+// Select outer-batch OpenMP thread count for independent batched environments.
+// Strictly honors explicit OMP_NUM_THREADS while capping default SMT oversubscription.
+[[nodiscard]] inline int choose_batch_omp_threads(std::size_t active_envs) noexcept {
+#ifdef _OPENMP
+    if (active_envs <= 1) {
+        return 1;
+    }
+    const int max_threads = omp_get_max_threads();
+    if (max_threads <= 1) {
+        return 1;
+    }
+    int thread_cap = max_threads;
+    const int num_procs = omp_get_num_procs();
+    if (max_threads >= num_procs && num_procs >= 12) {
+        thread_cap = std::max(8, (num_procs * 2) / 3);
+    }
+    return std::min(thread_cap, static_cast<int>(active_envs));
+#else
+    (void)active_envs;
+    return 1;
+#endif
+}
+
 } // namespace aero_rl::cpu

@@ -4,8 +4,8 @@
 
 ## 1. Current Phase
 
-- **阶段：** **v0.4a 完成（单实例 HPC 极限加速：2D/3D CUDA 单 Pass 核融合 + CPU OpenMP 持久化融合与带宽修复 + 公共参数校验抽离）**——严格零改动 `solver_interface.hpp`、`src/bindings/` 与 `python/aero_rl/`，全部物理精度与 pre-collision 状态契约 100% 保持不变；RTX 4070 Ti SUPER 吞吐跃升至 **13,843 MLUPS**（2D `1024×512`，4.1×）/ **5,810 MLUPS**（3D `64×32×32`，4.2×），2D/3D AFC（LES+海绵+动壁面）分别提速 **3.22×**（6,082 MLUPS）与 **2.44×**（2,226 MLUPS），CPU OpenMP 消除中小网格负加速并飙升至最高 **523 MLUPS**（2D，19.9×）/ **163 MLUPS**（3D，11.2×）。
-- **当前目标：** 下一里程碑 `v0.4b`（基于 2D/3D DLPack `flow_gpu_tensor()` 的 GPU-native CNN 策略训练与多环境并行批量求解）。
+- **阶段：** **v0.4b 完成（单卡多环境批量并行引擎：`IBatchedSolver` + 2D `BatchedCudaSolver` / `BatchedCpuSolver` + 批量 DLPack `(B, ny, nx)` + 1× 共享 VRAM 选择性快照恢复）**——100% 保持既有单实例 `ISolver` 兼容零回退；RTX 4070 Ti SUPER 上 `160×64` 批量吞吐达 **17,292 MLUPS**（**1.69M env steps/s**，14.5× vs `B×ISolver`），`320×128` LES+海绵+动壁面 AFC 经 L2 感知批分块达 **12,744 MLUPS**（`B=16`）/ **10,251 MLUPS**（`B=64`，+148% vs 无分块），`restore_snapshot_masked(10%)` 仅 **0.12–0.18 ms**，`B=64` 批量 DLPack `(64, 3, 128, 320)` 导出仅 **0.370 ms**（**22.5×** 加速）；CPU OpenMP 批量达 **781.5 MLUPS**（`160×64`，3.1×）与 **470.9 MLUPS**（`320×128` AFC，1.5×）。
+- **当前目标：** 下一里程碑 `v0.4c`（基于 `IBatchedSolver` + 批量 DLPack 的全显存 GPU-Native 向量化 RL 环境与端到端策略训练）。
 
 ## 2. Completed
 
@@ -73,11 +73,16 @@
   - **2D/3D CUDA 单 Pass 核融合（`src/core/cuda/{d2q9,d3q19}/fused_step.cu`）**：实现 Prologue → 单 Pass `pull_bc_macro_collide`（内联 Zou-He/Hecht-Harting、中间步省去全局宏观场写回，流量压至 72 B/152 B）→ Epilogue；按 `<CollisionMode, BoundaryCondition, kMovingWall>` 静态特化并采用显式标量 `f0..f18` + 编译期方向折叠 + 32 位坐标，`nvcc --ptxas-options=-v` 实测全部 2D（`36–48` 寄存器）与 3D（`48–78` 寄存器，含全融合 3D LES+动壁面）核函数均 **0 字节 stack frame / 0 字节 local spill**；`momentum_exchange_force` 新增 `kFromPostCollision` 模板使 `step_and_sample_forces` 即使在 `stride=1` 下亦全程不断开融合。
   - **2D/3D CPU 融合与持久 OpenMP（`src/core/cpu/omp_utils.hpp` + `step_fused.hpp/.cpp`）**：单外层 `#pragma omp parallel` 配合奇偶缓冲切换将每步压至 1 次 `omp barrier`；基于 `row_near_solid` 标志在纯流体内部行启用无分支 SIMD 扫描；`choose_omp_threads()` 严守 `OMP_NUM_THREADS` 同时在小网格按单元/行数裁剪、在高核 SMT 宿主默认留 ~1/3 逻辑核余量消除抢占卡顿；同步在持久并行区内融合 `step_and_sample_forces`。
   - **实测吞吐与验证**：RTX 4070 Ti SUPER 2D 达 `1655 / 4514 / 11944 / 13843 MLUPS`（最高 **4.38×**）、3D 达 `5810 / 1995 / 1912 MLUPS`（最高 **4.17×**），2D/3D AFC（LES+海绵+动壁面）达 `6082 / 2226 MLUPS`（**3.22× / 2.44×**）；CPU OpenMP 2D 达 `294 / 523 / 485 / 367 MLUPS`（最高 **19.9×**）、3D 达 `146 / 163 / 155 MLUPS`（最高 **11.2×**），CTest 耗时由 `56.1 s` 缩至 `6.4 s`；新增 `test_fused_step_equivalence` 验证 2D/3D 全边界/LES/海绵/动壁面/OpenMP 的 `step(1)×N == step(N)` 与 `stride=1/5` 精确对齐。
-- **当前代码与测试状态：** `build/` CTest（9/9）、`build-cuda/` CTest（11/11）、`ruff check python/ tests/ examples/` 与 `pytest tests/python/`（130/130）全部零告警全绿。
+- [x] **v0.4b（单卡多环境批量并行引擎：`IBatchedSolver` + 2D CPU/CUDA 批量后端 + 批量 DLPack + 选择性快照恢复）**：
+  - **严格接口隔离与 100% 向后兼容**：新增纯 C++23 NVCC 兼容头文件 `src/core/batched_solver_interface.hpp`（`BatchedFieldView` 预留 `nz=1`、`IBatchedSolver`、`create_batched_solver`，对 `nz>1` 明确抛 `std::invalid_argument`）；`src/bindings/` 仅引入公开接口头（零 CUDA/后端头文件）；默认 `ENABLE_CUDA=OFF` 与 `ENABLE_OPENMP=OFF` 均零告警编译；既有 `ISolver` 零回退。
+  - **2D CUDA 批量后端（`src/core/cuda/d2q9/batched_*` + 共享 `device_ops.cuh`）**：将单实例 `pull_dir_2d` / `pull_and_bc_2d` / `apply_west_inlet_2d` / `apply_east_outlet_2d` / `cell_obstacle_force` 统一提升至 `device_ops.cuh` 供单实例与批量核零分叉共享；采用 `[B][Q][N]`（`f`）与 `[B][N]`（`rho/ux/uy/mask/wall`）布局、`dim3((N+255)/256, B)` 零 Warp 分化每槽发散隔离、奇偶安全 `step_masked` 非活动槽保护、1× 单槽共享 VRAM 快照与单 Launch `restore_snapshot_masked`、批量双精度规约 + 设备端 `B` 线程 Welford 聚合；新增基于 `cudaDevAttrL2CacheSize` 的 **L2 感知批分块（L2-aware batch chunking）**，消除 `B=32/64` 在 `320×128` 超出 48 MB L2 后的 DRAM 回落（吞吐由 4,133 跃升至 **10,251 MLUPS**）；`nvcc --ptxas-options=-v` 实测全部 48 个批量核 `10–54` 寄存器、**0 字节 stack frame / 0 字节 local spill**。
+  - **2D CPU 批量后端（`src/core/cpu/d2q9/batched_solver.{hpp,cpp}` + `CpuGridSlice`）**：在 `grid.hpp` 抽离非拥有 `CpuGridSlice` 视图，零代码重复复用 `step_fused.cpp` / `forces.cpp`；`rho/ux/uy/mask` 采用平铺连续 `[B][N]` 向量保证 `(B, ny, nx)` Host 与 DLPack 真正零拷贝，每槽独立 `f_curr/f_next` 实现 `step_masked` O(1) 独立交换；`B>=2` 时外层按槽 OpenMP 并行（零步间屏障 + L2 驻留，遵守 `OMP_NUM_THREADS`），单活动槽自动回退行级 OpenMP。
+  - **pybind11 绑定、4D DLPack 与测试/Benchmark**：扩展 `dlpack_bridge.hpp` 至 4 维统一支持 `FieldView` 与 `BatchedFieldView`；新增 `src/bindings/batched_bridge.hpp` 并在 `aero_rl/__init__.py` 公开导出 `IBatchedSolver` 与 `create_batched_solver`；新增 `tests/cpp/test_batched_solver.cpp`（含异构 4 掩码/4 射流/全边界/LES/海绵单实例对齐、CPU-CUDA 对齐、单槽发散位级隔离、掩码快照恢复、奇偶 `step_masked` 与多块 L2 分块校验）、`tests/python/test_batched_solver.py`（含自定义流批量 DLPack `(B, 3, ny, nx)` `Conv2d`、GPU 批量探针索引与 `del solver` 显存安全）与 `examples/benchmark_batched.py`。
+- **当前代码与测试状态：** `build/` CTest（10/10）、`build-cuda/` CTest（12/12）、`ruff check python/ tests/ examples/` 与 `pytest tests/python/`（141/141）全部零告警全绿。
 
 ## 3. Next Up
 
-1. **v0.4b（规划）**：基于 2D/3D DLPack `flow_gpu_tensor()` 的 GPU-native CNN/MLP PPO 策略训练、高雷诺数 LES 湍流闭环主动流控基准与多环境并行批量求解。
+1. **v0.4c（规划）**：基于 `IBatchedSolver` + 批量 DLPack `(B, 3, ny, nx)` 构建全显存 GPU-Native 向量化 CFD-RL 环境（批量 AFC 与批量翼型/尾迹探索）及单卡高吞吐端到端深 RL 训练。
 
 ## 4. Open Questions / Blockers
 

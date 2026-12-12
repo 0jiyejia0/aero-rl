@@ -156,4 +156,210 @@ __device__ inline void collide_scalars_2d(
     }
 }
 
+// Compile-time specialized 2D pull for direction kDir: folds lattice offsets/weights/reflections
+// and eliminates integer modulo and irrelevant outer-boundary branches from the hot loop.
+template <BoundaryCondition kBC, bool kMovingWall, int kDir>
+__device__ inline Scalar pull_dir_2d(
+    const Scalar* __restrict__ f_curr,
+    const std::uint8_t* __restrict__ mask,
+    const Scalar* __restrict__ wall_ux,
+    const Scalar* __restrict__ wall_uy,
+    Scalar rho0,
+    int nx,
+    int ny,
+    std::size_t n,
+    int x,
+    int y,
+    std::size_t dst) {
+    constexpr int cx = kCx[kDir];
+    constexpr int cy = kCy[kDir];
+    constexpr int opp = kOpp[kDir];
+
+    int sx = x - cx;
+    int sy = y - cy;
+
+    if constexpr (kBC == BoundaryCondition::Periodic) {
+        if constexpr (cx == 1) {
+            if (sx < 0) sx = nx - 1;
+        } else if constexpr (cx == -1) {
+            if (sx >= nx) sx = 0;
+        }
+        if constexpr (cy == 1) {
+            if (sy < 0) sy = ny - 1;
+        } else if constexpr (cy == -1) {
+            if (sy >= ny) sy = 0;
+        }
+    } else if constexpr (kBC == BoundaryCondition::ClosedBox) {
+        const bool oob_x = (cx == 1 && sx < 0) || (cx == -1 && sx >= nx);
+        const bool oob_y = (cy == 1 && sy < 0) || (cy == -1 && sy >= ny);
+        if (oob_x || oob_y) {
+            return f_curr[static_cast<std::size_t>(opp) * n + dst];
+        }
+    } else {
+        // Channel modes: caller skips out-of-bounds x pulls and reconstructs them via Zou-He.
+        if constexpr (cy != 0) {
+            const bool oob_y = (cy == 1) ? (sy < 0) : (sy >= ny);
+            if (oob_y) {
+                if constexpr (kBC == BoundaryCondition::ChannelNoSlip) {
+                    return f_curr[static_cast<std::size_t>(opp) * n + dst];
+                } else {
+                    const std::size_t slip_src =
+                        static_cast<std::size_t>(y) * static_cast<std::size_t>(nx) +
+                        static_cast<std::size_t>(sx);
+                    return (mask[slip_src] != 0)
+                               ? f_curr[static_cast<std::size_t>(opp) * n + dst]
+                               : f_curr[static_cast<std::size_t>(kFlipY[kDir]) * n + slip_src];
+                }
+            }
+        }
+    }
+
+    const std::size_t src =
+        static_cast<std::size_t>(sy) * static_cast<std::size_t>(nx) +
+        static_cast<std::size_t>(sx);
+    if (mask[src] != 0) {
+        Scalar f_val = f_curr[static_cast<std::size_t>(opp) * n + dst];
+        if constexpr (kMovingWall) {
+            // Ladd (1994) moving-wall correction using fixed rho0 (exact ZNMF for symmetric jets).
+            Scalar cu_w = 0.0f;
+            if constexpr (cx != 0) {
+                cu_w += static_cast<Scalar>(cx) * wall_ux[src];
+            }
+            if constexpr (cy != 0) {
+                cu_w += static_cast<Scalar>(cy) * wall_uy[src];
+            }
+            f_val += (6.0f * kW[kDir]) * rho0 * cu_w;
+        }
+        return f_val;
+    }
+    return f_curr[static_cast<std::size_t>(kDir) * n + src];
+}
+
+// Inline Zou-He velocity inlet (x = 0: ux = u_inlet, uy = 0) in registers.
+__device__ inline void apply_west_inlet_2d(
+    Scalar f0, Scalar& f1, Scalar f2, Scalar f3, Scalar f4,
+    Scalar& f5, Scalar f6, Scalar f7, Scalar& f8, Scalar u_inlet) {
+    const Scalar rho_w = (f0 + f2 + f4 + 2.0f * (f3 + f6 + f7)) / (1.0f - u_inlet);
+    const Scalar rho_u = rho_w * u_inlet;
+    const Scalar half_diff = 0.5f * (f2 - f4);
+    f1 = f3 + (2.0f / 3.0f) * rho_u;
+    f5 = f7 - half_diff + (1.0f / 6.0f) * rho_u;
+    f8 = f6 + half_diff + (1.0f / 6.0f) * rho_u;
+}
+
+// Inline Zou-He constant-pressure outlet (x = nx - 1: rho = rho0, uy = 0) in registers.
+__device__ inline void apply_east_outlet_2d(
+    Scalar f0, Scalar f1, Scalar f2, Scalar& f3, Scalar f4,
+    Scalar f5, Scalar& f6, Scalar& f7, Scalar f8, Scalar rho0) {
+    const Scalar ux_out = -1.0f + (f0 + f2 + f4 + 2.0f * (f1 + f5 + f8)) / rho0;
+    const Scalar rho_u = rho0 * ux_out;
+    const Scalar half_diff = 0.5f * (f2 - f4);
+    f3 = f1 - (2.0f / 3.0f) * rho_u;
+    f7 = f5 + half_diff - (1.0f / 6.0f) * rho_u;
+    f6 = f8 - half_diff - (1.0f / 6.0f) * rho_u;
+}
+
+template <BoundaryCondition kBC, bool kMovingWall>
+__device__ inline void pull_and_bc_2d(
+    const Scalar* __restrict__ f_curr,
+    const std::uint8_t* __restrict__ mask,
+    const Scalar* __restrict__ wall_ux,
+    const Scalar* __restrict__ wall_uy,
+    Scalar rho0,
+    Scalar u_inlet,
+    int nx,
+    int ny,
+    std::size_t n,
+    int x,
+    int y,
+    std::size_t idx,
+    Scalar& f0, Scalar& f1, Scalar& f2, Scalar& f3, Scalar& f4,
+    Scalar& f5, Scalar& f6, Scalar& f7, Scalar& f8) {
+    f0 = f_curr[idx];
+    f2 = pull_dir_2d<kBC, kMovingWall, 2>(f_curr, mask, wall_ux, wall_uy, rho0, nx, ny, n, x, y, idx);
+    f4 = pull_dir_2d<kBC, kMovingWall, 4>(f_curr, mask, wall_ux, wall_uy, rho0, nx, ny, n, x, y, idx);
+
+    constexpr bool kIsChannel =
+        (kBC == BoundaryCondition::ChannelFreeSlip || kBC == BoundaryCondition::ChannelNoSlip);
+    if constexpr (kIsChannel) {
+        if (x > 0) {
+            f1 = pull_dir_2d<kBC, kMovingWall, 1>(f_curr, mask, wall_ux, wall_uy, rho0, nx, ny, n, x, y, idx);
+            f5 = pull_dir_2d<kBC, kMovingWall, 5>(f_curr, mask, wall_ux, wall_uy, rho0, nx, ny, n, x, y, idx);
+            f8 = pull_dir_2d<kBC, kMovingWall, 8>(f_curr, mask, wall_ux, wall_uy, rho0, nx, ny, n, x, y, idx);
+        }
+        if (x < nx - 1) {
+            f3 = pull_dir_2d<kBC, kMovingWall, 3>(f_curr, mask, wall_ux, wall_uy, rho0, nx, ny, n, x, y, idx);
+            f6 = pull_dir_2d<kBC, kMovingWall, 6>(f_curr, mask, wall_ux, wall_uy, rho0, nx, ny, n, x, y, idx);
+            f7 = pull_dir_2d<kBC, kMovingWall, 7>(f_curr, mask, wall_ux, wall_uy, rho0, nx, ny, n, x, y, idx);
+        }
+        if (x == 0) {
+            apply_west_inlet_2d(f0, f1, f2, f3, f4, f5, f6, f7, f8, u_inlet);
+        } else if (x == nx - 1) {
+            apply_east_outlet_2d(f0, f1, f2, f3, f4, f5, f6, f7, f8, rho0);
+        }
+    } else {
+        f1 = pull_dir_2d<kBC, kMovingWall, 1>(f_curr, mask, wall_ux, wall_uy, rho0, nx, ny, n, x, y, idx);
+        f3 = pull_dir_2d<kBC, kMovingWall, 3>(f_curr, mask, wall_ux, wall_uy, rho0, nx, ny, n, x, y, idx);
+        f5 = pull_dir_2d<kBC, kMovingWall, 5>(f_curr, mask, wall_ux, wall_uy, rho0, nx, ny, n, x, y, idx);
+        f6 = pull_dir_2d<kBC, kMovingWall, 6>(f_curr, mask, wall_ux, wall_uy, rho0, nx, ny, n, x, y, idx);
+        f7 = pull_dir_2d<kBC, kMovingWall, 7>(f_curr, mask, wall_ux, wall_uy, rho0, nx, ny, n, x, y, idx);
+        f8 = pull_dir_2d<kBC, kMovingWall, 8>(f_curr, mask, wall_ux, wall_uy, rho0, nx, ny, n, x, y, idx);
+    }
+}
+
+// Half-way bounce-back momentum transfer from fluid to solid (+ optional Ladd moving-wall term):
+//   From pre-collision  f(t+1): dF = c_k * (2 * f_opp(xf, t+1) + 6 * w_k * rho0 * (c_k . u_w(xs)))
+//   From post-collision f*(t):  dF = c_k * (2 * f_k*(xf, t)    - 6 * w_k * rho0 * (c_k . u_w(xs)))
+template <bool kMovingWall, bool kFromPostCollision>
+__device__ inline void cell_obstacle_force(
+    const Scalar* __restrict__ f_curr,
+    const std::uint8_t* __restrict__ mask,
+    const Scalar* __restrict__ wall_ux,
+    const Scalar* __restrict__ wall_uy,
+    std::size_t nx,
+    std::size_t ny,
+    std::size_t idx,
+    bool periodic,
+    Scalar rho0,
+    double& fx_out,
+    double& fy_out) {
+    const std::size_t n = nx * ny;
+    const auto nx_s = static_cast<std::ptrdiff_t>(nx);
+    const auto ny_s = static_cast<std::ptrdiff_t>(ny);
+    const auto x = static_cast<std::ptrdiff_t>(idx % nx);
+    const auto y = static_cast<std::ptrdiff_t>(idx / nx);
+    const double rho0_d = static_cast<double>(rho0);
+
+    for (int i = 1; i < kQ; ++i) {
+        std::ptrdiff_t nb_x = x + kCx[i];
+        std::ptrdiff_t nb_y = y + kCy[i];
+        if (periodic) {
+            nb_x = (nb_x + nx_s) % nx_s;
+            nb_y = (nb_y + ny_s) % ny_s;
+        } else if (nb_x < 0 || nb_x >= nx_s || nb_y < 0 || nb_y >= ny_s) {
+            continue;
+        }
+        const auto nb_cell = static_cast<std::size_t>(nb_y * nx_s + nb_x);
+        if (mask[nb_cell] != 0) {
+            const int pop_dir = kFromPostCollision ? i : kOpp[i];
+            const double f_val =
+                static_cast<double>(f_curr[static_cast<std::size_t>(pop_dir) * n + idx]);
+            double transfer = 2.0 * f_val;
+            if constexpr (kMovingWall) {
+                const double cu_w =
+                    static_cast<double>(kCx[i]) * static_cast<double>(wall_ux[nb_cell]) +
+                    static_cast<double>(kCy[i]) * static_cast<double>(wall_uy[nb_cell]);
+                const double ladd_term = 6.0 * static_cast<double>(kW[i]) * rho0_d * cu_w;
+                if constexpr (kFromPostCollision) {
+                    transfer -= ladd_term;
+                } else {
+                    transfer += ladd_term;
+                }
+            }
+            fx_out += static_cast<double>(kCx[i]) * transfer;
+            fy_out += static_cast<double>(kCy[i]) * transfer;
+        }
+    }
+}
+
 } // namespace aero_rl::cuda

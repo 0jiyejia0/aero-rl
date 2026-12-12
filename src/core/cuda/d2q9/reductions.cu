@@ -12,61 +12,6 @@ namespace aero_rl::cuda {
 
 namespace {
 
-// Half-way bounce-back momentum transfer from fluid to solid (+ optional Ladd moving-wall term):
-//   From pre-collision  f(t+1): dF = c_k * (2 * f_opp(xf, t+1) + 6 * w_k * rho0 * (c_k . u_w(xs)))
-//   From post-collision f*(t):  dF = c_k * (2 * f_k*(xf, t)    - 6 * w_k * rho0 * (c_k . u_w(xs)))
-template <bool kMovingWall, bool kFromPostCollision>
-__device__ void cell_obstacle_force(
-    const Scalar* __restrict__ f_curr,
-    const std::uint8_t* __restrict__ mask,
-    const Scalar* __restrict__ wall_ux,
-    const Scalar* __restrict__ wall_uy,
-    std::size_t nx,
-    std::size_t ny,
-    std::size_t idx,
-    bool periodic,
-    Scalar rho0,
-    double& fx_out,
-    double& fy_out) {
-    const std::size_t n = nx * ny;
-    const auto nx_s = static_cast<std::ptrdiff_t>(nx);
-    const auto ny_s = static_cast<std::ptrdiff_t>(ny);
-    const auto x = static_cast<std::ptrdiff_t>(idx % nx);
-    const auto y = static_cast<std::ptrdiff_t>(idx / nx);
-    const double rho0_d = static_cast<double>(rho0);
-
-    for (int i = 1; i < kQ; ++i) {
-        std::ptrdiff_t nb_x = x + kCx[i];
-        std::ptrdiff_t nb_y = y + kCy[i];
-        if (periodic) {
-            nb_x = (nb_x + nx_s) % nx_s;
-            nb_y = (nb_y + ny_s) % ny_s;
-        } else if (nb_x < 0 || nb_x >= nx_s || nb_y < 0 || nb_y >= ny_s) {
-            continue;
-        }
-        const auto nb_cell = static_cast<std::size_t>(nb_y * nx_s + nb_x);
-        if (mask[nb_cell] != 0) {
-            const int pop_dir = kFromPostCollision ? i : kOpp[i];
-            const double f_val =
-                static_cast<double>(f_curr[static_cast<std::size_t>(pop_dir) * n + idx]);
-            double transfer = 2.0 * f_val;
-            if constexpr (kMovingWall) {
-                const double cu_w =
-                    static_cast<double>(kCx[i]) * static_cast<double>(wall_ux[nb_cell]) +
-                    static_cast<double>(kCy[i]) * static_cast<double>(wall_uy[nb_cell]);
-                const double ladd_term = 6.0 * static_cast<double>(kW[i]) * rho0_d * cu_w;
-                if constexpr (kFromPostCollision) {
-                    transfer -= ladd_term;
-                } else {
-                    transfer += ladd_term;
-                }
-            }
-            fx_out += static_cast<double>(kCx[i]) * transfer;
-            fy_out += static_cast<double>(kCy[i]) * transfer;
-        }
-    }
-}
-
 template <bool kMovingWall, bool kFromPostCollision>
 __global__ void momentum_exchange_force_kernel(
     const Scalar* __restrict__ f_curr,

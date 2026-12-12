@@ -13,7 +13,7 @@ namespace aero_rl::cpu {
 template <bool kMovingWall, bool kFromPostCollision>
 inline void accumulate_row_force_2d(
     const PopArrays2D& f_buf,
-    const CpuGrid& grid,
+    const CpuGridSlice& grid,
     bool periodic,
     Scalar rho0,
     std::ptrdiff_t y,
@@ -66,11 +66,12 @@ inline void accumulate_row_force_2d(
 // Compute hydrodynamic force on solid obstacle cells (mask != 0) via the momentum-exchange method
 // (with optional Ladd moving-wall correction when has_wall_velocity is true).
 [[nodiscard]] ForceResult compute_obstacle_forces(
-    const CpuGrid& grid,
+    const CpuGridSlice& grid,
     BoundaryCondition boundary,
     Scalar rho0,
     bool has_wall_velocity,
     bool& diverged,
-    bool from_post_collision = false) noexcept;
+    bool from_post_collision = false,
+    bool use_omp = true) noexcept;
 
 } // namespace aero_rl::cpu

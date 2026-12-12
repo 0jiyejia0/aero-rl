@@ -7,9 +7,11 @@ from aero_rl._core import (
     DeviceType,
     ForceResult,
     ForceStats,
+    IBatchedSolver,
     ISolver,
     SolverConfig,
     available_backends,
+    create_batched_solver,
     create_solver,
 )
 from aero_rl.cylinder_afc_env import CylinderAFCEnv
@@ -48,6 +50,7 @@ __all__ = [
     "DeviceType",
     "ForceResult",
     "ForceStats",
+    "IBatchedSolver",
     "ISolver",
     "ProbeArray",
     "ProbeArray3D",
@@ -64,6 +67,7 @@ __all__ = [
     "compute_slice_vorticity_xy",
     "compute_slice_vorticity_yz",
     "compute_vorticity",
+    "create_batched_solver",
     "create_solver",
     "cylinder_mask",
     "cylinder_splitter_mask",

@@ -18,6 +18,7 @@ add_aero_rl_cpp_test(test_les_and_force_stats test_les_and_force_stats.cpp)
 add_aero_rl_cpp_test(test_ladd_moving_wall test_ladd_moving_wall.cpp)
 add_aero_rl_cpp_test(test_sponge_and_snapshot test_sponge_and_snapshot.cpp)
 add_aero_rl_cpp_test(test_fused_step_equivalence test_fused_step_equivalence.cpp)
+add_aero_rl_cpp_test(test_batched_solver test_batched_solver.cpp)
 
 if(ENABLE_CUDA)
     add_aero_rl_cpp_test(test_cpu_cuda_parity test_cpu_cuda_parity.cpp)

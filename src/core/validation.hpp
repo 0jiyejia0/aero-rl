@@ -186,4 +186,100 @@ inline void validate_sampling_args(
     return any_nonzero;
 }
 
+inline void validate_batch_size(std::size_t batch_size) {
+    if (batch_size == 0) {
+        throw std::invalid_argument("batch_size must be >= 1.");
+    }
+}
+
+inline void validate_env_mask(
+    const std::uint8_t* env_mask,
+    std::size_t mask_size,
+    std::size_t expected_batch_size) {
+    if (env_mask == nullptr) {
+        throw std::invalid_argument("Environment mask pointer must not be null.");
+    }
+    if (mask_size != expected_batch_size) {
+        throw std::invalid_argument("Environment mask length must equal batch_size.");
+    }
+}
+
+inline void validate_env_index(std::size_t env_id, std::size_t batch_size) {
+    if (env_id >= batch_size) {
+        throw std::out_of_range("Environment index env_id is out of bounds for batch_size.");
+    }
+}
+
+// Validate batched sparse moving-wall indices (shared across all B slots) and row-major (B, K)
+// velocity arrays against the contiguous [B][N] obstacle mask. Returns per-slot nonzero flags.
+[[nodiscard]] inline std::vector<std::uint8_t> validate_batched_wall_velocity_cells(
+    const std::uint8_t* batched_mask,
+    std::size_t batch_size,
+    std::size_t num_cells,
+    const std::size_t* shared_indices,
+    const Scalar* ux,
+    const Scalar* uy,
+    const Scalar* uz,
+    std::size_t count_per_env,
+    bool is_3d) {
+    if (is_3d) {
+        if (shared_indices == nullptr || ux == nullptr || uy == nullptr || uz == nullptr) {
+            throw std::invalid_argument(
+                "3D batched wall velocity indices, ux, uy, and uz pointers must not be null.");
+        }
+    } else if (shared_indices == nullptr || ux == nullptr || uy == nullptr) {
+        throw std::invalid_argument(
+            "Batched wall velocity shared_indices, ux, and uy pointers must not be null.");
+    }
+
+    for (std::size_t k = 0; k < count_per_env; ++k) {
+        if (shared_indices[k] >= num_cells) {
+            throw std::invalid_argument("Wall velocity cell index is out of bounds.");
+        }
+    }
+    if (count_per_env > 1) {
+        std::vector<std::size_t> sorted(shared_indices, shared_indices + count_per_env);
+        std::sort(sorted.begin(), sorted.end());
+        if (std::adjacent_find(sorted.begin(), sorted.end()) != sorted.end()) {
+            throw std::invalid_argument(
+                "Duplicate cell indices in set_wall_velocity_cells_batched.");
+        }
+    }
+
+    std::vector<std::uint8_t> env_nonzero(batch_size, std::uint8_t{0});
+    for (std::size_t b = 0; b < batch_size; ++b) {
+        const std::uint8_t* mask_b = batched_mask + b * num_cells;
+        const std::size_t row = b * count_per_env;
+        for (std::size_t k = 0; k < count_per_env; ++k) {
+            const std::size_t idx = shared_indices[k];
+            if (mask_b[idx] == 0) {
+                throw std::invalid_argument(
+                    "Wall velocity cell index must refer to a solid obstacle cell "
+                    "(mask != 0) in every environment slot.");
+            }
+            const Scalar vx = ux[row + k];
+            const Scalar vy = uy[row + k];
+            if (!std::isfinite(vx) || !std::isfinite(vy)) {
+                throw std::invalid_argument("Wall velocity components must be finite.");
+            }
+            Scalar vz = Scalar{0};
+            if (is_3d) {
+                vz = uz[row + k];
+                if (!std::isfinite(vz)) {
+                    throw std::invalid_argument("Wall velocity components must be finite.");
+                }
+            } else if (uz != nullptr && (!std::isfinite(uz[row + k]) || uz[row + k] != Scalar{0})) {
+                throw std::invalid_argument("2D solver requires uz to be null or all zeros.");
+            }
+            if (vx * vx + vy * vy + vz * vz >= kMaxWallSpeedSq) {
+                throw std::invalid_argument("Wall velocity magnitude must satisfy |u_w| < 0.5.");
+            }
+            if (vx != Scalar{0} || vy != Scalar{0} || vz != Scalar{0}) {
+                env_nonzero[b] = 1;
+            }
+        }
+    }
+    return env_nonzero;
+}
+
 } // namespace aero_rl::detail

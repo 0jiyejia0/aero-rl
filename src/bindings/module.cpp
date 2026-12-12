@@ -8,9 +8,11 @@
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 
-// STRICT ARCHITECTURE BOUNDARY: bindings depend ONLY on solver_interface.hpp.
+// STRICT ARCHITECTURE BOUNDARY: bindings depend ONLY on public solver interfaces.
+#include "bindings/batched_bridge.hpp"
 #include "bindings/dlpack_bridge.hpp"
 #include "bindings/wall_velocity_bridge.hpp"
+#include "core/batched_solver_interface.hpp"
 #include "core/solver_interface.hpp"
 
 namespace py = pybind11;
@@ -325,5 +327,7 @@ PYBIND11_MODULE(_core, m) {
     bind_structs(m);
     bind_device_field_view(m);
     bind_solver(m);
+    aero_rl::bindings::bind_batched_solver(m);
     bind_factory(m);
+    aero_rl::bindings::bind_batched_factory(m);
 }

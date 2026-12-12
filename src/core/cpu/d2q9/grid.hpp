@@ -32,6 +32,49 @@ inline constexpr std::array<Scalar, kQ> kW = {
 
 using PopArrays2D = std::array<std::vector<Scalar>, kQ>;
 
+// Non-owning view over a single 2D environment's SoA buffers.
+// Shared identically by single-instance CpuSolver and BatchedCpuSolver (zero physics duplication).
+struct CpuGridSlice {
+    std::size_t nx = 0;
+    std::size_t ny = 0;
+    std::size_t num_cells = 0;
+
+    PopArrays2D* f_curr = nullptr;
+    PopArrays2D* f_next = nullptr;
+    Scalar* rho = nullptr;
+    Scalar* ux = nullptr;
+    Scalar* uy = nullptr;
+    std::uint8_t* mask = nullptr;
+    const std::uint8_t* row_near_solid = nullptr;
+    Scalar* wall_ux = nullptr;
+    Scalar* wall_uy = nullptr;
+
+    void swap_buffers() const noexcept { std::swap(*f_curr, *f_next); }
+};
+
+inline void compute_row_solid_flags(
+    const std::uint8_t* mask,
+    std::size_t nx,
+    std::size_t ny,
+    std::uint8_t* row_near_solid) {
+    std::vector<std::uint8_t> row_solid(ny, std::uint8_t{0});
+    for (std::size_t y = 0; y < ny; ++y) {
+        const std::size_t row = y * nx;
+        for (std::size_t x = 0; x < nx; ++x) {
+            if (mask[row + x] != 0) {
+                row_solid[y] = 1;
+                break;
+            }
+        }
+    }
+    for (std::size_t y = 0; y < ny; ++y) {
+        const std::size_t y_prev = (y == 0) ? (ny - 1) : (y - 1);
+        const std::size_t y_next = (y + 1 == ny) ? 0 : (y + 1);
+        row_near_solid[y] = static_cast<std::uint8_t>(
+            row_solid[y] | row_solid[y_prev] | row_solid[y_next]);
+    }
+}
+
 // Structure-of-Arrays (SoA) double-buffered 2D grid.
 // Row-major indexing (y * nx + x) aligns directly with NumPy (ny, nx) views and SIMD loops.
 struct CpuGrid {
@@ -73,23 +116,8 @@ struct CpuGrid {
     }
 
     void update_row_solid_flags() {
-        std::vector<std::uint8_t> row_solid(ny, std::uint8_t{0});
-        for (std::size_t y = 0; y < ny; ++y) {
-            const std::size_t row = y * nx;
-            for (std::size_t x = 0; x < nx; ++x) {
-                if (mask[row + x] != 0) {
-                    row_solid[y] = 1;
-                    break;
-                }
-            }
-        }
         row_near_solid.assign(ny, std::uint8_t{0});
-        for (std::size_t y = 0; y < ny; ++y) {
-            const std::size_t y_prev = (y == 0) ? (ny - 1) : (y - 1);
-            const std::size_t y_next = (y + 1 == ny) ? 0 : (y + 1);
-            row_near_solid[y] = static_cast<std::uint8_t>(
-                row_solid[y] | row_solid[y_prev] | row_solid[y_next]);
-        }
+        compute_row_solid_flags(mask.data(), nx, ny, row_near_solid.data());
     }
 
     void ensure_wall_velocities_allocated() {
@@ -97,6 +125,23 @@ struct CpuGrid {
             wall_ux.assign(num_cells, Scalar{0});
             wall_uy.assign(num_cells, Scalar{0});
         }
+    }
+
+    [[nodiscard]] CpuGridSlice slice() noexcept {
+        return CpuGridSlice{
+            nx,
+            ny,
+            num_cells,
+            &f_curr,
+            &f_next,
+            rho.data(),
+            ux.data(),
+            uy.data(),
+            mask.data(),
+            row_near_solid.data(),
+            wall_ux.empty() ? nullptr : wall_ux.data(),
+            wall_uy.empty() ? nullptr : wall_uy.data(),
+        };
     }
 
     [[nodiscard]] std::size_t idx(std::size_t x, std::size_t y) const noexcept {
@@ -122,7 +167,7 @@ struct CpuSnapshot {
 
 // Maxwell-Boltzmann 2nd-order D2Q9 equilibrium distribution for a single cell.
 inline void set_cell_equilibrium(
-    CpuGrid& grid,
+    CpuGridSlice grid,
     std::size_t cell_idx,
     Scalar rho_val,
     Scalar ux_val,
@@ -132,12 +177,21 @@ inline void set_cell_equilibrium(
     for (int i = 0; i < kQ; ++i) {
         const Scalar cu =
             static_cast<Scalar>(kCx[i]) * ux_val + static_cast<Scalar>(kCy[i]) * uy_val;
-        grid.f_curr[i][cell_idx] =
+        (*grid.f_curr)[i][cell_idx] =
             kW[i] * rho_val * (base + Scalar{3} * cu + Scalar{4.5f} * cu * cu);
     }
     grid.rho[cell_idx] = rho_val;
     grid.ux[cell_idx] = ux_val;
     grid.uy[cell_idx] = uy_val;
+}
+
+inline void set_cell_equilibrium(
+    CpuGrid& grid,
+    std::size_t cell_idx,
+    Scalar rho_val,
+    Scalar ux_val,
+    Scalar uy_val) noexcept {
+    set_cell_equilibrium(grid.slice(), cell_idx, rho_val, ux_val, uy_val);
 }
 
 } // namespace aero_rl::cpu

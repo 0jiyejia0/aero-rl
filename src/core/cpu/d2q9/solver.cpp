@@ -158,7 +158,7 @@ void CpuSolver::step(std::size_t n_steps) {
         return;
     }
     run_fused_steps_2d(
-        grid_, collision_mode_, config_.boundary, has_wall_velocity_,
+        grid_.slice(), collision_mode_, config_.boundary, has_wall_velocity_,
         config_.rho0, config_.u_inlet, collide_params_, n_steps, step_count_, diverged_);
 }
 
@@ -179,7 +179,7 @@ ForceResult CpuSolver::compute_forces() {
         return ForceResult{0.0, 0.0};
     }
     return compute_obstacle_forces(
-        grid_, config_.boundary, config_.rho0, has_wall_velocity_, diverged_,
+        grid_.slice(), config_.boundary, config_.rho0, has_wall_velocity_, diverged_,
         /*from_post_collision=*/false);
 }
 
@@ -192,7 +192,7 @@ ForceStats CpuSolver::step_and_sample_forces(
         return ForceStats{0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, true};
     }
     return run_fused_step_and_sample_2d(
-        grid_, collision_mode_, config_.boundary, has_wall_velocity_,
+        grid_.slice(), collision_mode_, config_.boundary, has_wall_velocity_,
         config_.rho0, config_.u_inlet, collide_params_,
         total_steps, sample_window, sample_stride, step_count_, diverged_);
 }

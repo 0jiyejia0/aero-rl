@@ -1,6 +1,6 @@
 # aero-rl
 
-> **Status:** **v0.4a Complete (Single-Instance HPC Fusion)** — Full **2D & 3D × Passive Shape / Active Flow Control** 5-environment suite (`Sphere3DAFCEnv`, `CylinderAFCEnv`, `Wing3DOptEnv`, `WakeControlEnv`, `AirfoilOptEnv`) powered by pure C++23 / optional CUDA single-pass fused D2Q9 & D3Q19 LBM (**13,843 MLUPS** 2D / **5,810 MLUPS** 3D on RTX 4070 Ti SUPER; up to **523 MLUPS** 2D / **163 MLUPS** 3D on CPU OpenMP) with zero-spill register-only Smagorinsky LES, symmetric 2D/3D Ladd synthetic jets, quadratic sponge outlet, fused post-collision Welford force aggregation, sub-millisecond VRAM D2D state snapshots, zero-copy NumPy & 2D/3D DLPack GPU Tensor bindings, multi-algorithm deep RL benchmarks (PPO / SAC / TD3), and ParaView-style PyVista 3D renders.
+> **Status:** **v0.4b Complete (Single-GPU Multi-Environment Batched Engine)** — Full **2D & 3D × Passive Shape / Active Flow Control** 5-environment suite (`Sphere3DAFCEnv`, `CylinderAFCEnv`, `Wing3DOptEnv`, `WakeControlEnv`, `AirfoilOptEnv`) powered by pure C++23 / optional CUDA single-pass fused D2Q9 & D3Q19 LBM (**13,843 MLUPS** 2D / **5,810 MLUPS** 3D single-instance; **17,292 MLUPS** / **1.69M env steps/s** 2D batched via `IBatchedSolver` on RTX 4070 Ti SUPER; up to **845 MLUPS** batched / **523 MLUPS** single-instance on CPU OpenMP) with L2-aware batch chunking, zero-spill register-only Smagorinsky LES, symmetric 2D/3D Ladd synthetic jets, quadratic sponge outlet, fused post-collision Welford force aggregation, selective masked VRAM D2D state snapshots (**0.12–0.18 ms**), zero-copy NumPy & batched `(B, 3, ny, nx)` / 2D / 3D DLPack GPU Tensor bindings (**22.5×** faster at `B=64`), multi-algorithm deep RL benchmarks (PPO / SAC / TD3), and ParaView-style PyVista 3D renders.
 
 A lightweight **C++23 / Python Computational Fluid Dynamics (CFD) environment for Reinforcement Learning**, built on the Lattice Boltzmann Method (LBM) and exposed as a standard [Gymnasium](https://gymnasium.farama.org/) interface.
 
@@ -168,6 +168,42 @@ obs_3d_gpu = torch.stack([
 ], dim=0)
 ```
 
+### Multi-Environment Batched Scaling Benchmark (`examples/benchmark_batched.py`)
+
+Measured with `create_batched_solver("cuda" | "cpu", config, batch_size=B)` on the same Intel i7-14700KF + RTX 4070 Ti SUPER (`sm_89`, 48 MB L2, 0-byte local spill across all 48 batched kernels, L2-aware batch chunking for multi-step loops):
+
+| Workload (`nx × ny`) | Backend | Single `ISolver` (MLUPS) | `B = 4` (MLUPS) | `B = 16` (MLUPS) | `B = 32` (MLUPS) | `B = 64` (MLUPS) | Peak Aggregate Env Steps/s |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Airfoil TRT `step()` (`160 × 64`) | **CUDA** | 1,190.5 | 4,174.9 | 12,914.1 | **17,292.2** (14.5×) | 14,294.4 (12.0×) | **1,688,694** |
+| Airfoil TRT `step()` (`160 × 64`) | CPU OpenMP | 251.1 | 322.8 | 738.6 | 780.0 (3.1×) | **781.5** (3.1×) | **76,319** |
+| Cylinder AFC LES+Sponge+Jet `step()` (`320 × 128`) | **CUDA** | 3,421.9 | 11,708.1 | **12,744.2** (3.7×) | 10,575.9 (3.1×) | 10,250.7 (3.0×) | **311,138** |
+| Cylinder AFC LES+Sponge+Jet `step()` (`320 × 128`) | CPU OpenMP | 320.5 | 193.8 | **470.9** (1.5×) | 458.8 (1.4×) | 443.8 (1.4×) | **11,498** |
+| Cylinder AFC `step_and_sample_forces(100, 100, 5)` (`320 × 128`) | **CUDA** | 4,732.3 | **11,156.1** (2.4×) | 7,997.4 (1.7×) | 8,199.7 (1.7×) | 7,802.5 (1.7×) | **272,365** |
+| Cylinder AFC `step_and_sample_forces(100, 100, 5)` (`320 × 128`) | CPU OpenMP | 301.8 | 189.5 | 441.7 (1.5×) | **448.4** (1.5×) | 441.0 (1.5×) | **10,946** |
+
+Selective 1× shared VRAM snapshot restore and batched `(B, 3, ny, nx)` DLPack GPU Tensor export on `320 × 128` (`iters=50`, RTX 4070 Ti SUPER):
+
+| Batch `B` | Payload (MB) | `restore_snapshot_masked` 10% (ms) | `restore_snapshot_masked` 100% (ms) | Pinned Host -> GPU (ms) | Batched DLPack (ms) | DLPack Speedup |
+|---:|---:|---:|---:|---:|---:|---:|
+| `16` | 7.50 | 0.115 | 0.220 | 2.274 | **0.170** | **13.4×** |
+| `32` | 15.00 | 0.171 | 0.351 | 4.389 | **0.253** | **17.4×** |
+| `64` | 30.00 | 0.177 | 0.718 | 8.334 | **0.370** | **22.5×** |
+
+```python
+import torch
+from aero_rl import SolverConfig, create_batched_solver
+
+# Advance B=32 independent 2D flow fields on one GPU with per-slot divergence isolation
+batched = create_batched_solver("cuda", SolverConfig(nx=320, ny=128, smagorinsky_cs=0.14), batch_size=32)
+batched.step(100)
+# Direct (B, 3, ny, nx) CUDA tensor via batched DLPack (zero PCIe copy)
+obs_gpu = torch.stack([
+    torch.from_dlpack(batched.density_device()),
+    torch.from_dlpack(batched.velocity_x_device()),
+    torch.from_dlpack(batched.velocity_y_device()),
+], dim=1)
+```
+
 ## Highlights
 
 - **Zero-Dependency C++23 2D & 3D LBM Core (`src/core/`):** Pure C++23 D2Q9 (`nz == 1`) and standalone D3Q19 (`nz >= 4`, zero dimension templates per ADR-006) solvers using SoA memory layout, pre-allocated double buffering (zero heap allocations in `step()`), unified TRT/BGK collision, register-only Smagorinsky LES (`smagorinsky_cs`), quadratic east sponge outlet (`sponge_width`, `sponge_strength`), sparse Ladd moving-wall / synthetic-jet BCs with momentum-exchange reaction force, Zou-He / Hecht-Harting inlet/outlet, device-side Welford `step_and_sample_forces()`, and lazy single-slot VRAM D2D state snapshots (`save_snapshot` / `restore_snapshot`).
@@ -183,18 +219,20 @@ aero-rl/
 ├── src/
 │   ├── core/                     # Pure C++23 LBM core (zero Python / 3rd-party deps)
 │   │   ├── solver_interface.hpp  # ISolver, FieldView, available_backends(), create_solver()
+│   │   ├── batched_solver_interface.hpp # IBatchedSolver, BatchedFieldView, create_batched_solver()
 │   │   ├── validation.hpp        # Shared internal config, relaxation & moving-wall validation
-│   │   ├── factory.cpp           # Backend & dimension dispatch ("cpu"/"cuda", 2D nz=1 / 3D nz>=4)
+│   │   ├── factory.cpp           # Backend & dimension dispatch ("cpu"/"cuda", single & batched)
 │   │   ├── cpu/                  # Default CPU backends + adaptive OpenMP thread helper
-│   │   │   ├── d2q9/             # CPU 2D D2Q9 (persistent OpenMP single-pass fused step, forces)
+│   │   │   ├── d2q9/             # CPU 2D D2Q9 (single + batched solver sharing CpuGridSlice & fused step)
 │   │   │   └── d3q19/            # CPU 3D D3Q19 (persistent OpenMP single-pass fused step, forces)
 │   │   └── cuda/                 # Optional CUDA backends (-DENABLE_CUDA=ON) + shared cuda_utils.hpp
-│   │       ├── d2q9/             # CUDA 2D D2Q9 (SoA buffers, single-pass fused_step, reductions)
+│   │       ├── d2q9/             # CUDA 2D D2Q9 (shared device_ops.cuh, single + L2-chunked batched kernels)
 │   │       └── d3q19/            # CUDA 3D D3Q19 (SoA buffers, zero-spill 3D fused_step, reductions)
 │   └── bindings/
-│       ├── dlpack_bridge.hpp     # Zero-external-dep DLPack C ABI & DeviceFieldView (zero CUDA headers)
+│       ├── dlpack_bridge.hpp     # Zero-external-dep 2D/3D/batched DLPack C ABI & DeviceFieldView
 │       ├── wall_velocity_bridge.hpp # Sparse 1D index / (K,2)/(K,3) moving-wall validation bridge
-│       └── module.cpp            # Thin pybind11 zero-copy layer (depends ONLY on solver_interface.hpp)
+│       ├── batched_bridge.hpp    # IBatchedSolver bindings, masked ops & zero-copy (B, ny, nx) views
+│       └── module.cpp            # Thin pybind11 zero-copy layer (depends ONLY on public solver interfaces)
 ├── python/aero_rl/               # 5 2D/3D envs (Sphere3DAFCEnv, CylinderAFCEnv, Wing3DOptEnv, WakeControlEnv, AirfoilOptEnv), 2D/3D probes, geometry & render
 ├── examples/                     # 3D sphere AFC + PyVista, 2D AFC CEM/PPO/SAC/TD3 benchmarks, 3D wing, 2D wake/airfoil, MLUPS benchmarks
 ├── tests/                        # CTest (physics/conservation/CPU-CUDA parity) & Pytest (bindings, envs)
@@ -234,9 +272,10 @@ python examples/train_ppo.py --device auto --n-envs 4 --total-timesteps 2048 --o
 pip install "pyvista>=0.44"   # or: pip install -e ".[viz3d]"
 python examples/render_wing3d_showcase.py --backend auto --out docs/assets/wing3d_showcase_3d.gif
 
-# 4. Run 2D & 3D CPU vs. CUDA throughput (MLUPS) and DLPack export latency benchmarks
+# 4. Run 2D/3D single-instance and multi-environment batched scaling benchmarks
 python examples/benchmark_backends.py
 python examples/benchmark_backends.py --dim 3
+python examples/benchmark_batched.py
 
 # 5. C++ standalone builds & physics unit tests (CPU-only and optional CUDA isolated)
 cmake -B build -DENABLE_CUDA=OFF
@@ -267,6 +306,7 @@ ruff check python/ tests/ examples/ && pytest tests/python/
 - [x] **v0.3d (`v0.3.0` Release) — Deep RL Multi-Algo Benchmark & High-$Re$ LES AFC Showcase:** Unified SB3 `ppo`/`sac`/`td3` trainer (`examples/train_afc.py`) and 3-algo × 3-seed benchmark suite (`examples/benchmark_afc.py`, `Re=100`: PPO `Cd -10.15%`, SAC return `+10.49` / `|a|=0.151`, TD3 `Cl_rms -58.03%`), plus end-to-end `Re=800` Smagorinsky LES (`Cs=0.14`) SAC turbulent AFC (`Cd -25.03%`, `Cl_rms -17.25%`, zero divergence) and publication-ready visuals (`afc_benchmark_summary.png`, `cylinder_afc_les.gif`)
 - [x] **v0.3.1 — 3D Active Flow Control (`Sphere3DAFCEnv`, `ProbeArray3D`) & PyVista 3D Hairpin-Vortex Showcase:** Zero C++/CUDA algorithm edits; 4-fold `y/z` symmetric `ProbeArray3D` / `sphere_wake_probes`, 4-nozzle discrete 3D ZNMF spherical-cap jets (`_afc_utils_3d.py`), `Sphere3DAFCEnv` (`144×64×64`, `Re=500`, `Cs=0.18`, `0.31 ms` 3D VRAM snapshot resets, `probes`/`slices` obs + 3D DLPack `flow_gpu_tensor()`), 11-param 90°-equivariant CEM demo (`|C_perp| -41.1%–-50.7%`, `C_perp_rms -49.1%–-62.6%` across 3 phases), and ParaView-style PyVista Q-criterion 3D comparison GIF (`sphere3d_afc_3d.gif`), completing the full 2D/3D × Passive/Active 5-environment matrix
 - [x] **v0.4a — Single-Instance HPC Fusion (2D/3D CUDA + CPU OpenMP):** Zero public API/Python/binding edits; Prologue + single-pass fused `Pull-BC-Macro-Collide` + Epilogue with inline Zou-He/Hecht-Harting, zero intermediate macro writes, explicit-scalar 0-byte-spill 3D CUDA kernels (36–48 regs 2D / 48–78 regs 3D), fused post-collision `step_and_sample_forces()`, persistent 1-barrier CPU OpenMP teams with pure-fluid SIMD interior sweeps & SMT-aware adaptive thread caps, plus shared `src/core/validation.hpp` — boosting RTX 4070 Ti SUPER to **13,843 MLUPS** (2D, `4.1×`) / **5,810 MLUPS** (3D, `4.2×`) and CPU OpenMP up to **523 MLUPS** (2D, `19.9×`) / **163 MLUPS** (3D, `11.2×`)
+- [x] **v0.4b — Single-GPU Multi-Environment Batched Parallel Engine (`IBatchedSolver`):** Added pure C++23 `batched_solver_interface.hpp`, 2D `BatchedCudaSolver` (`[B][Q][N]` / `[B][N]` layout, shared `device_ops.cuh`, 0-byte-spill batched kernels, L2-aware batch chunking, per-slot divergence isolation, batched device-side Welford force stats, and 1× shared VRAM snapshot with parallel `restore_snapshot_masked`), 2D `BatchedCpuSolver` (zero-copy contiguous `[B][N]` views + outer batch-level OpenMP sharing `CpuGridSlice`), and 4D-capable batched DLPack `(B, ny, nx)` export — reaching **17,292 MLUPS** (`1.69M env steps/s` on `160×64`), **12,744 MLUPS** on `320×128` LES+sponge+jet AFC, **0.12–0.18 ms** selective VRAM snapshot restores, and **22.5×** faster batched DLPack export at `B = 64`
 
 ## Documentation
 
