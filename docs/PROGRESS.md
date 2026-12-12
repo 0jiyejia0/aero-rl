@@ -4,8 +4,8 @@
 
 ## 1. Current Phase
 
-- **阶段：** **v0.3.1 完成（2D/3D × 被动外形/主动流控五大环境全矩阵就绪）**——零改动 C++/CUDA 物理核心与绑定层，新增 3D 四重镜像探针 `ProbeArray3D`、四嘴离散 3D ZNMF 球冠合成射流、`Sphere3DAFCEnv`、11 维旋转等变 3D 发卡涡闭环控涡 Demo 与 PyVista Q-criterion 3D 对比动图，版本号同步至 `0.3.1`。
-- **当前目标：** 下一里程碑 `v0.4`（基于 2D/3D DLPack `flow_gpu_tensor()` 的 GPU-native CNN 策略训练与多环境并行批量求解）。
+- **阶段：** **v0.4a 完成（单实例 HPC 极限加速：2D/3D CUDA 单 Pass 核融合 + CPU OpenMP 持久化融合与带宽修复 + 公共参数校验抽离）**——严格零改动 `solver_interface.hpp`、`src/bindings/` 与 `python/aero_rl/`，全部物理精度与 pre-collision 状态契约 100% 保持不变；RTX 4070 Ti SUPER 吞吐跃升至 **13,843 MLUPS**（2D `1024×512`，4.1×）/ **5,810 MLUPS**（3D `64×32×32`，4.2×），2D/3D AFC（LES+海绵+动壁面）分别提速 **3.22×**（6,082 MLUPS）与 **2.44×**（2,226 MLUPS），CPU OpenMP 消除中小网格负加速并飙升至最高 **523 MLUPS**（2D，19.9×）/ **163 MLUPS**（3D，11.2×）。
+- **当前目标：** 下一里程碑 `v0.4b`（基于 2D/3D DLPack `flow_gpu_tensor()` 的 GPU-native CNN 策略训练与多环境并行批量求解）。
 
 ## 2. Completed
 
@@ -67,11 +67,17 @@
   - **3D 圆球闭环主动流控环境（`python/aero_rl/sphere3d_afc_env.py`）**：默认 `144×64×64, D=16, u=0.08, Re=500, TRT, smagorinsky_cs=0.18, sponge=(24, 0.5)`（实测 `cs=0/0.14` 于 384 步发散，`cs=0.18` 以 ~905 MLUPS 稳定跑通并留足 5D 尾迹）、2D 连续动作 `(a_y, a_z)` 步内平滑斜坡、0.31 ms 3D VRAM 快照热启与同 seed 位级可复现相位重置、`obs_mode="probes"|"slices"` 双轨观测、3D DLPack `flow_gpu_tensor(device_id=None)` 与 `render_3d` 三视图渲染；公开导出 `ProbeArray3D`、`sphere_wake_probes`、`Sphere3DAFCEnv`。
   - **3D 发卡涡闭环控涡 Demo 与 PyVista 对比动图（`examples/demo_sphere3d_afc.py` + `_sphere3d_viz.py`）**：零 PyTorch，11 维 90° 旋转等变零偏置探针反馈策略（正交 `y/z` 轴共享权重）在 RTX 4070 Ti SUPER CUDA 上经 10 轮 CEM 优化（370 s）：无控 $Re=500$ LES 基准 $St=0.1031, C_d=0.8218, C_{l,\text{rms}}=0.0329, C_{s,\text{rms}}=0.0373$；闭环四嘴射流在 3 个相位（`+0 / +500 / +1000` 步）均将横向力幅值 `|C_perp|` 压低 **-41.1% ~ -50.7%**、横向力脉动 `C_perp_rms` 压低 **-49.1% ~ -62.6%**（`|a|_rms=0.247`）；固定 45° 等轴测 PyVista Q-criterion（$\omega_x$ 红蓝着色）+ 四嘴动态红/青锥体 + 同步底部遥测导出 `docs/assets/sphere3d_afc_3d.gif`（941.5 KB，零 VTK 告警，支持无 PyVista 降级 `render_3d` 切片）。
   - **测试覆盖**：新增 `tests/python/test_probes_3d.py`、`tests/python/test_sphere3d_afc_env.py` 与 `test_examples.py` 3D AFC 冒烟测试（共新增 15 项 Pytest）。
-- **当前代码与测试状态：** `build/` CTest（8/8）、`build-cuda/` CTest（10/10）、`ruff check python/ tests/ examples/` 与 `pytest tests/python/`（130/130）全部零告警全绿。
+- [x] **v0.4a（单实例 HPC 极限加速：2D/3D CUDA 单 Pass 核融合 + CPU OpenMP 融合与带宽修复 + 公共参数校验抽离）**：
+  - **严格零改动边界**：`src/core/solver_interface.hpp`、`src/bindings/` 与 `python/aero_rl/` 零改动；对外 pre-collision `f_curr` + 同步宏观场契约 100% 不变；默认 `ENABLE_CUDA=OFF` 与 `ENABLE_OPENMP=OFF` 均零告警编译。
+  - **公共校验抽离（`src/core/validation.hpp`）**：统一四后端的 `SolverConfig`、`RelaxationParams`、掩码、采样参数及稀疏动壁面校验，消除四处维护分叉并大幅瘦身 `cuda/*/solver.cpp`。
+  - **2D/3D CUDA 单 Pass 核融合（`src/core/cuda/{d2q9,d3q19}/fused_step.cu`）**：实现 Prologue → 单 Pass `pull_bc_macro_collide`（内联 Zou-He/Hecht-Harting、中间步省去全局宏观场写回，流量压至 72 B/152 B）→ Epilogue；按 `<CollisionMode, BoundaryCondition, kMovingWall>` 静态特化并采用显式标量 `f0..f18` + 编译期方向折叠 + 32 位坐标，`nvcc --ptxas-options=-v` 实测全部 2D（`36–48` 寄存器）与 3D（`48–78` 寄存器，含全融合 3D LES+动壁面）核函数均 **0 字节 stack frame / 0 字节 local spill**；`momentum_exchange_force` 新增 `kFromPostCollision` 模板使 `step_and_sample_forces` 即使在 `stride=1` 下亦全程不断开融合。
+  - **2D/3D CPU 融合与持久 OpenMP（`src/core/cpu/omp_utils.hpp` + `step_fused.hpp/.cpp`）**：单外层 `#pragma omp parallel` 配合奇偶缓冲切换将每步压至 1 次 `omp barrier`；基于 `row_near_solid` 标志在纯流体内部行启用无分支 SIMD 扫描；`choose_omp_threads()` 严守 `OMP_NUM_THREADS` 同时在小网格按单元/行数裁剪、在高核 SMT 宿主默认留 ~1/3 逻辑核余量消除抢占卡顿；同步在持久并行区内融合 `step_and_sample_forces`。
+  - **实测吞吐与验证**：RTX 4070 Ti SUPER 2D 达 `1655 / 4514 / 11944 / 13843 MLUPS`（最高 **4.38×**）、3D 达 `5810 / 1995 / 1912 MLUPS`（最高 **4.17×**），2D/3D AFC（LES+海绵+动壁面）达 `6082 / 2226 MLUPS`（**3.22× / 2.44×**）；CPU OpenMP 2D 达 `294 / 523 / 485 / 367 MLUPS`（最高 **19.9×**）、3D 达 `146 / 163 / 155 MLUPS`（最高 **11.2×**），CTest 耗时由 `56.1 s` 缩至 `6.4 s`；新增 `test_fused_step_equivalence` 验证 2D/3D 全边界/LES/海绵/动壁面/OpenMP 的 `step(1)×N == step(N)` 与 `stride=1/5` 精确对齐。
+- **当前代码与测试状态：** `build/` CTest（9/9）、`build-cuda/` CTest（11/11）、`ruff check python/ tests/ examples/` 与 `pytest tests/python/`（130/130）全部零告警全绿。
 
 ## 3. Next Up
 
-1. **v0.4（规划）**：基于 2D/3D DLPack `flow_gpu_tensor()` 的 GPU-native CNN/MLP PPO 策略训练、高雷诺数 LES 湍流闭环主动流控基准与多环境并行批量求解。
+1. **v0.4b（规划）**：基于 2D/3D DLPack `flow_gpu_tensor()` 的 GPU-native CNN/MLP PPO 策略训练、高雷诺数 LES 湍流闭环主动流控基准与多环境并行批量求解。
 
 ## 4. Open Questions / Blockers
 

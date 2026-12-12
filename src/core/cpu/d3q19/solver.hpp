@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 
+#include "core/cpu/d3q19/collide.hpp"
 #include "core/cpu/d3q19/grid.hpp"
 #include "core/solver_interface.hpp"
 
@@ -52,17 +53,10 @@ public:
     void sync_for_external_stream(std::uintptr_t /*consumer_stream*/ = 0) const override {}
 
 private:
-    void update_macroscopic() noexcept;
-
     SolverConfig config_;
     CpuGrid3D grid_;
-    Scalar tau0_ = Scalar{1};
-    Scalar omega_plus_ = Scalar{1};
-    Scalar omega_minus_ = Scalar{1};
-    Scalar smag_coeff_ = Scalar{0};
-    std::size_t sponge_x0_ = 0;
-    Scalar sponge_inv_w_ = Scalar{0};
-    Scalar sponge_strength_ = Scalar{0};
+    CollisionMode collision_mode_ = CollisionMode::Laminar;
+    CollideParams3D collide_params_{};
     std::size_t step_count_ = 0;
     bool diverged_ = false;
     bool has_wall_velocity_ = false;

@@ -30,6 +30,8 @@ inline constexpr std::array<Scalar, kQ> kW = {
     Scalar{1} / Scalar{36},
 };
 
+using PopArrays2D = std::array<std::vector<Scalar>, kQ>;
+
 // Structure-of-Arrays (SoA) double-buffered 2D grid.
 // Row-major indexing (y * nx + x) aligns directly with NumPy (ny, nx) views and SIMD loops.
 struct CpuGrid {
@@ -37,13 +39,16 @@ struct CpuGrid {
     std::size_t ny = 0;
     std::size_t num_cells = 0;
 
-    std::array<std::vector<Scalar>, kQ> f_curr;
-    std::array<std::vector<Scalar>, kQ> f_next;
+    PopArrays2D f_curr;
+    PopArrays2D f_next;
 
     std::vector<Scalar> rho;
     std::vector<Scalar> ux;
     std::vector<Scalar> uy;
     std::vector<std::uint8_t> mask; // 0 = fluid, 1 = solid obstacle
+    // Per-row flag (1 if row y or its periodic y+-1 neighbors contain any solid cell).
+    // Enables branchless pure-fluid SIMD interior sweeps and O(1) empty-row skips in force sums.
+    std::vector<std::uint8_t> row_near_solid;
 
     // Lazy-allocated moving-wall / synthetic-jet velocity fields (empty when inactive).
     std::vector<Scalar> wall_ux;
@@ -62,8 +67,29 @@ struct CpuGrid {
         ux.assign(num_cells, Scalar{0});
         uy.assign(num_cells, Scalar{0});
         mask.assign(num_cells, std::uint8_t{0});
+        row_near_solid.assign(ny, std::uint8_t{0});
         wall_ux.clear();
         wall_uy.clear();
+    }
+
+    void update_row_solid_flags() {
+        std::vector<std::uint8_t> row_solid(ny, std::uint8_t{0});
+        for (std::size_t y = 0; y < ny; ++y) {
+            const std::size_t row = y * nx;
+            for (std::size_t x = 0; x < nx; ++x) {
+                if (mask[row + x] != 0) {
+                    row_solid[y] = 1;
+                    break;
+                }
+            }
+        }
+        row_near_solid.assign(ny, std::uint8_t{0});
+        for (std::size_t y = 0; y < ny; ++y) {
+            const std::size_t y_prev = (y == 0) ? (ny - 1) : (y - 1);
+            const std::size_t y_next = (y + 1 == ny) ? 0 : (y + 1);
+            row_near_solid[y] = static_cast<std::uint8_t>(
+                row_solid[y] | row_solid[y_prev] | row_solid[y_next]);
+        }
     }
 
     void ensure_wall_velocities_allocated() {
@@ -83,7 +109,7 @@ struct CpuGrid {
 // Lazy-allocated single-slot CPU snapshot (stores f_curr, macros, mask, step_count, active walls).
 struct CpuSnapshot {
     bool valid = false;
-    std::array<std::vector<Scalar>, kQ> f_curr;
+    PopArrays2D f_curr;
     std::vector<Scalar> rho;
     std::vector<Scalar> ux;
     std::vector<Scalar> uy;

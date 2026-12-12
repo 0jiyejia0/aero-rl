@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "core/cuda/d3q19/buffers.hpp"
+#include "core/cuda/d3q19/kernels.cuh"
 #include "core/solver_interface.hpp"
 
 namespace aero_rl::cuda::d3q19 {
@@ -53,7 +54,6 @@ public:
     void sync_for_external_stream(std::uintptr_t consumer_stream = 0) const override;
 
 private:
-    void launch_single_step(bool is_channel, bool use_les, bool use_sponge, bool is_trt);
     void upload_sparse_wall_velocities(
         const std::size_t* indices,
         const Scalar* ux,
@@ -65,13 +65,8 @@ private:
 
     SolverConfig config_;
     CudaBuffers3D buffers_;
-    Scalar tau0_ = Scalar{1};
-    Scalar omega_plus_ = Scalar{1};
-    Scalar omega_minus_ = Scalar{1};
-    Scalar smag_coeff_ = Scalar{0};
-    std::size_t sponge_x0_ = 0;
-    Scalar sponge_inv_w_ = Scalar{0};
-    Scalar sponge_strength_ = Scalar{0};
+    CollisionMode collision_mode_ = CollisionMode::Laminar;
+    CollideParams3D collide_params_{};
     std::size_t step_count_ = 0;
     // Host mirror of obstacle mask (1 B/cell) enables synchronous solid-cell validation without GPU sync.
     std::vector<std::uint8_t> h_mask_;

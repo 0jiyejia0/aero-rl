@@ -1,6 +1,6 @@
 # aero-rl
 
-> **Status:** **v0.3.1 Complete** — Full **2D & 3D × Passive Shape / Active Flow Control** 5-environment suite (`Sphere3DAFCEnv`, `CylinderAFCEnv`, `Wing3DOptEnv`, `WakeControlEnv`, `AirfoilOptEnv`) powered by pure C++23 / optional CUDA D2Q9 & D3Q19 LBM (**4,289 MLUPS** 2D / **1,373 MLUPS** 3D on RTX 4070 Ti SUPER) with register-only Smagorinsky LES, symmetric 2D/3D Ladd synthetic jets, quadratic sponge outlet, device-side Welford force aggregation, sub-millisecond VRAM D2D state snapshots, zero-copy NumPy & 2D/3D DLPack GPU Tensor bindings, multi-algorithm deep RL benchmarks (PPO / SAC / TD3), and ParaView-style PyVista 3D renders.
+> **Status:** **v0.4a Complete (Single-Instance HPC Fusion)** — Full **2D & 3D × Passive Shape / Active Flow Control** 5-environment suite (`Sphere3DAFCEnv`, `CylinderAFCEnv`, `Wing3DOptEnv`, `WakeControlEnv`, `AirfoilOptEnv`) powered by pure C++23 / optional CUDA single-pass fused D2Q9 & D3Q19 LBM (**13,843 MLUPS** 2D / **5,810 MLUPS** 3D on RTX 4070 Ti SUPER; up to **523 MLUPS** 2D / **163 MLUPS** 3D on CPU OpenMP) with zero-spill register-only Smagorinsky LES, symmetric 2D/3D Ladd synthetic jets, quadratic sponge outlet, fused post-collision Welford force aggregation, sub-millisecond VRAM D2D state snapshots, zero-copy NumPy & 2D/3D DLPack GPU Tensor bindings, multi-algorithm deep RL benchmarks (PPO / SAC / TD3), and ParaView-style PyVista 3D renders.
 
 A lightweight **C++23 / Python Computational Fluid Dynamics (CFD) environment for Reinforcement Learning**, built on the Lattice Boltzmann Method (LBM) and exposed as a standard [Gymnasium](https://gymnasium.farama.org/) interface.
 
@@ -115,24 +115,24 @@ Without Smagorinsky LES (`smagorinsky_cs = 0`), `Re = 800` diverges at step `1,1
 
 ## CPU vs. CUDA Throughput Benchmark (`examples/benchmark_backends.py`)
 
-Measured on WSL2 (28-thread CPU + NVIDIA GeForce RTX 4070 Ti SUPER, `sm_89`, CUDA 13.0) with cylinder obstacle and TRT collision (`warmup=50`, `steps=400`; CPU vs. CUDA field parity `< 1e-5` in `float32`):
+Measured on WSL2 (Intel Core i7-14700KF 28-thread CPU + NVIDIA GeForce RTX 4070 Ti SUPER, `sm_89`, CUDA 13.0) with cylinder obstacle and TRT collision (`warmup=50`, `steps=400`, single-pass fused Pull-BC-Macro-Collide kernels with 0-byte spill; CPU vs. CUDA field parity `~1e-6` in `float32`):
 
 | Grid (`nx × ny`) | Cells | CPU 1T (MLUPS) | CPU OpenMP (MLUPS) | CUDA (MLUPS) | Speedup vs 1T | Speedup vs OpenMP |
 |---|---:|---:|---:|---:|---:|---:|
-| `160 × 64` | 10,240 | 53.3 | 39.2 | **384.6** | 7.2× | 9.8× |
-| `256 × 128` | 32,768 | 51.7 | 154.2 | **1163.2** | 22.5× | 7.5× |
-| `512 × 256` | 131,072 | 48.1 | 49.2 | **2664.9** | 55.4× | 54.2× |
-| `1024 × 512` | 524,288 | 37.5 | 65.9 | **4288.6** | **114.4×** | **65.0×** |
+| `160 × 64` | 10,240 | 86.4 | 294.1 | **1654.9** | 19.1× | 5.6× |
+| `256 × 128` | 32,768 | 89.1 | 523.0 | **4513.8** | 50.7× | 8.6× |
+| `512 × 256` | 131,072 | 83.3 | 484.5 | **11943.7** | 143.4× | 24.7× |
+| `1024 × 512` | 524,288 | 50.7 | 367.1 | **13842.7** | **272.9×** | **37.7×** |
 
 ### Zero-Copy GPU Tensor Export via DLPack (`torch.from_dlpack`, zero external C++ deps)
 
-Exporting 3 macroscopic fields $(\rho, u_x, u_y)$ from the CUDA solver directly into a stacked `(3, ny, nx)` PyTorch CUDA Tensor (`iters=200`, RTX 4070 Ti SUPER):
+Exporting 3 macroscopic fields $(\rho, u_x, u_y)$ from the CUDA solver directly into a stacked `(3, ny, nx)` PyTorch CUDA Tensor (`iters=100`, RTX 4070 Ti SUPER):
 
 | Grid (`nx × ny`) | Payload (MB) | Pinned Host -> GPU (ms) | DLPack Zero-Copy (ms) | Speedup |
 |---|---:|---:|---:|---:|
-| `320 × 128` | 0.47 | 0.210 | **0.093** | **2.3×** |
-| `512 × 256` | 1.50 | 0.436 | **0.094** | **4.6×** |
-| `1024 × 512` | 6.00 | 1.501 | **0.105** | **14.3×** |
+| `320 × 128` | 0.47 | 0.186 | **0.084** | **2.2×** |
+| `512 × 256` | 1.50 | 0.380 | **0.095** | **4.0×** |
+| `1024 × 512` | 6.00 | 1.377 | **0.103** | **13.4×** |
 
 ### 3D D3Q19 Throughput & 4-Channel DLPack Benchmark (`examples/benchmark_backends.py --dim 3`)
 
@@ -140,17 +140,17 @@ Measured on the same RTX 4070 Ti SUPER (`sm_89`, CUDA 13.0) with a 3D sphere obs
 
 | Grid (`nx × ny × nz`) | Cells | CPU 1T (MLUPS) | CPU OpenMP (MLUPS) | CUDA (MLUPS) | Speedup vs 1T | Speedup vs OpenMP |
 |---|---:|---:|---:|---:|---:|---:|
-| `64 × 32 × 32` | 65,536 | 9.5 | 6.5 | **1372.5** | **144.5×** | **211.4×** |
-| `128 × 64 × 64` | 524,288 | 9.3 | 23.5 | **931.6** | 99.7× | 39.6× |
-| `192 × 96 × 96` | 1,769,472 | 9.2 | 44.1 | **794.9** | 85.9× | 18.0× |
+| `64 × 32 × 32` | 65,536 | 21.7 | 145.9 | **5809.6** | **268.0×** | **39.8×** |
+| `128 × 64 × 64` | 524,288 | 21.1 | 163.1 | **1995.0** | 94.7× | 12.2× |
+| `192 × 96 × 96` | 1,769,472 | 19.8 | 154.6 | **1911.6** | 96.7× | 12.4× |
 
 Exporting all 4 macroscopic fields $(\rho, u_x, u_y, u_z)$ directly into a stacked `(4, nz, ny, nx)` PyTorch CUDA Tensor (`iters=100`):
 
 | Grid (`nx × ny × nz`) | Payload (MB) | Pinned Host -> GPU (ms) | DLPack Zero-Copy (ms) | Speedup |
 |---|---:|---:|---:|---:|
-| `64 × 32 × 32` | 1.00 | 0.369 | **0.098** | **3.8×** |
-| `128 × 64 × 64` | 8.00 | 2.404 | **0.170** | **14.2×** |
-| `192 × 96 × 96` | 27.00 | 8.283 | **0.340** | **24.4×** |
+| `64 × 32 × 32` | 1.00 | 0.302 | **0.093** | **3.2×** |
+| `128 × 64 × 64` | 8.00 | 1.823 | **0.145** | **12.5×** |
+| `192 × 96 × 96` | 27.00 | 6.761 | **0.271** | **25.0×** |
 
 ```python
 import torch
@@ -183,13 +183,14 @@ aero-rl/
 ├── src/
 │   ├── core/                     # Pure C++23 LBM core (zero Python / 3rd-party deps)
 │   │   ├── solver_interface.hpp  # ISolver, FieldView, available_backends(), create_solver()
+│   │   ├── validation.hpp        # Shared internal config, relaxation & moving-wall validation
 │   │   ├── factory.cpp           # Backend & dimension dispatch ("cpu"/"cuda", 2D nz=1 / 3D nz>=4)
-│   │   ├── cpu/
-│   │   │   ├── d2q9/             # Default CPU 2D D2Q9 backend (grid, boundaries, forces, solver)
-│   │   │   └── d3q19/            # Default CPU 3D D3Q19 backend (grid, boundaries, forces, solver)
+│   │   ├── cpu/                  # Default CPU backends + adaptive OpenMP thread helper
+│   │   │   ├── d2q9/             # CPU 2D D2Q9 (persistent OpenMP single-pass fused step, forces)
+│   │   │   └── d3q19/            # CPU 3D D3Q19 (persistent OpenMP single-pass fused step, forces)
 │   │   └── cuda/                 # Optional CUDA backends (-DENABLE_CUDA=ON) + shared cuda_utils.hpp
-│   │       ├── d2q9/             # CUDA 2D D2Q9 backend (SoA buffers, fused kernels, reductions)
-│   │       └── d3q19/            # CUDA 3D D3Q19 backend (SoA buffers, fused kernels, reductions)
+│   │       ├── d2q9/             # CUDA 2D D2Q9 (SoA buffers, single-pass fused_step, reductions)
+│   │       └── d3q19/            # CUDA 3D D3Q19 (SoA buffers, zero-spill 3D fused_step, reductions)
 │   └── bindings/
 │       ├── dlpack_bridge.hpp     # Zero-external-dep DLPack C ABI & DeviceFieldView (zero CUDA headers)
 │       ├── wall_velocity_bridge.hpp # Sparse 1D index / (K,2)/(K,3) moving-wall validation bridge
@@ -265,6 +266,7 @@ ruff check python/ tests/ examples/ && pytest tests/python/
 - [x] **v0.3c — Reusable Flow Probes & Closed-Loop Active Flow Control (`CylinderAFCEnv`):** Zero-copy dimensionless `ProbeArray` / `cylinder_wake_probes` / `ProbeHistoryBuffer`, `CylinderAFCEnv` ($\pm 90^\circ$ discrete ZNMF jets, ramped actuation, VRAM snapshot hot-resets, `probes`/`full_field` observations + 2D DLPack `flow_gpu_tensor()`), and zero-PyTorch closed-loop CEM demo (`St=0.1914`, `Cd -10.32%`, `Cl_rms -68.02%`, verified across 4 shedding phases)
 - [x] **v0.3d (`v0.3.0` Release) — Deep RL Multi-Algo Benchmark & High-$Re$ LES AFC Showcase:** Unified SB3 `ppo`/`sac`/`td3` trainer (`examples/train_afc.py`) and 3-algo × 3-seed benchmark suite (`examples/benchmark_afc.py`, `Re=100`: PPO `Cd -10.15%`, SAC return `+10.49` / `|a|=0.151`, TD3 `Cl_rms -58.03%`), plus end-to-end `Re=800` Smagorinsky LES (`Cs=0.14`) SAC turbulent AFC (`Cd -25.03%`, `Cl_rms -17.25%`, zero divergence) and publication-ready visuals (`afc_benchmark_summary.png`, `cylinder_afc_les.gif`)
 - [x] **v0.3.1 — 3D Active Flow Control (`Sphere3DAFCEnv`, `ProbeArray3D`) & PyVista 3D Hairpin-Vortex Showcase:** Zero C++/CUDA algorithm edits; 4-fold `y/z` symmetric `ProbeArray3D` / `sphere_wake_probes`, 4-nozzle discrete 3D ZNMF spherical-cap jets (`_afc_utils_3d.py`), `Sphere3DAFCEnv` (`144×64×64`, `Re=500`, `Cs=0.18`, `0.31 ms` 3D VRAM snapshot resets, `probes`/`slices` obs + 3D DLPack `flow_gpu_tensor()`), 11-param 90°-equivariant CEM demo (`|C_perp| -41.1%–-50.7%`, `C_perp_rms -49.1%–-62.6%` across 3 phases), and ParaView-style PyVista Q-criterion 3D comparison GIF (`sphere3d_afc_3d.gif`), completing the full 2D/3D × Passive/Active 5-environment matrix
+- [x] **v0.4a — Single-Instance HPC Fusion (2D/3D CUDA + CPU OpenMP):** Zero public API/Python/binding edits; Prologue + single-pass fused `Pull-BC-Macro-Collide` + Epilogue with inline Zou-He/Hecht-Harting, zero intermediate macro writes, explicit-scalar 0-byte-spill 3D CUDA kernels (36–48 regs 2D / 48–78 regs 3D), fused post-collision `step_and_sample_forces()`, persistent 1-barrier CPU OpenMP teams with pure-fluid SIMD interior sweeps & SMT-aware adaptive thread caps, plus shared `src/core/validation.hpp` — boosting RTX 4070 Ti SUPER to **13,843 MLUPS** (2D, `4.1×`) / **5,810 MLUPS** (3D, `4.2×`) and CPU OpenMP up to **523 MLUPS** (2D, `19.9×`) / **163 MLUPS** (3D, `11.2×`)
 
 ## Documentation
 

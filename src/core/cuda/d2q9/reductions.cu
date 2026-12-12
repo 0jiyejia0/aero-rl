@@ -13,13 +13,14 @@ namespace aero_rl::cuda {
 namespace {
 
 // Half-way bounce-back momentum transfer from fluid to solid (+ optional Ladd moving-wall term):
-//   dF = c_k * (2 * f_opp(xf, t+1) + 6 * w_k * rho0 * (c_k . u_w(xs)))
-template <bool kMovingWall>
+//   From pre-collision  f(t+1): dF = c_k * (2 * f_opp(xf, t+1) + 6 * w_k * rho0 * (c_k . u_w(xs)))
+//   From post-collision f*(t):  dF = c_k * (2 * f_k*(xf, t)    - 6 * w_k * rho0 * (c_k . u_w(xs)))
+template <bool kMovingWall, bool kFromPostCollision>
 __device__ void cell_obstacle_force(
-    const Scalar* f_curr,
-    const std::uint8_t* mask,
-    const Scalar* wall_ux,
-    const Scalar* wall_uy,
+    const Scalar* __restrict__ f_curr,
+    const std::uint8_t* __restrict__ mask,
+    const Scalar* __restrict__ wall_ux,
+    const Scalar* __restrict__ wall_uy,
     std::size_t nx,
     std::size_t ny,
     std::size_t idx,
@@ -45,14 +46,20 @@ __device__ void cell_obstacle_force(
         }
         const auto nb_cell = static_cast<std::size_t>(nb_y * nx_s + nb_x);
         if (mask[nb_cell] != 0) {
-            const double f_bounce =
-                static_cast<double>(f_curr[static_cast<std::size_t>(kOpp[i]) * n + idx]);
-            double transfer = 2.0 * f_bounce;
+            const int pop_dir = kFromPostCollision ? i : kOpp[i];
+            const double f_val =
+                static_cast<double>(f_curr[static_cast<std::size_t>(pop_dir) * n + idx]);
+            double transfer = 2.0 * f_val;
             if constexpr (kMovingWall) {
                 const double cu_w =
                     static_cast<double>(kCx[i]) * static_cast<double>(wall_ux[nb_cell]) +
                     static_cast<double>(kCy[i]) * static_cast<double>(wall_uy[nb_cell]);
-                transfer += 6.0 * static_cast<double>(kW[i]) * rho0_d * cu_w;
+                const double ladd_term = 6.0 * static_cast<double>(kW[i]) * rho0_d * cu_w;
+                if constexpr (kFromPostCollision) {
+                    transfer -= ladd_term;
+                } else {
+                    transfer += ladd_term;
+                }
             }
             fx_out += static_cast<double>(kCx[i]) * transfer;
             fy_out += static_cast<double>(kCy[i]) * transfer;
@@ -60,11 +67,17 @@ __device__ void cell_obstacle_force(
     }
 }
 
-template <bool kMovingWall>
+template <bool kMovingWall, bool kFromPostCollision>
 __global__ void momentum_exchange_force_kernel(
-    const Scalar* f_curr, const std::uint8_t* mask,
-    const Scalar* wall_ux, const Scalar* wall_uy,
-    std::size_t nx, std::size_t ny, bool periodic, Scalar rho0, double* d_force_accum) {
+    const Scalar* __restrict__ f_curr,
+    const std::uint8_t* __restrict__ mask,
+    const Scalar* __restrict__ wall_ux,
+    const Scalar* __restrict__ wall_uy,
+    std::size_t nx,
+    std::size_t ny,
+    bool periodic,
+    Scalar rho0,
+    double* __restrict__ d_force_accum) {
     __shared__ double s_fx[kBlockSize];
     __shared__ double s_fy[kBlockSize];
 
@@ -72,7 +85,7 @@ __global__ void momentum_exchange_force_kernel(
     double local_fx = 0.0;
     double local_fy = 0.0;
     if (idx < nx * ny && mask[idx] == 0) {
-        cell_obstacle_force<kMovingWall>(
+        cell_obstacle_force<kMovingWall, kFromPostCollision>(
             f_curr, mask, wall_ux, wall_uy, nx, ny, idx, periodic, rho0, local_fx, local_fy);
     }
 
@@ -96,7 +109,10 @@ __global__ void momentum_exchange_force_kernel(
 }
 
 __global__ void total_mass_kernel(
-    const Scalar* rho, const std::uint8_t* mask, std::size_t n, double* d_mass_accum) {
+    const Scalar* __restrict__ rho,
+    const std::uint8_t* __restrict__ mask,
+    std::size_t n,
+    double* __restrict__ d_mass_accum) {
     __shared__ double s_mass[kBlockSize];
 
     const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -140,23 +156,36 @@ __global__ void accumulate_force_welford_kernel(
     d_force_stats[4] += dy * (fy - d_force_stats[2]);
 }
 
+template <bool kFromPostCollision>
+void dispatch_force_moving_wall(
+    const CudaBuffers& buf, bool periodic, Scalar rho0, bool has_wall_velocity) {
+    const unsigned int grid = grid_dim_1d(buf.num_cells, kBlockSize);
+    if (has_wall_velocity) {
+        momentum_exchange_force_kernel<true, kFromPostCollision>
+            <<<grid, kBlockSize, 0, buf.stream>>>(
+                buf.d_f_curr, buf.d_mask, buf.d_wall_ux, buf.d_wall_uy,
+                buf.nx, buf.ny, periodic, rho0, buf.d_force_accum);
+    } else {
+        momentum_exchange_force_kernel<false, kFromPostCollision>
+            <<<grid, kBlockSize, 0, buf.stream>>>(
+                buf.d_f_curr, buf.d_mask, nullptr, nullptr,
+                buf.nx, buf.ny, periodic, rho0, buf.d_force_accum);
+    }
+}
+
 } // namespace
 
 void launch_momentum_exchange_forces(
     const CudaBuffers& buf,
     BoundaryCondition boundary,
     Scalar rho0,
-    bool has_wall_velocity) {
+    bool has_wall_velocity,
+    bool from_post_collision) {
     const bool periodic = (boundary == BoundaryCondition::Periodic);
-    const unsigned int grid = grid_dim_1d(buf.num_cells, kBlockSize);
-    if (has_wall_velocity) {
-        momentum_exchange_force_kernel<true><<<grid, kBlockSize, 0, buf.stream>>>(
-            buf.d_f_curr, buf.d_mask, buf.d_wall_ux, buf.d_wall_uy,
-            buf.nx, buf.ny, periodic, rho0, buf.d_force_accum);
+    if (from_post_collision) {
+        dispatch_force_moving_wall<true>(buf, periodic, rho0, has_wall_velocity);
     } else {
-        momentum_exchange_force_kernel<false><<<grid, kBlockSize, 0, buf.stream>>>(
-            buf.d_f_curr, buf.d_mask, nullptr, nullptr,
-            buf.nx, buf.ny, periodic, rho0, buf.d_force_accum);
+        dispatch_force_moving_wall<false>(buf, periodic, rho0, has_wall_velocity);
     }
 }
 

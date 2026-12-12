@@ -47,6 +47,8 @@ inline constexpr std::array<Scalar, kQ> kW = {
     Scalar{1} / Scalar{36}, Scalar{1} / Scalar{36},
 };
 
+using PopArrays3D = std::array<std::vector<Scalar>, kQ>;
+
 // Structure-of-Arrays (SoA) double-buffered 3D grid.
 // C row-major indexing ((z * ny + y) * nx + x) matches NumPy / PyTorch (nz, ny, nx).
 struct CpuGrid3D {
@@ -55,14 +57,17 @@ struct CpuGrid3D {
     std::size_t nz = 0;
     std::size_t num_cells = 0;
 
-    std::array<std::vector<Scalar>, kQ> f_curr;
-    std::array<std::vector<Scalar>, kQ> f_next;
+    PopArrays3D f_curr;
+    PopArrays3D f_next;
 
     std::vector<Scalar> rho;
     std::vector<Scalar> ux;
     std::vector<Scalar> uy;
     std::vector<Scalar> uz;
     std::vector<std::uint8_t> mask; // 0 = fluid, 1 = solid obstacle
+    // Per (z, y) row flag (1 if any of its 9 periodic (z+-1, y+-1) rows contains a solid cell).
+    // Enables branchless pure-fluid SIMD interior sweeps and O(1) empty-row skips in force sums.
+    std::vector<std::uint8_t> row_near_solid;
 
     // Lazy-allocated moving-wall / synthetic-jet velocity fields (empty when inactive).
     std::vector<Scalar> wall_ux;
@@ -84,9 +89,46 @@ struct CpuGrid3D {
         uy.assign(num_cells, Scalar{0});
         uz.assign(num_cells, Scalar{0});
         mask.assign(num_cells, std::uint8_t{0});
+        row_near_solid.assign(ny * nz, std::uint8_t{0});
         wall_ux.clear();
         wall_uy.clear();
         wall_uz.clear();
+    }
+
+    void update_row_solid_flags() {
+        const std::size_t n_rows = ny * nz;
+        std::vector<std::uint8_t> row_solid(n_rows, std::uint8_t{0});
+        for (std::size_t r = 0; r < n_rows; ++r) {
+            const std::size_t base = r * nx;
+            for (std::size_t x = 0; x < nx; ++x) {
+                if (mask[base + x] != 0) {
+                    row_solid[r] = 1;
+                    break;
+                }
+            }
+        }
+        row_near_solid.assign(n_rows, std::uint8_t{0});
+        for (std::size_t z = 0; z < nz; ++z) {
+            const std::size_t z_nb[3] = {
+                (z == 0) ? (nz - 1) : (z - 1),
+                z,
+                (z + 1 == nz) ? 0 : (z + 1),
+            };
+            for (std::size_t y = 0; y < ny; ++y) {
+                const std::size_t y_nb[3] = {
+                    (y == 0) ? (ny - 1) : (y - 1),
+                    y,
+                    (y + 1 == ny) ? 0 : (y + 1),
+                };
+                std::uint8_t near = 0;
+                for (const std::size_t dz : z_nb) {
+                    for (const std::size_t dy : y_nb) {
+                        near |= row_solid[dz * ny + dy];
+                    }
+                }
+                row_near_solid[z * ny + y] = near;
+            }
+        }
     }
 
     void ensure_wall_velocities_allocated() {
@@ -110,7 +152,7 @@ struct CpuGrid3D {
 // Lazy-allocated single-slot 3D CPU snapshot (f_curr, macros, mask, step_count, active walls).
 struct CpuSnapshot3D {
     bool valid = false;
-    std::array<std::vector<Scalar>, kQ> f_curr;
+    PopArrays3D f_curr;
     std::vector<Scalar> rho;
     std::vector<Scalar> ux;
     std::vector<Scalar> uy;

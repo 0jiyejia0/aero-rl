@@ -1,43 +1,58 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 
 #include "core/cuda/d2q9/buffers.hpp"
 #include "core/solver_interface.hpp"
 
 namespace aero_rl::cuda {
 
-// Pure C++-callable kernel launchers defined in kernels.cu, boundaries.cu, and reductions.cu.
+enum class CollisionMode : std::uint8_t {
+    Laminar,
+    Sponge,
+    Les,
+};
+
+struct CollideParams {
+    Scalar tau0 = 1.0f;
+    Scalar three_nu = 0.0f;
+    Scalar wp = 1.0f;
+    Scalar wm = 1.0f;
+    Scalar smag_coeff = 0.0f;
+    Scalar trt_magic = 0.25f;
+    int sponge_x0 = 0;
+    Scalar sponge_inv_w = 0.0f;
+    Scalar sponge_strength = 0.0f;
+    bool is_trt = true;
+};
+
+// Pure C++-callable kernel launchers defined in kernels.cu, fused_step.cu, boundaries.cu, reductions.cu.
 void launch_init_equilibrium(const CudaBuffers& buf, Scalar rho0, Scalar u_inlet);
 void launch_apply_mask(const CudaBuffers& buf, Scalar rho0);
-void launch_collide(const CudaBuffers& buf, Scalar omega_plus, Scalar omega_minus);
-void launch_collide_sponge(
+
+// Prologue in-place collision on d_f_curr (transitions pre-collision -> post-collision).
+void launch_prologue_collide(const CudaBuffers& buf, CollisionMode mode, const CollideParams& params);
+
+// Single-pass fused hot-loop step: Pull -> inline Zou-He -> Macro/diverge -> Collide -> write d_f_next.
+// Skips writing global d_rho/d_ux/d_uy on intermediate steps to minimize VRAM traffic.
+void launch_fused_pull_collide(
     const CudaBuffers& buf,
-    Scalar tau0,
-    Scalar three_nu,
-    Scalar omega_plus,
-    Scalar omega_minus,
-    Scalar trt_magic,
-    bool is_trt,
-    std::size_t sponge_x0,
-    Scalar sponge_inv_w,
-    Scalar sponge_strength);
-void launch_collide_les(
-    const CudaBuffers& buf,
-    Scalar tau0,
-    Scalar three_nu,
-    Scalar smag_coeff,
-    Scalar trt_magic,
-    bool is_trt,
-    std::size_t sponge_x0,
-    Scalar sponge_inv_w,
-    Scalar sponge_strength);
-void launch_stream_and_macro(
+    CollisionMode mode,
+    BoundaryCondition boundary,
+    bool has_wall_velocity,
+    Scalar rho0,
+    Scalar u_inlet,
+    const CollideParams& params);
+
+// Epilogue step: Pull -> inline Zou-He -> write pre-collision d_f_next + global d_rho/d_ux/d_uy.
+void launch_epilogue_pull_macro(
     const CudaBuffers& buf,
     BoundaryCondition boundary,
+    bool has_wall_velocity,
     Scalar rho0,
-    bool has_wall_velocity);
-void launch_channel_inlet_outlet(const CudaBuffers& buf, Scalar u_inlet, Scalar rho0);
+    Scalar u_inlet);
+
 void launch_clear_wall_velocity_cells(const CudaBuffers& buf, std::size_t count);
 void launch_scatter_wall_velocity_cells(const CudaBuffers& buf, std::size_t count);
 
@@ -45,7 +60,8 @@ void launch_momentum_exchange_forces(
     const CudaBuffers& buf,
     BoundaryCondition boundary,
     Scalar rho0,
-    bool has_wall_velocity);
+    bool has_wall_velocity,
+    bool from_post_collision = false);
 void launch_accumulate_force_welford(const CudaBuffers& buf);
 void launch_total_mass(const CudaBuffers& buf);
 
