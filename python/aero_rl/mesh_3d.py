@@ -19,6 +19,7 @@ from aero_rl._mesh_core import (
     load_stl,
     save_stl_binary,
 )
+from aero_rl.curved_boundary import mesh_curved_links
 
 # Deterministic incommensurable sub-voxel perturbations eliminate edge/vertex ray grazing.
 _EPS_Y = 1.372913e-5
@@ -369,6 +370,7 @@ __all__ = [
     "TriangleMesh",
     "TunnelPlacement",
     "load_stl",
+    "mesh_curved_links",
     "place_mesh_in_tunnel",
     "sample_surface_cp",
     "save_stl_binary",

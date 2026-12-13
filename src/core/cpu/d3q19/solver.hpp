@@ -25,6 +25,12 @@ public:
         const Scalar* uz,
         std::size_t count) override;
     void clear_wall_velocities() override;
+    void set_curved_boundary_links(
+        const std::size_t* fluid_cells,
+        const std::uint8_t* dirs,
+        const Scalar* q_values,
+        std::size_t count) override;
+    void clear_curved_boundaries() override;
     void save_snapshot() override;
     void restore_snapshot() override;
     [[nodiscard]] bool has_snapshot() const noexcept override { return snapshot_.valid; }

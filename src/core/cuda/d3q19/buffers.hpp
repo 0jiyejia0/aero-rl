@@ -51,6 +51,15 @@ struct CudaBuffers3D {
     Scalar* d_sparse_wall_uz = nullptr;
     std::size_t sparse_wall_capacity = 0;
 
+    // Lazy-allocated sparse Bouzidi (2001) curved boundary device buffers (allocated on first use).
+    std::size_t* d_curved_cells = nullptr;
+    Scalar* d_curved_q = nullptr;
+    Scalar* d_curved_f_star_out = nullptr;
+    Scalar* d_snap_curved_f_star_out = nullptr;
+    std::size_t curved_cell_count = 0;
+    std::size_t curved_capacity = 0;
+    std::size_t snap_curved_capacity = 0;
+
     // Lazy-allocated single-slot VRAM snapshot buffers (sub-ms D2D copy, zero PCIe).
     Scalar* d_snap_f_curr = nullptr;
     Scalar* d_snap_rho = nullptr;
@@ -169,6 +178,33 @@ struct CudaBuffers3D {
         sparse_wall_capacity = count;
     }
 
+    void ensure_curved_capacity(std::size_t m_cells) {
+        if (m_cells <= curved_capacity) {
+            return;
+        }
+        AERO_CUDA_CHECK(cudaStreamSynchronize(stream));
+        free_device_nothrow(d_curved_cells);
+        free_device_nothrow(d_curved_q);
+        free_device_nothrow(d_curved_f_star_out);
+        curved_capacity = 0;
+        const std::size_t q_count = m_cells * static_cast<std::size_t>(kQ - 1);
+        alloc_device(d_curved_cells, m_cells);
+        alloc_device(d_curved_q, q_count);
+        alloc_device(d_curved_f_star_out, q_count);
+        curved_capacity = m_cells;
+    }
+
+    void ensure_snap_curved_capacity(std::size_t m_cells) {
+        if (m_cells <= snap_curved_capacity) {
+            return;
+        }
+        AERO_CUDA_CHECK(cudaStreamSynchronize(stream));
+        free_device_nothrow(d_snap_curved_f_star_out);
+        snap_curved_capacity = 0;
+        alloc_device(d_snap_curved_f_star_out, m_cells * static_cast<std::size_t>(kQ - 1));
+        snap_curved_capacity = m_cells;
+    }
+
     void ensure_snapshot_allocated() {
         if (d_snap_f_curr != nullptr) {
             return;
@@ -245,6 +281,13 @@ struct CudaBuffers3D {
         free_device_nothrow(d_sparse_wall_uy);
         free_device_nothrow(d_sparse_wall_uz);
         sparse_wall_capacity = 0;
+        free_device_nothrow(d_curved_cells);
+        free_device_nothrow(d_curved_q);
+        free_device_nothrow(d_curved_f_star_out);
+        free_device_nothrow(d_snap_curved_f_star_out);
+        curved_cell_count = 0;
+        curved_capacity = 0;
+        snap_curved_capacity = 0;
         free_device_nothrow(d_snap_f_curr);
         free_device_nothrow(d_snap_rho);
         free_device_nothrow(d_snap_ux);

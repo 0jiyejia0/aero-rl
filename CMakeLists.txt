@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(aero_rl VERSION 0.4.0 LANGUAGES CXX)
+project(aero_rl VERSION 0.5.0 LANGUAGES CXX)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Choose the type of build." FORCE)
@@ -63,11 +63,13 @@ if(ENABLE_CUDA)
         src/core/cuda/d2q9/batched_reductions.cu
         src/core/cuda/d2q9/batched_solver.cpp
         src/core/cuda/d2q9/boundaries.cu
+        src/core/cuda/d2q9/curved.cu
         src/core/cuda/d2q9/fused_step.cu
         src/core/cuda/d2q9/kernels.cu
         src/core/cuda/d2q9/reductions.cu
         src/core/cuda/d2q9/solver.cpp
         src/core/cuda/d3q19/boundaries.cu
+        src/core/cuda/d3q19/curved.cu
         src/core/cuda/d3q19/fused_step.cu
         src/core/cuda/d3q19/kernels.cu
         src/core/cuda/d3q19/reductions.cu

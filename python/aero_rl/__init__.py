@@ -16,6 +16,12 @@ from aero_rl._core import (
     create_batched_solver,
     create_solver,
 )
+from aero_rl.curved_boundary import (
+    box_channel_curved_links,
+    cylinder_curved_links,
+    mesh_curved_links,
+    sphere_curved_links,
+)
 from aero_rl.cylinder_afc_env import CylinderAFCEnv
 from aero_rl.env import AirfoilOptEnv
 from aero_rl.geometry import (
@@ -52,7 +58,7 @@ from aero_rl.vec_cylinder_afc_env import VectorizedCylinderAFCEnv
 from aero_rl.wake_env import WakeControlEnv
 from aero_rl.wing3d_env import Wing3DOptEnv
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 __all__ = [
     "AirfoilOptEnv",
@@ -82,12 +88,14 @@ __all__ = [
     "WrenchResult",
     "__version__",
     "available_backends",
+    "box_channel_curved_links",
     "compute_slice_speed_xz",
     "compute_slice_vorticity_xy",
     "compute_slice_vorticity_yz",
     "compute_vorticity",
     "create_batched_solver",
     "create_solver",
+    "cylinder_curved_links",
     "cylinder_mask",
     "cylinder_splitter_mask",
     "cylinder_wake_probes",
@@ -95,6 +103,7 @@ __all__ = [
     "export_vti",
     "export_vtp",
     "load_stl",
+    "mesh_curved_links",
     "naca4_mask",
     "place_mesh_in_tunnel",
     "render_3d_comparison_frame",
@@ -104,6 +113,7 @@ __all__ = [
     "sample_surface_cp",
     "save_gif",
     "save_stl_binary",
+    "sphere_curved_links",
     "sphere_mask",
     "sphere_wake_probes",
     "voxelize_assembly",

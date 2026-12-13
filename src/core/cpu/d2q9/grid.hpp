@@ -48,6 +48,10 @@ struct CpuGridSlice {
     const std::uint8_t* row_near_solid = nullptr;
     Scalar* wall_ux = nullptr;
     Scalar* wall_uy = nullptr;
+    const std::size_t* curved_cells = nullptr;
+    const Scalar* curved_q = nullptr;
+    Scalar* curved_f_star_out = nullptr;
+    std::size_t curved_cell_count = 0;
 
     void swap_buffers() const noexcept { std::swap(*f_curr, *f_next); }
 };
@@ -97,6 +101,11 @@ struct CpuGrid {
     std::vector<Scalar> wall_ux;
     std::vector<Scalar> wall_uy;
 
+    // Lazy-allocated sparse Bouzidi (2001) curved boundary links (empty when inactive).
+    std::vector<std::size_t> curved_cells;
+    std::vector<Scalar> curved_q;
+    std::vector<Scalar> curved_f_star_out;
+
     void allocate(std::size_t width, std::size_t height) {
         nx = width;
         ny = height;
@@ -113,6 +122,9 @@ struct CpuGrid {
         row_near_solid.assign(ny, std::uint8_t{0});
         wall_ux.clear();
         wall_uy.clear();
+        curved_cells.clear();
+        curved_q.clear();
+        curved_f_star_out.clear();
     }
 
     void update_row_solid_flags() {
@@ -141,6 +153,10 @@ struct CpuGrid {
             row_near_solid.data(),
             wall_ux.empty() ? nullptr : wall_ux.data(),
             wall_uy.empty() ? nullptr : wall_uy.data(),
+            curved_cells.empty() ? nullptr : curved_cells.data(),
+            curved_q.empty() ? nullptr : curved_q.data(),
+            curved_f_star_out.empty() ? nullptr : curved_f_star_out.data(),
+            curved_cells.size(),
         };
     }
 
@@ -163,6 +179,10 @@ struct CpuSnapshot {
     std::vector<std::size_t> wall_indices;
     std::vector<Scalar> wall_ux;
     std::vector<Scalar> wall_uy;
+    std::vector<std::size_t> curved_cells;
+    std::vector<Scalar> curved_q;
+    std::vector<Scalar> curved_f_star_out;
+    bool curved_f_star_valid = false;
 };
 
 // Maxwell-Boltzmann 2nd-order D2Q9 equilibrium distribution for a single cell.

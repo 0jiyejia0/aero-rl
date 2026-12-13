@@ -7,6 +7,7 @@
 #include <cstdint>
 
 #include "core/cpu/d3q19/boundaries.hpp"
+#include "core/cpu/d3q19/curved.hpp"
 #include "core/cpu/d3q19/forces.hpp"
 #include "core/cpu/omp_utils.hpp"
 
@@ -403,6 +404,8 @@ ForceStats run_fused_driver_3d(
     const std::size_t ny = grid.ny;
     const std::size_t n_rows = ny * grid.nz;
     const bool periodic = (kBC == BoundaryCondition::Periodic);
+    const std::size_t n_curved = grid.curved_cells.size();
+    const bool has_curved = (n_curved > 0);
     [[maybe_unused]] const int n_threads =
         choose_omp_threads(grid.num_cells, n_rows, /*is_3d=*/true);
 
@@ -483,6 +486,15 @@ ForceStats run_fused_driver_3d(
                         accumulate_row_force_3d<kMovingWall, /*kFromPostCollision=*/true>(
                             src_f, grid, periodic, rho0, z, y, lfx, lfy, lfz);
                     }
+                    if (has_curved) {
+#ifdef _OPENMP
+#pragma omp for schedule(static) nowait
+#endif
+                        for (std::size_t m = 0; m < n_curved; ++m) {
+                            accumulate_curved_force_delta_3d<kMovingWall, /*kFromPostCollision=*/true>(
+                                src_f, grid, m, periodic, rho0, lfx, lfy, lfz);
+                        }
+                    }
 #ifdef _OPENMP
 #pragma omp atomic
 #endif
@@ -516,6 +528,16 @@ ForceStats run_fused_driver_3d(
                 fused_row_3d<kMode, kBC, kMovingWall>(
                     src_f, dst_f, grid, rho0, u_inlet, params, z, y, local_div);
             }
+            if (has_curved) {
+#ifdef _OPENMP
+#pragma omp barrier
+#pragma omp for schedule(static) nowait
+#endif
+                for (std::size_t m = 0; m < n_curved; ++m) {
+                    curved_fused_cell_3d<kMode, kBC, kMovingWall>(
+                        src_f, dst_f, grid, m, rho0, u_inlet, params, local_div);
+                }
+            }
             if (local_div != 0) {
                 step_diverged.store(1, std::memory_order_relaxed);
             }
@@ -548,6 +570,16 @@ ForceStats run_fused_driver_3d(
                 epilogue_row_3d<kBC, kMovingWall>(
                     src_f, dst_f, grid, rho0, u_inlet, z, y, local_div);
             }
+            if (has_curved) {
+#ifdef _OPENMP
+#pragma omp barrier
+#pragma omp for schedule(static) nowait
+#endif
+                for (std::size_t m = 0; m < n_curved; ++m) {
+                    curved_epilogue_cell_3d<kBC, kMovingWall>(
+                        src_f, dst_f, grid, m, rho0, u_inlet, local_div);
+                }
+            }
             if (local_div != 0) {
                 step_diverged.store(1, std::memory_order_relaxed);
             }
@@ -575,6 +607,15 @@ ForceStats run_fused_driver_3d(
                         const auto y = static_cast<std::ptrdiff_t>(r - static_cast<std::size_t>(z) * ny);
                         accumulate_row_force_3d<kMovingWall, /*kFromPostCollision=*/false>(
                             dst_f, grid, periodic, rho0, z, y, lfx, lfy, lfz);
+                    }
+                    if (has_curved) {
+#ifdef _OPENMP
+#pragma omp for schedule(static) nowait
+#endif
+                        for (std::size_t m = 0; m < n_curved; ++m) {
+                            accumulate_curved_force_delta_3d<kMovingWall, /*kFromPostCollision=*/false>(
+                                dst_f, grid, m, periodic, rho0, lfx, lfy, lfz);
+                        }
                     }
 #ifdef _OPENMP
 #pragma omp atomic

@@ -10,6 +10,7 @@
 
 // STRICT ARCHITECTURE BOUNDARY: bindings depend ONLY on public solver interfaces.
 #include "bindings/batched_bridge.hpp"
+#include "bindings/curved_boundary_bridge.hpp"
 #include "bindings/dlpack_bridge.hpp"
 #include "bindings/wall_velocity_bridge.hpp"
 #include "core/batched_solver_interface.hpp"
@@ -310,6 +311,9 @@ void bind_solver(py::module_& m) {
         .def("set_wall_velocity_cells", &aero_rl::bindings::validate_and_set_wall_velocities,
              py::arg("indices"), py::arg("ux"), py::arg("uy"), py::arg("uz") = py::none())
         .def("clear_wall_velocities", &ISolver::clear_wall_velocities)
+        .def("set_curved_boundary_links", &aero_rl::bindings::validate_and_set_curved_links,
+             py::arg("fluid_cells"), py::arg("dirs"), py::arg("q_values"))
+        .def("clear_curved_boundaries", &ISolver::clear_curved_boundaries)
         .def("save_snapshot", &ISolver::save_snapshot, py::call_guard<py::gil_scoped_release>())
         .def("restore_snapshot", &ISolver::restore_snapshot,
              py::call_guard<py::gil_scoped_release>())

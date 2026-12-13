@@ -83,4 +83,42 @@ void launch_momentum_exchange_body_wrenches_3d(
 void launch_accumulate_force_welford_3d(const CudaBuffers3D& buf);
 void launch_total_mass_3d(const CudaBuffers3D& buf);
 
+// Sparse Bouzidi (2001) curved-boundary overwrite and Mei-Yu-Shyy (2002) force/wrench delta launchers.
+void launch_curved_fused_pull_collide_3d(
+    const CudaBuffers3D& buf,
+    CollisionMode mode,
+    BoundaryCondition boundary,
+    bool has_wall_velocity,
+    Scalar rho0,
+    Scalar u_inlet,
+    const CollideParams3D& params);
+void launch_curved_epilogue_pull_macro_3d(
+    const CudaBuffers3D& buf,
+    BoundaryCondition boundary,
+    bool has_wall_velocity,
+    Scalar rho0,
+    Scalar u_inlet);
+void launch_curved_force_delta_3d(
+    const CudaBuffers3D& buf,
+    BoundaryCondition boundary,
+    Scalar rho0,
+    bool has_wall_velocity,
+    bool from_post_collision);
+void launch_curved_wrench_delta_3d(
+    const CudaBuffers3D& buf,
+    BoundaryCondition boundary,
+    Scalar rho0,
+    bool has_wall_velocity,
+    double ref_x,
+    double ref_y,
+    double ref_z);
+void launch_curved_body_wrenches_delta_3d(
+    const CudaBuffers3D& buf,
+    BoundaryCondition boundary,
+    Scalar rho0,
+    bool has_wall_velocity,
+    double ref_x,
+    double ref_y,
+    double ref_z);
+
 } // namespace aero_rl::cuda::d3q19

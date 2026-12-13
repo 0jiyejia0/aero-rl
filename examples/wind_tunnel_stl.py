@@ -34,6 +34,7 @@ from aero_rl import (
     export_solver_vti,
     export_vtp,
     load_stl,
+    mesh_curved_links,
     place_mesh_in_tunnel,
     sample_surface_cp,
     voxelize_mesh,
@@ -96,6 +97,7 @@ def _quiescent_gauge_offset(
     mask: NDArray[np.uint8],
     ref_pt: tuple[float, float, float],
     boundary: BoundaryCondition,
+    curved_links: tuple[NDArray[np.intp], NDArray[np.uint8], NDArray[np.float32]] | None = None,
 ) -> NDArray[np.float64]:
     """Measure exact ambient hydrostatic wrench on open ground-contacting faces (u_inlet = 0)."""
     nx, ny, nz = grid
@@ -110,6 +112,8 @@ def _quiescent_gauge_offset(
     )
     s0 = create_solver(backend, cfg0)
     s0.set_obstacle_mask(mask)
+    if curved_links is not None:
+        s0.set_curved_boundary_links(*curved_links)
     s0.reset()
     s0.step(1)
     return _wrench_vec(s0.compute_wrench(*ref_pt))
@@ -165,6 +169,7 @@ def run_stl_wind_tunnel(
     x_front: float | None = None,
     ground_clearance: float | None = 0.0,
     include_surface: bool = True,
+    curved: bool = False,
     reynolds_l: float = 2000.0,
     u_inlet: float = 0.06,
     smagorinsky_cs: float = 0.18,
@@ -215,14 +220,20 @@ def run_stl_wind_tunnel(
         allow_ground_touch=ground_touch,
         include_surface=include_surface,
     )
+    curved_links: tuple[NDArray[np.intp], NDArray[np.uint8], NDArray[np.float32]] | None = None
+    if curved:
+        curved_links = mesh_curved_links(placed, mask)
     dt_prep = time.perf_counter() - t_load
 
     ext = placed.bounds_max - placed.bounds_min
+    curved_tag = (
+        f" | bouzidi_links={curved_links[0].shape[0]:,}" if curved_links is not None else ""
+    )
     print(
         f"[{label}] loaded {raw_mesh.n_triangles:,} tris, aligned (nose={r_nose}, up={r_up}) -> "
         f"L={ext[0]:.1f}, H={ext[1]:.1f}, W={ext[2]:.1f} | A_front={placement.frontal_area:.1f} "
-        f"(blockage={placement.blockage_ratio:.2%}) | solid={int(np.count_nonzero(mask)):,} "
-        f"({dt_prep:.2f}s)"
+        f"(blockage={placement.blockage_ratio:.2%}) | solid={int(np.count_nonzero(mask)):,}"
+        f"{curved_tag} ({dt_prep:.2f}s)"
     )
 
     if mask_check and out_dir is not None:
@@ -235,7 +246,9 @@ def run_stl_wind_tunnel(
         else BoundaryCondition.ChannelFreeSlip
     )
     w0_vec = (
-        _quiescent_gauge_offset(resolved_backend, grid, mask, placement.ref_point, boundary)
+        _quiescent_gauge_offset(
+            resolved_backend, grid, mask, placement.ref_point, boundary, curved_links=curved_links
+        )
         if ground_touch
         else np.zeros(6, dtype=np.float64)
     )
@@ -255,6 +268,8 @@ def run_stl_wind_tunnel(
     )
     solver = create_solver(resolved_backend, cfg)
     solver.set_obstacle_mask(mask)
+    if curved_links is not None:
+        solver.set_curved_boundary_links(*curved_links)
     solver.reset()
 
     t_sim = time.perf_counter()
@@ -333,6 +348,8 @@ def run_stl_wind_tunnel(
         "planform_area": placement.planform_area,
         "blockage_ratio": placement.blockage_ratio,
         "solid_cells": int(np.count_nonzero(mask)),
+        "curved": curved,
+        "curved_links": int(curved_links[0].shape[0]) if curved_links is not None else 0,
         "reynolds_l": reynolds_l,
         "smagorinsky_cs": smagorinsky_cs,
         "total_steps": total_steps,
@@ -377,6 +394,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--gif-path", type=Path, default=Path("docs/assets/stl_car_wind_tunnel.gif"))
     p.add_argument("--keyframes-dir", type=Path, default=None)
     p.add_argument("--export-vtk", action="store_true")
+    p.add_argument("--curved", action="store_true", help="Enable 2nd-order Bouzidi STL boundaries.")
     p.add_argument("--mask-check", action="store_true")
     p.add_argument("--no-pyvista", action="store_true")
     return p.parse_args()
@@ -393,6 +411,7 @@ if __name__ == "__main__":
         grid=tuple(a.grid),
         target_length=a.target_length,
         ground_clearance=None if a.free_stream else a.ground_clearance,
+        curved=a.curved,
         reynolds_l=a.reynolds,
         u_inlet=a.u_inlet,
         smagorinsky_cs=a.cs,

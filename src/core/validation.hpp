@@ -314,4 +314,168 @@ inline void validate_env_index(std::size_t env_id, std::size_t batch_size) {
     return env_nonzero;
 }
 
+// Compact packed sparse Bouzidi (2001) curved boundary links grouped by unique fluid cell:
+//   cells[m]: flat row-major index of the m-th unique curved near-wall fluid cell (ascending)
+//   q[m * (Q - 1) + (dir - 1)]: sub-grid wall distance in (0, 1] for outgoing dir in [1, Q - 1],
+//                               or 0.0f when link (cells[m], dir) uses regular pull / half-way BB.
+struct PackedCurvedLinks {
+    std::vector<std::size_t> cells;
+    std::vector<Scalar> q;
+};
+
+namespace curved_detail {
+
+struct RawCurvedLink {
+    std::size_t cell = 0;
+    std::uint8_t dir = 0;
+    Scalar q = Scalar{0};
+};
+
+// Shared validator & packer for 2D (Q=9) and 3D (Q=19) Bouzidi links (strong exception safety).
+template <int kQ>
+[[nodiscard]] inline PackedCurvedLinks pack_and_validate_curved_links(
+    const std::uint8_t* mask,
+    std::size_t nx,
+    std::size_t ny,
+    std::size_t nz,
+    BoundaryCondition boundary,
+    const std::array<int, kQ>& cx,
+    const std::array<int, kQ>& cy,
+    const std::array<int, kQ>& cz,
+    const std::size_t* fluid_cells,
+    const std::uint8_t* dirs,
+    const Scalar* q_values,
+    std::size_t count) {
+    PackedCurvedLinks out;
+    if (count == 0) {
+        return out;
+    }
+    if (fluid_cells == nullptr || dirs == nullptr || q_values == nullptr) {
+        throw std::invalid_argument(
+            "Curved boundary fluid_cells, dirs, and q_values pointers must not be null.");
+    }
+
+    const std::size_t num_cells = nx * ny * nz;
+    const std::size_t plane = nx * ny;
+    const auto nx_s = static_cast<std::ptrdiff_t>(nx);
+    const auto ny_s = static_cast<std::ptrdiff_t>(ny);
+    const auto nz_s = static_cast<std::ptrdiff_t>(nz);
+    const bool periodic = (boundary == BoundaryCondition::Periodic);
+
+    std::vector<RawCurvedLink> entries;
+    entries.reserve(count);
+    for (std::size_t k = 0; k < count; ++k) {
+        const std::size_t xf = fluid_cells[k];
+        if (xf >= num_cells) {
+            throw std::invalid_argument("Curved boundary fluid cell index is out of bounds.");
+        }
+        if (mask[xf] != 0) {
+            throw std::invalid_argument(
+                "Curved boundary fluid cell must refer to a fluid cell (mask == 0).");
+        }
+        const std::uint8_t dir = dirs[k];
+        if (dir < 1 || dir >= kQ) {
+            throw std::invalid_argument(
+                "Curved boundary lattice direction must be in [1, Q - 1].");
+        }
+        const Scalar q = q_values[k];
+        if (!std::isfinite(q) || q <= Scalar{0} || q > Scalar{1}) {
+            throw std::invalid_argument(
+                "Curved boundary wall distance q must be finite and in (0, 1].");
+        }
+
+        const auto z = static_cast<std::ptrdiff_t>(xf / plane);
+        const std::size_t rem = xf - static_cast<std::size_t>(z) * plane;
+        const auto y = static_cast<std::ptrdiff_t>(rem / nx);
+        const auto x = static_cast<std::ptrdiff_t>(rem - static_cast<std::size_t>(y) * nx);
+
+        std::ptrdiff_t nbx = x + cx[dir];
+        std::ptrdiff_t nby = y + cy[dir];
+        std::ptrdiff_t nbz = z + cz[dir];
+        if (periodic) {
+            nbx = (nbx + nx_s) % nx_s;
+            nby = (nby + ny_s) % ny_s;
+            nbz = (nbz + nz_s) % nz_s;
+        } else if (nbx < 0 || nbx >= nx_s || nby < 0 || nby >= ny_s ||
+                   nbz < 0 || nbz >= nz_s) {
+            throw std::invalid_argument(
+                "Curved boundary solid neighbor (xf + c_dir) is out of domain bounds.");
+        }
+        const auto xs = static_cast<std::size_t>((nbz * ny_s + nby) * nx_s + nbx);
+        if (mask[xs] == 0) {
+            throw std::invalid_argument(
+                "Curved boundary neighbor (xf + c_dir) must be a solid obstacle cell (mask != 0).");
+        }
+        entries.push_back(RawCurvedLink{xf, dir, q});
+    }
+
+    std::sort(entries.begin(), entries.end(), [](const RawCurvedLink& a, const RawCurvedLink& b) {
+        return (a.cell != b.cell) ? (a.cell < b.cell) : (a.dir < b.dir);
+    });
+    for (std::size_t k = 1; k < entries.size(); ++k) {
+        if (entries[k].cell == entries[k - 1].cell && entries[k].dir == entries[k - 1].dir) {
+            throw std::invalid_argument(
+                "Duplicate (fluid_cell, dir) pair in set_curved_boundary_links.");
+        }
+    }
+
+    constexpr std::size_t kStride = static_cast<std::size_t>(kQ - 1);
+    std::size_t unique_cells = 0;
+    for (std::size_t k = 0; k < entries.size(); ++k) {
+        if (k == 0 || entries[k].cell != entries[k - 1].cell) {
+            ++unique_cells;
+        }
+    }
+    out.cells.reserve(unique_cells);
+    out.q.assign(unique_cells * kStride, Scalar{0});
+
+    std::size_t cur_slot = 0;
+    for (std::size_t k = 0; k < entries.size(); ++k) {
+        if (k == 0 || entries[k].cell != entries[k - 1].cell) {
+            cur_slot = out.cells.size();
+            out.cells.push_back(entries[k].cell);
+        }
+        out.q[cur_slot * kStride + static_cast<std::size_t>(entries[k].dir - 1)] = entries[k].q;
+    }
+    return out;
+}
+
+} // namespace curved_detail
+
+[[nodiscard]] inline PackedCurvedLinks pack_and_validate_curved_links_2d(
+    const std::uint8_t* mask,
+    std::size_t nx,
+    std::size_t ny,
+    BoundaryCondition boundary,
+    const std::size_t* fluid_cells,
+    const std::uint8_t* dirs,
+    const Scalar* q_values,
+    std::size_t count) {
+    constexpr std::array<int, 9> kCx2 = {0, 1, 0, -1, 0, 1, -1, -1, 1};
+    constexpr std::array<int, 9> kCy2 = {0, 0, 1, 0, -1, 1, 1, -1, -1};
+    constexpr std::array<int, 9> kCz2 = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+    return curved_detail::pack_and_validate_curved_links<9>(
+        mask, nx, ny, 1, boundary, kCx2, kCy2, kCz2, fluid_cells, dirs, q_values, count);
+}
+
+[[nodiscard]] inline PackedCurvedLinks pack_and_validate_curved_links_3d(
+    const std::uint8_t* mask,
+    std::size_t nx,
+    std::size_t ny,
+    std::size_t nz,
+    BoundaryCondition boundary,
+    const std::size_t* fluid_cells,
+    const std::uint8_t* dirs,
+    const Scalar* q_values,
+    std::size_t count) {
+    constexpr std::array<int, 19> kCx3 = {
+        0, 1, -1, 0, 0, 0, 0, 1, -1, 1, -1, 1, -1, 1, -1, 0, 0, 0, 0};
+    constexpr std::array<int, 19> kCy3 = {
+        0, 0, 0, 1, -1, 0, 0, 1, -1, -1, 1, 0, 0, 0, 0, 1, -1, 1, -1};
+    constexpr std::array<int, 19> kCz3 = {
+        0, 0, 0, 0, 0, 1, -1, 0, 0, 0, 0, 1, -1, -1, 1, 1, -1, -1, 1};
+    return curved_detail::pack_and_validate_curved_links<19>(
+        mask, nx, ny, nz, boundary, kCx3, kCy3, kCz3, fluid_cells, dirs, q_values, count);
+}
+
 } // namespace aero_rl::detail

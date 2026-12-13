@@ -47,11 +47,13 @@ void CpuSolver3D::reset() {
     }
     step_count_ = 0;
     diverged_ = false;
+    grid_.curved_f_star_valid = false;
 }
 
 void CpuSolver3D::set_obstacle_mask(const std::uint8_t* mask, std::size_t size) {
     detail::validate_obstacle_mask(mask, size, grid_.num_cells, /*is_3d=*/true);
     clear_wall_velocities();
+    clear_curved_boundaries();
 
     present_body_ids_.fill(false);
     for (std::size_t idx = 0; idx < grid_.num_cells; ++idx) {
@@ -109,6 +111,31 @@ void CpuSolver3D::set_wall_velocity_cells(
     has_wall_velocity_ = true;
 }
 
+void CpuSolver3D::clear_curved_boundaries() {
+    grid_.curved_cells.clear();
+    grid_.curved_q.clear();
+    grid_.curved_f_star_out.clear();
+    grid_.curved_f_star_valid = false;
+}
+
+void CpuSolver3D::set_curved_boundary_links(
+    const std::size_t* fluid_cells,
+    const std::uint8_t* dirs,
+    const Scalar* q_values,
+    std::size_t count) {
+    if (count == 0) {
+        clear_curved_boundaries();
+        return;
+    }
+    auto packed = detail::pack_and_validate_curved_links_3d(
+        grid_.mask.data(), grid_.nx, grid_.ny, grid_.nz, config_.boundary,
+        fluid_cells, dirs, q_values, count);
+    grid_.curved_cells = std::move(packed.cells);
+    grid_.curved_q = std::move(packed.q);
+    grid_.curved_f_star_out.assign(grid_.curved_q.size(), Scalar{0});
+    grid_.curved_f_star_valid = false;
+}
+
 void CpuSolver3D::save_snapshot() {
     if (diverged_) {
         throw std::runtime_error("Cannot save snapshot from a diverged solver state.");
@@ -133,6 +160,10 @@ void CpuSolver3D::save_snapshot() {
         snapshot_.wall_uy[k] = grid_.wall_uy[idx];
         snapshot_.wall_uz[k] = grid_.wall_uz[idx];
     }
+    snapshot_.curved_cells = grid_.curved_cells;
+    snapshot_.curved_q = grid_.curved_q;
+    snapshot_.curved_f_star_out = grid_.curved_f_star_out;
+    snapshot_.curved_f_star_valid = grid_.curved_f_star_valid;
     snapshot_.valid = true;
 }
 
@@ -165,6 +196,10 @@ void CpuSolver3D::restore_snapshot() {
         }
         has_wall_velocity_ = true;
     }
+    grid_.curved_cells = snapshot_.curved_cells;
+    grid_.curved_q = snapshot_.curved_q;
+    grid_.curved_f_star_out = snapshot_.curved_f_star_out;
+    grid_.curved_f_star_valid = snapshot_.curved_f_star_valid;
 }
 
 void CpuSolver3D::step(std::size_t n_steps) {
@@ -174,6 +209,9 @@ void CpuSolver3D::step(std::size_t n_steps) {
     run_fused_steps_3d(
         grid_, collision_mode_, config_.boundary, has_wall_velocity_,
         config_.rho0, config_.u_inlet, collide_params_, n_steps, step_count_, diverged_);
+    if (!diverged_ && !grid_.curved_cells.empty()) {
+        grid_.curved_f_star_valid = true;
+    }
 }
 
 FieldView CpuSolver3D::density() const noexcept {
@@ -239,10 +277,14 @@ ForceStats CpuSolver3D::step_and_sample_forces(
     if (diverged_) {
         return ForceStats{0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, true};
     }
-    return run_fused_step_and_sample_3d(
+    const ForceStats stats = run_fused_step_and_sample_3d(
         grid_, collision_mode_, config_.boundary, has_wall_velocity_,
         config_.rho0, config_.u_inlet, collide_params_,
         total_steps, sample_window, sample_stride, step_count_, diverged_);
+    if (!diverged_ && !grid_.curved_cells.empty()) {
+        grid_.curved_f_star_valid = true;
+    }
+    return stats;
 }
 
 double CpuSolver3D::total_mass() const {

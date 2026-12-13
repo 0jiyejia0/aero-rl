@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "core/cpu/d2q9/curved.hpp"
 #include "core/cpu/omp_utils.hpp"
 
 namespace aero_rl::cpu {
@@ -33,6 +34,12 @@ ForceResult compute_obstacle_forces_impl(
     for (std::ptrdiff_t y = 0; y < ny; ++y) {
         accumulate_row_force_2d<kMovingWall, kFromPostCollision>(
             *grid.f_curr, grid, periodic, rho0, y, fx, fy);
+    }
+    if (grid.curved_cell_count > 0 && grid.curved_f_star_out != nullptr) {
+        for (std::size_t m = 0; m < grid.curved_cell_count; ++m) {
+            accumulate_curved_force_delta_2d<kMovingWall, kFromPostCollision>(
+                *grid.f_curr, grid, m, periodic, rho0, fx, fy);
+        }
     }
 
     if (!std::isfinite(fx) || !std::isfinite(fy)) {
@@ -105,6 +112,12 @@ WrenchResult compute_obstacle_wrench_impl(
                 fy += dfy;
                 mz += rx * dfy - ry * dfx;
             }
+        }
+    }
+    if (grid.curved_cell_count > 0 && grid.curved_f_star_out != nullptr) {
+        for (std::size_t m = 0; m < grid.curved_cell_count; ++m) {
+            accumulate_curved_wrench_delta_2d<kMovingWall>(
+                f_buf, grid, m, periodic, rho0, ref_x, ref_y, fx, fy, mz);
         }
     }
 
@@ -196,6 +209,12 @@ std::vector<BodyWrenchResult> compute_obstacle_body_wrenches_impl(
                     total_w[id][2] += local_w[id][2];
                 }
             }
+        }
+    }
+    if (grid.curved_cell_count > 0 && grid.curved_f_star_out != nullptr) {
+        for (std::size_t m = 0; m < grid.curved_cell_count; ++m) {
+            accumulate_curved_body_wrench_delta_2d<kMovingWall>(
+                f_buf, grid, m, periodic, rho0, ref_x, ref_y, total_w);
         }
     }
 

@@ -59,11 +59,13 @@ void CudaSolver::reset() {
     step_count_ = 0;
     diverged_ = false;
     host_fields_dirty_ = true;
+    curved_f_star_valid_ = false;
 }
 
 void CudaSolver::set_obstacle_mask(const std::uint8_t* mask, std::size_t size) {
     detail::validate_obstacle_mask(mask, size, buffers_.num_cells, /*is_3d=*/false);
     clear_wall_velocities();
+    clear_curved_boundaries();
     std::copy(mask, mask + size, h_mask_.begin());
     detail::collect_active_body_ids(h_mask_.data(), size, present_body_ids_);
 
@@ -131,12 +133,63 @@ void CudaSolver::set_wall_velocity_cells(
     upload_sparse_wall_velocities(indices, ux, uy, count);
 }
 
+void CudaSolver::clear_curved_boundaries() {
+    buffers_.curved_cell_count = 0;
+    active_curved_cells_.clear();
+    active_curved_q_.clear();
+    curved_f_star_valid_ = false;
+}
+
+void CudaSolver::upload_curved_links(
+    const std::vector<std::size_t>& cells, const std::vector<Scalar>& q_packed) {
+    const std::size_t m = cells.size();
+    if (m == 0) {
+        clear_curved_boundaries();
+        return;
+    }
+    buffers_.ensure_curved_capacity(m);
+    AERO_CUDA_CHECK(cudaMemcpyAsync(
+        buffers_.d_curved_cells, cells.data(), m * sizeof(std::size_t),
+        cudaMemcpyHostToDevice, buffers_.stream));
+    AERO_CUDA_CHECK(cudaMemcpyAsync(
+        buffers_.d_curved_q, q_packed.data(), q_packed.size() * sizeof(Scalar),
+        cudaMemcpyHostToDevice, buffers_.stream));
+    AERO_CUDA_CHECK(cudaStreamSynchronize(buffers_.stream));
+    buffers_.curved_cell_count = m;
+    active_curved_cells_ = cells;
+    active_curved_q_ = q_packed;
+}
+
+void CudaSolver::set_curved_boundary_links(
+    const std::size_t* fluid_cells,
+    const std::uint8_t* dirs,
+    const Scalar* q_values,
+    std::size_t count) {
+    if (count == 0) {
+        clear_curved_boundaries();
+        return;
+    }
+    auto packed = detail::pack_and_validate_curved_links_2d(
+        h_mask_.data(), buffers_.nx, buffers_.ny, config_.boundary,
+        fluid_cells, dirs, q_values, count);
+    upload_curved_links(packed.cells, packed.q);
+    curved_f_star_valid_ = false;
+}
+
 void CudaSolver::save_snapshot() {
     if (diverged_) {
         throw std::runtime_error("Cannot save snapshot from a diverged solver state.");
     }
     buffers_.ensure_snapshot_allocated();
     buffers_.copy_state_to_snapshot();
+    if (buffers_.curved_cell_count > 0 && curved_f_star_valid_) {
+        buffers_.ensure_snap_curved_capacity(buffers_.curved_cell_count);
+        const std::size_t bytes =
+            buffers_.curved_cell_count * static_cast<std::size_t>(kQ - 1) * sizeof(Scalar);
+        AERO_CUDA_CHECK(cudaMemcpyAsync(
+            buffers_.d_snap_curved_f_star_out, buffers_.d_curved_f_star_out,
+            bytes, cudaMemcpyDeviceToDevice, buffers_.stream));
+    }
     AERO_CUDA_CHECK(cudaGetLastError());
 
     snap_step_count_ = step_count_;
@@ -144,6 +197,9 @@ void CudaSolver::save_snapshot() {
     snap_wall_indices_ = active_wall_indices_;
     snap_wall_ux_ = active_wall_ux_;
     snap_wall_uy_ = active_wall_uy_;
+    snap_curved_cells_ = active_curved_cells_;
+    snap_curved_q_ = active_curved_q_;
+    snap_curved_f_star_valid_ = curved_f_star_valid_;
     has_snapshot_ = true;
 }
 
@@ -165,6 +221,22 @@ void CudaSolver::restore_snapshot() {
         upload_sparse_wall_velocities(
             snap_wall_indices_.data(), snap_wall_ux_.data(),
             snap_wall_uy_.data(), snap_wall_indices_.size());
+    }
+    if (snap_curved_cells_.empty()) {
+        clear_curved_boundaries();
+    } else {
+        // Fast path: skip H2D topology upload when curved links match the active topology.
+        if (snap_curved_cells_ != active_curved_cells_ || snap_curved_q_ != active_curved_q_) {
+            upload_curved_links(snap_curved_cells_, snap_curved_q_);
+        }
+        curved_f_star_valid_ = snap_curved_f_star_valid_;
+        if (curved_f_star_valid_) {
+            const std::size_t bytes =
+                buffers_.curved_cell_count * static_cast<std::size_t>(kQ - 1) * sizeof(Scalar);
+            AERO_CUDA_CHECK(cudaMemcpyAsync(
+                buffers_.d_curved_f_star_out, buffers_.d_snap_curved_f_star_out,
+                bytes, cudaMemcpyDeviceToDevice, buffers_.stream));
+        }
     }
 }
 
@@ -192,6 +264,11 @@ void CudaSolver::step(std::size_t n_steps) {
         launch_fused_pull_collide(
             buffers_, collision_mode_, config_.boundary, has_wall_velocity_,
             config_.rho0, config_.u_inlet, collide_params_);
+        if (buffers_.curved_cell_count > 0) {
+            launch_curved_fused_pull_collide(
+                buffers_, collision_mode_, config_.boundary, has_wall_velocity_,
+                config_.rho0, config_.u_inlet, collide_params_);
+        }
         buffers_.swap_populations();
         ++step_count_;
         ++since_check;
@@ -209,10 +286,17 @@ void CudaSolver::step(std::size_t n_steps) {
     // Epilogue: stream last step, apply inline Zou-He, write pre-collision f_next + global macros.
     launch_epilogue_pull_macro(
         buffers_, config_.boundary, has_wall_velocity_, config_.rho0, config_.u_inlet);
+    if (buffers_.curved_cell_count > 0) {
+        launch_curved_epilogue_pull_macro(
+            buffers_, config_.boundary, has_wall_velocity_, config_.rho0, config_.u_inlet);
+    }
     buffers_.swap_populations();
     ++step_count_;
     sync_diverged_flag();
     host_fields_dirty_ = true;
+    if (!diverged_ && buffers_.curved_cell_count > 0) {
+        curved_f_star_valid_ = true;
+    }
 }
 
 bool CudaSolver::sync_host_fields_if_needed() const noexcept {
@@ -307,6 +391,11 @@ ForceResult CudaSolver::compute_forces() {
     launch_momentum_exchange_forces(
         buffers_, config_.boundary, config_.rho0, has_wall_velocity_,
         /*from_post_collision=*/false);
+    if (buffers_.curved_cell_count > 0 && curved_f_star_valid_) {
+        launch_curved_force_delta(
+            buffers_, config_.boundary, config_.rho0, has_wall_velocity_,
+            /*from_post_collision=*/false);
+    }
     AERO_CUDA_CHECK(cudaGetLastError());
     AERO_CUDA_CHECK(cudaMemcpyAsync(
         buffers_.h_force_accum, buffers_.d_force_accum, 2 * sizeof(double),
@@ -332,6 +421,10 @@ WrenchResult CudaSolver::compute_wrench(double ref_x, double ref_y, double ref_z
         cudaMemsetAsync(buffers_.d_wrench_accum, 0, 6 * sizeof(double), buffers_.stream));
     launch_momentum_exchange_wrench(
         buffers_, config_.boundary, config_.rho0, has_wall_velocity_, ref_x, ref_y);
+    if (buffers_.curved_cell_count > 0 && curved_f_star_valid_) {
+        launch_curved_wrench_delta(
+            buffers_, config_.boundary, config_.rho0, has_wall_velocity_, ref_x, ref_y);
+    }
     AERO_CUDA_CHECK(cudaGetLastError());
     AERO_CUDA_CHECK(cudaMemcpyAsync(
         buffers_.h_wrench_accum, buffers_.d_wrench_accum, 6 * sizeof(double),
@@ -369,6 +462,10 @@ std::vector<BodyWrenchResult> CudaSolver::compute_body_wrenches(
     AERO_CUDA_CHECK(cudaMemsetAsync(buffers_.d_body_wrenches, 0, kBodyBytes, buffers_.stream));
     launch_momentum_exchange_body_wrenches(
         buffers_, config_.boundary, config_.rho0, has_wall_velocity_, ref_x, ref_y);
+    if (buffers_.curved_cell_count > 0 && curved_f_star_valid_) {
+        launch_curved_body_wrenches_delta(
+            buffers_, config_.boundary, config_.rho0, has_wall_velocity_, ref_x, ref_y);
+    }
     AERO_CUDA_CHECK(cudaGetLastError());
     AERO_CUDA_CHECK(cudaMemcpyAsync(
         buffers_.h_body_wrenches, buffers_.d_body_wrenches, kBodyBytes,
@@ -421,12 +518,22 @@ ForceStats CudaSolver::step_and_sample_forces(
             launch_momentum_exchange_forces(
                 buffers_, config_.boundary, config_.rho0, has_wall_velocity_,
                 /*from_post_collision=*/true);
+            if (buffers_.curved_cell_count > 0) {
+                launch_curved_force_delta(
+                    buffers_, config_.boundary, config_.rho0, has_wall_velocity_,
+                    /*from_post_collision=*/true);
+            }
             launch_accumulate_force_welford(buffers_);
             next_sample += sample_stride;
         }
         launch_fused_pull_collide(
             buffers_, collision_mode_, config_.boundary, has_wall_velocity_,
             config_.rho0, config_.u_inlet, collide_params_);
+        if (buffers_.curved_cell_count > 0) {
+            launch_curved_fused_pull_collide(
+                buffers_, collision_mode_, config_.boundary, has_wall_velocity_,
+                config_.rho0, config_.u_inlet, collide_params_);
+        }
         buffers_.swap_populations();
         ++step_count_;
         ++since_check;
@@ -443,6 +550,10 @@ ForceStats CudaSolver::step_and_sample_forces(
     // Epilogue restores pre-collision state for step total_steps, then records the final sample.
     launch_epilogue_pull_macro(
         buffers_, config_.boundary, has_wall_velocity_, config_.rho0, config_.u_inlet);
+    if (buffers_.curved_cell_count > 0) {
+        launch_curved_epilogue_pull_macro(
+            buffers_, config_.boundary, has_wall_velocity_, config_.rho0, config_.u_inlet);
+    }
     buffers_.swap_populations();
     ++step_count_;
 
@@ -451,6 +562,11 @@ ForceStats CudaSolver::step_and_sample_forces(
     launch_momentum_exchange_forces(
         buffers_, config_.boundary, config_.rho0, has_wall_velocity_,
         /*from_post_collision=*/false);
+    if (buffers_.curved_cell_count > 0) {
+        launch_curved_force_delta(
+            buffers_, config_.boundary, config_.rho0, has_wall_velocity_,
+            /*from_post_collision=*/false);
+    }
     launch_accumulate_force_welford(buffers_);
 
     AERO_CUDA_CHECK(cudaGetLastError());
@@ -466,6 +582,9 @@ ForceStats CudaSolver::step_and_sample_forces(
     if (*buffers_.h_diverged != 0) {
         diverged_ = true;
         return ForceStats{0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, true};
+    }
+    if (buffers_.curved_cell_count > 0) {
+        curved_f_star_valid_ = true;
     }
 
     const double fx_mean = buffers_.h_force_stats[1];

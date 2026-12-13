@@ -25,6 +25,12 @@ public:
         const Scalar* uz,
         std::size_t count) override;
     void clear_wall_velocities() override;
+    void set_curved_boundary_links(
+        const std::size_t* fluid_cells,
+        const std::uint8_t* dirs,
+        const Scalar* q_values,
+        std::size_t count) override;
+    void clear_curved_boundaries() override;
     void save_snapshot() override;
     void restore_snapshot() override;
     [[nodiscard]] bool has_snapshot() const noexcept override { return snapshot_.valid; }
@@ -74,6 +80,7 @@ private:
     std::size_t step_count_ = 0;
     bool diverged_ = false;
     bool has_wall_velocity_ = false;
+    bool curved_f_star_valid_ = false;
     std::array<bool, 256> present_body_ids_{};
     std::vector<std::size_t> active_wall_indices_;
     CpuSnapshot snapshot_;

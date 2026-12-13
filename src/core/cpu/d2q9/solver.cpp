@@ -47,11 +47,13 @@ void CpuSolver::reset() {
     }
     step_count_ = 0;
     diverged_ = false;
+    curved_f_star_valid_ = false;
 }
 
 void CpuSolver::set_obstacle_mask(const std::uint8_t* mask, std::size_t size) {
     detail::validate_obstacle_mask(mask, size, grid_.num_cells, /*is_3d=*/false);
     clear_wall_velocities();
+    clear_curved_boundaries();
 
     present_body_ids_.fill(false);
     for (std::size_t idx = 0; idx < grid_.num_cells; ++idx) {
@@ -107,6 +109,31 @@ void CpuSolver::set_wall_velocity_cells(
     has_wall_velocity_ = true;
 }
 
+void CpuSolver::clear_curved_boundaries() {
+    grid_.curved_cells.clear();
+    grid_.curved_q.clear();
+    grid_.curved_f_star_out.clear();
+    curved_f_star_valid_ = false;
+}
+
+void CpuSolver::set_curved_boundary_links(
+    const std::size_t* fluid_cells,
+    const std::uint8_t* dirs,
+    const Scalar* q_values,
+    std::size_t count) {
+    if (count == 0) {
+        clear_curved_boundaries();
+        return;
+    }
+    auto packed = detail::pack_and_validate_curved_links_2d(
+        grid_.mask.data(), grid_.nx, grid_.ny, config_.boundary,
+        fluid_cells, dirs, q_values, count);
+    grid_.curved_cells = std::move(packed.cells);
+    grid_.curved_q = std::move(packed.q);
+    grid_.curved_f_star_out.assign(grid_.curved_q.size(), Scalar{0});
+    curved_f_star_valid_ = false;
+}
+
 void CpuSolver::save_snapshot() {
     if (diverged_) {
         throw std::runtime_error("Cannot save snapshot from a diverged solver state.");
@@ -128,6 +155,10 @@ void CpuSolver::save_snapshot() {
         snapshot_.wall_ux[k] = grid_.wall_ux[idx];
         snapshot_.wall_uy[k] = grid_.wall_uy[idx];
     }
+    snapshot_.curved_cells = grid_.curved_cells;
+    snapshot_.curved_q = grid_.curved_q;
+    snapshot_.curved_f_star_out = grid_.curved_f_star_out;
+    snapshot_.curved_f_star_valid = curved_f_star_valid_;
     snapshot_.valid = true;
 }
 
@@ -158,6 +189,10 @@ void CpuSolver::restore_snapshot() {
         }
         has_wall_velocity_ = true;
     }
+    grid_.curved_cells = snapshot_.curved_cells;
+    grid_.curved_q = snapshot_.curved_q;
+    grid_.curved_f_star_out = snapshot_.curved_f_star_out;
+    curved_f_star_valid_ = snapshot_.curved_f_star_valid;
 }
 
 void CpuSolver::step(std::size_t n_steps) {
@@ -167,6 +202,9 @@ void CpuSolver::step(std::size_t n_steps) {
     run_fused_steps_2d(
         grid_.slice(), collision_mode_, config_.boundary, has_wall_velocity_,
         config_.rho0, config_.u_inlet, collide_params_, n_steps, step_count_, diverged_);
+    if (!diverged_ && !grid_.curved_cells.empty()) {
+        curved_f_star_valid_ = true;
+    }
 }
 
 FieldView CpuSolver::density() const noexcept {
@@ -185,8 +223,12 @@ ForceResult CpuSolver::compute_forces() {
     if (diverged_ || step_count_ == 0) {
         return ForceResult{0.0, 0.0};
     }
+    CpuGridSlice slice = grid_.slice();
+    if (!curved_f_star_valid_) {
+        slice.curved_f_star_out = nullptr;
+    }
     return compute_obstacle_forces(
-        grid_.slice(), config_.boundary, config_.rho0, has_wall_velocity_, diverged_,
+        slice, config_.boundary, config_.rho0, has_wall_velocity_, diverged_,
         /*from_post_collision=*/false);
 }
 
@@ -195,8 +237,12 @@ WrenchResult CpuSolver::compute_wrench(double ref_x, double ref_y, double ref_z)
     if (diverged_ || step_count_ == 0 || !detail::any_active_body_id(present_body_ids_)) {
         return WrenchResult{};
     }
+    CpuGridSlice slice = grid_.slice();
+    if (!curved_f_star_valid_) {
+        slice.curved_f_star_out = nullptr;
+    }
     return compute_obstacle_wrench(
-        grid_.slice(), config_.boundary, config_.rho0, has_wall_velocity_,
+        slice, config_.boundary, config_.rho0, has_wall_velocity_,
         ref_x, ref_y, diverged_);
 }
 
@@ -215,8 +261,12 @@ std::vector<BodyWrenchResult> CpuSolver::compute_body_wrenches(
         }
         return zeros;
     }
+    CpuGridSlice slice = grid_.slice();
+    if (!curved_f_star_valid_) {
+        slice.curved_f_star_out = nullptr;
+    }
     return compute_obstacle_body_wrenches(
-        grid_.slice(), present_body_ids_, config_.boundary, config_.rho0, has_wall_velocity_,
+        slice, present_body_ids_, config_.boundary, config_.rho0, has_wall_velocity_,
         ref_x, ref_y, diverged_);
 }
 
@@ -228,10 +278,14 @@ ForceStats CpuSolver::step_and_sample_forces(
     if (diverged_) {
         return ForceStats{0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, true};
     }
-    return run_fused_step_and_sample_2d(
+    const ForceStats stats = run_fused_step_and_sample_2d(
         grid_.slice(), collision_mode_, config_.boundary, has_wall_velocity_,
         config_.rho0, config_.u_inlet, collide_params_,
         total_steps, sample_window, sample_stride, step_count_, diverged_);
+    if (!diverged_ && !grid_.curved_cells.empty()) {
+        curved_f_star_valid_ = true;
+    }
+    return stats;
 }
 
 double CpuSolver::total_mass() const {

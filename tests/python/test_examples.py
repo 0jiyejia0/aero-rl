@@ -368,12 +368,40 @@ def test_wind_tunnel_stl_smoke(tmp_path: Path) -> None:
         png_path=png_path,
         gif_path=None,
         export_vtk=True,
+        curved=True,
         mask_check=True,
         use_pyvista=False,
     )
     assert res["nose_axis"] == "-y" and res["up_axis"] == "+z"
+    assert res["curved"] is True and res["curved_links"] > 0
     assert res["cd"] > 0.0 and np.isfinite(res["cl"]) and np.isfinite(res["cm"])
     assert png_path.exists() and png_path.stat().st_size > 0
     assert (tmp_path / "out" / "mask_check.png").exists()
     assert (tmp_path / "out" / "vtk" / "mini_car_flow.vti").exists()
     assert (tmp_path / "out" / "vtk" / "mini_car_surface.vtp").exists()
+
+
+def test_bouzidi_accuracy_demo_smoke(tmp_path: Path) -> None:
+    _ensure_examples_on_path()
+    import demo_bouzidi_accuracy
+
+    fig_path = tmp_path / "bouzidi_smoke.png"
+    summary, saved = demo_bouzidi_accuracy.run_demo(
+        backend="cpu",
+        nys_2d=(9, 13),
+        radii_3d=(4.3, 5.8),
+        shift_grid=(28, 14, 14),
+        shift_radius=2.6,
+        shift_steps=20,
+        n_shifts=3,
+        bench_grid=(24, 12, 12),
+        bench_radius=2.6,
+        bench_warmup=5,
+        bench_steps=10,
+        out_dir=tmp_path / "bouzidi",
+        fig_path=fig_path,
+    )
+    assert summary["poiseuille_2d"]["err_bouz"][-1] < summary["poiseuille_2d"]["err_stair"][-1]
+    assert summary["pipe_3d"]["err_bouz"][-1] < summary["pipe_3d"]["err_stair"][-1]
+    assert summary["throughput_3d"]["mlups_on"] > 0.0
+    assert saved.exists() and saved.stat().st_size > 0

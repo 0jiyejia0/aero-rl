@@ -123,6 +123,19 @@ public:
     // Clear all moving-wall velocities and revert to the stationary-wall fast path.
     virtual void clear_wall_velocities() = 0;
 
+    // Set sparse Bouzidi (2001) sub-grid wall distances q in (0, 1] for fluid-to-solid links.
+    // Entry k specifies fluid cell fluid_cells[k] (mask == 0), lattice direction dirs[k] in [1, Q-1]
+    // pointing to solid neighbor (xf + c_dir, mask != 0), and fractional distance q_values[k] in (0, 1].
+    // Unspecified solid links default to half-way bounce-back (q = 0.5). count == 0 clears curved links.
+    virtual void set_curved_boundary_links(
+        const std::size_t* fluid_cells,
+        const std::uint8_t* dirs,
+        const Scalar* q_values,
+        std::size_t count) = 0;
+
+    // Clear all curved boundary links and revert to the standard half-way bounce-back fast path.
+    virtual void clear_curved_boundaries() = 0;
+
     // Single-slot opaque state snapshot (lazy-allocated; VRAM D2D copy on CUDA).
     // save_snapshot() throws std::runtime_error if diverged; restore_snapshot() throws if empty.
     virtual void save_snapshot() = 0;

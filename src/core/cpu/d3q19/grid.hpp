@@ -74,6 +74,12 @@ struct CpuGrid3D {
     std::vector<Scalar> wall_uy;
     std::vector<Scalar> wall_uz;
 
+    // Lazy-allocated sparse Bouzidi (2001) curved boundary links (empty when inactive).
+    std::vector<std::size_t> curved_cells;
+    std::vector<Scalar> curved_q;
+    std::vector<Scalar> curved_f_star_out;
+    bool curved_f_star_valid = false;
+
     void allocate(std::size_t width, std::size_t height, std::size_t depth) {
         nx = width;
         ny = height;
@@ -93,6 +99,10 @@ struct CpuGrid3D {
         wall_ux.clear();
         wall_uy.clear();
         wall_uz.clear();
+        curved_cells.clear();
+        curved_q.clear();
+        curved_f_star_out.clear();
+        curved_f_star_valid = false;
     }
 
     void update_row_solid_flags() {
@@ -163,6 +173,10 @@ struct CpuSnapshot3D {
     std::vector<Scalar> wall_ux;
     std::vector<Scalar> wall_uy;
     std::vector<Scalar> wall_uz;
+    std::vector<std::size_t> curved_cells;
+    std::vector<Scalar> curved_q;
+    std::vector<Scalar> curved_f_star_out;
+    bool curved_f_star_valid = false;
 };
 
 // Maxwell-Boltzmann 2nd-order D3Q19 equilibrium distribution for a single cell.

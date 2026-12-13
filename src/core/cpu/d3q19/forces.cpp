@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "core/cpu/d3q19/curved.hpp"
 #include "core/cpu/omp_utils.hpp"
 
 namespace aero_rl::cpu::d3q19 {
@@ -36,6 +37,12 @@ ForceResult compute_obstacle_forces_impl(
         const auto y = static_cast<std::ptrdiff_t>(r - static_cast<std::size_t>(z) * ny);
         accumulate_row_force_3d<kMovingWall, kFromPostCollision>(
             grid.f_curr, grid, periodic, rho0, z, y, fx, fy, fz);
+    }
+    if (!grid.curved_cells.empty() && (kFromPostCollision || grid.curved_f_star_valid)) {
+        for (std::size_t m = 0; m < grid.curved_cells.size(); ++m) {
+            accumulate_curved_force_delta_3d<kMovingWall, kFromPostCollision>(
+                grid.f_curr, grid, m, periodic, rho0, fx, fy, fz);
+        }
     }
 
     if (!std::isfinite(fx) || !std::isfinite(fy) || !std::isfinite(fz)) {
@@ -124,6 +131,13 @@ WrenchResult compute_obstacle_wrench_impl(
                 my += rz * dfx - rx * dfz;
                 mz += rx * dfy - ry * dfx;
             }
+        }
+    }
+    if (!grid.curved_cells.empty() && grid.curved_f_star_valid) {
+        for (std::size_t m = 0; m < grid.curved_cells.size(); ++m) {
+            accumulate_curved_wrench_delta_3d<kMovingWall>(
+                grid.f_curr, grid, m, periodic, rho0, ref_x, ref_y, ref_z,
+                fx, fy, fz, mx, my, mz);
         }
     }
 
@@ -229,6 +243,12 @@ std::vector<BodyWrenchResult> compute_obstacle_body_wrenches_impl(
                     }
                 }
             }
+        }
+    }
+    if (!grid.curved_cells.empty() && grid.curved_f_star_valid) {
+        for (std::size_t m = 0; m < grid.curved_cells.size(); ++m) {
+            accumulate_curved_body_wrench_delta_3d<kMovingWall>(
+                grid.f_curr, grid, m, periodic, rho0, ref_x, ref_y, ref_z, total_w);
         }
     }
 

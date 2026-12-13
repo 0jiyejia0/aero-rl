@@ -25,6 +25,12 @@ public:
         const Scalar* uz,
         std::size_t count) override;
     void clear_wall_velocities() override;
+    void set_curved_boundary_links(
+        const std::size_t* fluid_cells,
+        const std::uint8_t* dirs,
+        const Scalar* q_values,
+        std::size_t count) override;
+    void clear_curved_boundaries() override;
     void save_snapshot() override;
     void restore_snapshot() override;
     [[nodiscard]] bool has_snapshot() const noexcept override { return has_snapshot_; }
@@ -69,6 +75,8 @@ public:
 private:
     void upload_sparse_wall_velocities(
         const std::size_t* indices, const Scalar* ux, const Scalar* uy, std::size_t count);
+    void upload_curved_links(
+        const std::vector<std::size_t>& cells, const std::vector<Scalar>& q_packed);
     void sync_diverged_flag();
     [[nodiscard]] bool sync_host_fields_if_needed() const noexcept;
 
@@ -84,6 +92,9 @@ private:
     std::vector<std::size_t> active_wall_indices_;
     std::vector<Scalar> active_wall_ux_;
     std::vector<Scalar> active_wall_uy_;
+    std::vector<std::size_t> active_curved_cells_;
+    std::vector<Scalar> active_curved_q_;
+    bool curved_f_star_valid_ = false;
     // Single-slot snapshot metadata (bulk fields live in VRAM inside buffers_).
     bool has_snapshot_ = false;
     std::size_t snap_step_count_ = 0;
@@ -91,6 +102,9 @@ private:
     std::vector<std::size_t> snap_wall_indices_;
     std::vector<Scalar> snap_wall_ux_;
     std::vector<Scalar> snap_wall_uy_;
+    std::vector<std::size_t> snap_curved_cells_;
+    std::vector<Scalar> snap_curved_q_;
+    bool snap_curved_f_star_valid_ = false;
     // Mutable because const noexcept FieldView accessors lazily populate the pinned host cache
     // and flag divergence on CUDA sync failure without silently returning stale data.
     mutable bool diverged_ = false;
