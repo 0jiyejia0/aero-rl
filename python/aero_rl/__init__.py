@@ -24,6 +24,11 @@ from aero_rl.curved_boundary import (
 )
 from aero_rl.cylinder_afc_env import CylinderAFCEnv
 from aero_rl.env import AirfoilOptEnv
+from aero_rl.ffd_3d import (
+    FFDLattice3D,
+    FFDParameterization,
+    make_fastback_body_meshes,
+)
 from aero_rl.geometry import (
     AirfoilParams,
     SplitterParams,
@@ -54,6 +59,7 @@ from aero_rl.render_3d import (
     render_3d_triview_frame,
 )
 from aero_rl.sphere3d_afc_env import Sphere3DAFCEnv
+from aero_rl.stl_opt_env import STLShapeOptEnv
 from aero_rl.vec_cylinder_afc_env import VectorizedCylinderAFCEnv
 from aero_rl.wake_env import WakeControlEnv
 from aero_rl.wing3d_env import Wing3DOptEnv
@@ -69,6 +75,8 @@ __all__ = [
     "CylinderAFCEnv",
     "DeviceFieldView",
     "DeviceType",
+    "FFDLattice3D",
+    "FFDParameterization",
     "ForceResult",
     "ForceStats",
     "IBatchedSolver",
@@ -76,6 +84,7 @@ __all__ = [
     "ProbeArray",
     "ProbeArray3D",
     "ProbeHistoryBuffer",
+    "STLShapeOptEnv",
     "SolverConfig",
     "Sphere3DAFCEnv",
     "SplitterParams",
@@ -103,6 +112,7 @@ __all__ = [
     "export_vti",
     "export_vtp",
     "load_stl",
+    "make_fastback_body_meshes",
     "mesh_curved_links",
     "naca4_mask",
     "place_mesh_in_tunnel",

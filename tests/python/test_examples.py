@@ -405,3 +405,45 @@ def test_bouzidi_accuracy_demo_smoke(tmp_path: Path) -> None:
     assert summary["pipe_3d"]["err_bouz"][-1] < summary["pipe_3d"]["err_stair"][-1]
     assert summary["throughput_3d"]["mlups_on"] > 0.0
     assert saved.exists() and saved.stat().st_size > 0
+
+
+def test_demo_stl_ffd_opt_smoke(tmp_path: Path) -> None:
+    _ensure_examples_on_path()
+    import demo_stl_ffd_opt
+
+    png_path = tmp_path / "ffd_smoke.png"
+    gif_path = tmp_path / "ffd_smoke.gif"
+    res = demo_stl_ffd_opt.run_demo(
+        backend="cpu",
+        seed=7,
+        grid=(44, 18, 20),
+        target_length=16.0,
+        stilt_diameter=0.10,
+        reynolds_l=60.0,
+        u_inlet=0.05,
+        smagorinsky_cs=0.14,
+        sponge=(6, 0.4),
+        n_sweep=3,
+        n_iters=1,
+        pop_size=2,
+        elite_k=1,
+        warmup_steps=10,
+        n_substeps=6,
+        force_avg_window=4,
+        force_sample_stride=2,
+        cold_warmup=10,
+        cold_avg=6,
+        cold_stride=2,
+        n_morph_keyframes=2,
+        out_dir=tmp_path / "ffd",
+        png_path=png_path,
+        gif_path=gif_path,
+        export_vtk=True,
+        use_pyvista=False,
+    )
+    assert res["cold_start"]["baseline"]["cd"] > 0.0
+    assert res["cold_start"]["cem"]["cd"] > 0.0
+    assert png_path.exists() and png_path.stat().st_size > 0
+    assert gif_path.exists() and gif_path.stat().st_size > 0
+    assert (tmp_path / "ffd" / "vtk" / "baseline_flow.vti").exists()
+    assert (tmp_path / "ffd" / "vtk" / "optimized_surface.vtp").exists()
