@@ -1,0 +1,133 @@
+# Installation, CLI Recipes & Testing Guide
+
+[← Back to README](../README.md) · [Showcase Gallery](SHOWCASE.md) · [Benchmarks](BENCHMARKS.md) · [Architecture Decisions](DECISIONS.md)
+
+## 1. Installation
+
+### Default Pure-CPU Editable Install (Zero CUDA Dependencies)
+
+```bash
+conda create -y -n aero-rl python=3.12 pip
+conda activate aero-rl
+pip install -e ".[dev]"
+```
+
+### Optional CUDA Backend Rebuild
+
+Requires an NVIDIA GPU and CUDA Toolkit (`nvcc`):
+
+```bash
+rm -rf _skbuild
+pip install --no-build-isolation -e ".[dev]" \
+  -Ccmake.define.ENABLE_CUDA=ON \
+  -Ccmake.define.CMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc
+```
+
+### Optional Extras (`[rl]` & `[viz3d]`)
+
+Core `import aero_rl` only loads `numpy` and `gymnasium`. Install optional extras only if needed:
+
+```bash
+# Deep RL scripts (PyTorch + Stable-Baselines3; install a CUDA PyTorch wheel first for GPU RL)
+pip install -e ".[rl]"
+
+# ParaView-style 3D perspective rendering (PyVista)
+pip install -e ".[viz3d]"   # or: pip install "pyvista>=0.44"
+```
+
+---
+
+## 2. Zero-PyTorch CFD & Optimization Demos
+
+All scripts below require only the base install (optional `pyvista` upgrades 3D figures; otherwise they fall back cleanly to `render_3d` slices):
+
+```bash
+# 3D STL + C1 FFD + 2nd-order Bouzidi automotive rear auto-shaping
+python examples/demo_stl_ffd_opt.py --backend auto --out-dir outputs/stl_ffd_opt
+
+# Drop-in GPU 3D virtual wind tunnel on ANY external .stl model (+ optional Bouzidi & ParaView VTK)
+python examples/wind_tunnel_stl.py --stl your_model.stl --curved --export-vtk
+python examples/wind_tunnel_stl.py --stl path/to/aston_martin_amr23.stl \
+  --name "Aston Martin F1 AMR23" --nose-axis=-y --up-axis=z --export-vtk
+
+# 2D/3D Sparse Bouzidi 2nd-order convergence & sub-grid drag smoothness verification
+python examples/demo_bouzidi_accuracy.py --backend auto
+
+# 3D Ahmed Body multi-part slant-angle sweep (15/25/30/35 deg)
+python examples/demo_ahmed_body.py --backend auto --out-dir outputs/ahmed_body
+
+# 3D Sphere Re=500 LES hairpin-vortex closed-loop AFC (4-nozzle ZNMF jets)
+python examples/demo_sphere3d_afc.py --backend auto --out-dir outputs/sphere3d_afc
+
+# 2D Cylinder Re=100 closed-loop ZNMF AFC (CEM)
+python examples/demo_cylinder_afc.py --backend auto --out-dir outputs/afc
+
+# 3D Finite-span wing optimization & PyVista 3D wingtip-vortex render
+python examples/demo_wing3d_opt.py --backend auto --out-dir outputs/wing3d
+python examples/render_wing3d_showcase.py --backend auto --out outputs/wing3d_showcase.gif
+
+# 2D Kármán wake splitter-plate suppression & 2D NACA airfoil optimization
+python examples/demo_wake_control.py --backend auto --out-dir outputs/wake
+python examples/demo_optimize_airfoil.py --objective lift_to_drag --out-dir outputs/demo
+```
+
+---
+
+## 3. Deep RL Training & Benchmarking Scripts
+
+### GPU-Native Batched GRU-PPO & Surface Pressure POMDP (Pure PyTorch, Zero SB3)
+
+```bash
+# Wall-mounted 12-sensor surface Cp POMDP (Re=100 clean)
+python examples/train_afc_recurrent.py \
+  --policy gru --probe-layout surface --history-len 1 --reynolds 100 --backend auto
+
+# Noisy wall-mounted surface Cp POMDP under turbulent Re=800 LES
+python examples/train_afc_recurrent.py \
+  --policy gru --probe-layout surface --history-len 1 --obs-noise-std 0.5 \
+  --reynolds 800 --smagorinsky-cs 0.14 --eval-phases 0,260,520,780 \
+  --total-timesteps 44800 --backend auto
+
+# Full 3-seed POMDP benchmark (Surface MLP vs Surface GRU vs Wake Oracle)
+python examples/benchmark_pomdp_afc.py --backend auto
+```
+
+### GPU-Native Batched MLP-PPO & SB3 Multi-Algo Benchmarks
+
+```bash
+# Full-VRAM Batched PPO (B=16, Re=100 and Re=800 LES)
+python examples/train_afc_batched.py --num-envs 16 --reynolds 100 --backend auto --out-dir outputs/afc_batched
+python examples/train_afc_batched.py --num-envs 16 --reynolds 800 --smagorinsky-cs 0.14 \
+  --warmup-steps 10000 --eval-phases 0 260 520 780 --total-timesteps 32000 --backend auto
+python examples/benchmark_afc_batched.py --backend auto
+
+# Single-env SB3 SAC/PPO/TD3 AFC & 2D airfoil CNN-PPO
+python examples/train_afc.py --algo sac --reynolds 100 --backend auto --out-dir outputs/afc_sac
+python examples/benchmark_afc.py --algos ppo sac td3 --seeds 0 1 2 --total-timesteps 12000
+python examples/train_ppo.py --device auto --n-envs 4 --total-timesteps 2048 --out-dir outputs/ppo
+```
+
+### Throughput & DLPack Micro-Benchmarks
+
+```bash
+python examples/benchmark_backends.py          # 2D D2Q9 CPU vs OpenMP vs CUDA + DLPack
+python examples/benchmark_backends.py --dim 3  # 3D D3Q19 CPU vs OpenMP vs CUDA + 3D DLPack
+python examples/benchmark_batched.py           # Multi-env 2D batched scaling (B=4..64)
+```
+
+---
+
+## 4. Standalone C++ Builds & Full Self-Verification
+
+```bash
+# Pure C++23 CPU build & CTest suite (default ENABLE_CUDA=OFF)
+cmake -B build -DENABLE_CUDA=OFF
+cmake --build build && ctest --test-dir build --output-on-failure
+
+# Optional isolated CUDA build & CTest suite (includes CPU vs CUDA 2D/3D parity)
+cmake -B build-cuda -DENABLE_CUDA=ON -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc
+cmake --build build-cuda && ctest --test-dir build-cuda --output-on-failure
+
+# Python lint & test suite (adapts automatically to available_backends())
+ruff check python/ tests/ examples/ && pytest tests/python/
+```

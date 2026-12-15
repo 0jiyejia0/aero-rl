@@ -1,5 +1,6 @@
 """Reusable zero-copy flow field probes and sliding history buffers for AFC environments."""
 
+import math
 from collections.abc import Sequence
 from typing import Literal
 
@@ -234,6 +235,79 @@ def cylinder_wake_probes(
 
     if not kept:
         raise ValueError("No valid fluid probes generated for the specified geometry and grid.")
+    return np.array(kept, dtype=np.intp)
+
+
+def cylinder_surface_probes(
+    nx: int,
+    ny: int,
+    cx: float,
+    cy: float,
+    diameter: float,
+    mask: NDArray[np.uint8],
+    *,
+    angles_deg: Sequence[float] = (20.0, 45.0, 65.0, 115.0, 135.0, 160.0),
+    standoff_cells: float = 0.0,
+    margin: int = 1,
+    x_max: int | None = None,
+) -> NDArray[np.intp]:
+    """Place mirror-symmetric surface probes on the first fluid layer outside a 2D cylinder.
+
+    Default polar angles ``(20, 45, 65, 115, 135, 160)`` deg emit 12 top/bottom mirror-paired
+    wall-adjacent fluid cells spanning front shoulder to trailing edge while avoiding the
+    ``+-90 deg`` synthetic-jet actuator slots.
+    """
+    if nx < 3 or ny < 3:
+        raise ValueError(f"Grid must be at least 3x3, got ({nx}, {ny}).")
+    if not (np.isfinite(diameter) and diameter > 0.0):
+        raise ValueError(f"diameter must be finite and > 0, got {diameter}.")
+    if not (np.isfinite(standoff_cells) and standoff_cells >= 0.0):
+        raise ValueError(f"standoff_cells must be finite and >= 0, got {standoff_cells}.")
+    if margin < 0 or 2 * margin >= min(nx, ny):
+        raise ValueError(f"Invalid margin {margin} for grid ({nx}, {ny}).")
+    if mask.shape != (ny, nx):
+        raise ValueError(f"mask shape {mask.shape} does not match grid {(ny, nx)}.")
+
+    ang_list = [float(a) for a in angles_deg]
+    if not ang_list or any((not np.isfinite(a)) or a < 0.0 or a > 180.0 for a in ang_list):
+        raise ValueError("angles_deg must be a non-empty sequence of finite angles in [0, 180].")
+
+    x_hi = nx - margin if x_max is None else min(nx - margin, int(x_max) + 1)
+    y_hi = ny - margin
+    if x_hi <= margin:
+        raise ValueError(f"x_max={x_max} leaves no valid interior x columns with margin={margin}.")
+
+    r0 = 0.5 * float(diameter) + float(standoff_cells)
+    radii = r0 + np.arange(25, dtype=np.float64) * 0.2
+    seen: set[tuple[int, int]] = set()
+    kept: list[tuple[int, int]] = []
+
+    for deg in ang_list:
+        rad = math.radians(deg)
+        ca, sa = math.cos(rad), math.sin(rad)
+        for r in radii:
+            px = int(round(cx + r * ca))
+            py_top = int(round(cy + r * sa))
+            py_bot = int(round(2.0 * cy - py_top))
+            in_bounds = (
+                margin <= px < x_hi
+                and margin <= py_top < y_hi
+                and margin <= py_bot < y_hi
+            )
+            if not in_bounds:
+                continue
+            if mask[py_top, px] == 0 and mask[py_bot, px] == 0:
+                p_top, p_bot = (py_top, px), (py_bot, px)
+                if p_top not in seen and (p_bot == p_top or p_bot not in seen):
+                    seen.add(p_top)
+                    kept.append(p_top)
+                    if p_bot != p_top:
+                        seen.add(p_bot)
+                        kept.append(p_bot)
+                break
+
+    if not kept:
+        raise ValueError("No valid wall-adjacent fluid probes found for the specified cylinder.")
     return np.array(kept, dtype=np.intp)
 
 

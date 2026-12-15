@@ -447,3 +447,77 @@ def test_demo_stl_ffd_opt_smoke(tmp_path: Path) -> None:
     assert gif_path.exists() and gif_path.stat().st_size > 0
     assert (tmp_path / "ffd" / "vtk" / "baseline_flow.vti").exists()
     assert (tmp_path / "ffd" / "vtk" / "optimized_surface.vtp").exists()
+
+
+def test_train_afc_recurrent_and_benchmark_pomdp_smoke(tmp_path: Path) -> None:
+    pytest.importorskip("torch")
+    _ensure_examples_on_path()
+    import benchmark_pomdp_afc
+    import train_afc_recurrent
+
+    # Direct GRU & MLP surface-layout smoke with sensor noise on tiny CPU grid.
+    for policy in ("gru", "mlp"):
+        res = train_afc_recurrent.run_train_afc_recurrent(
+            policy=policy,  # type: ignore[arg-type]
+            probe_layout="surface",
+            history_len=1,
+            obs_noise_std=0.05,
+            hidden_size=16,
+            num_envs=2,
+            rollout_steps=4,
+            reynolds=80.0,
+            smagorinsky_cs=0.0,
+            backend="cpu",
+            total_timesteps=8,
+            seed=0,
+            update_epochs=2,
+            num_minibatches=2,
+            eval_every_updates=1,
+            eval_phases=(0,),
+            grid=(80, 32, 8.0),
+            sponge=(6, 0.4),
+            warmup_steps=16,
+            n_substeps=10,
+            ramp_chunks=2,
+            max_steps=4,
+            out_dir=tmp_path / f"rec_{policy}",
+            verbose=0,
+        )
+        assert res["probe_layout"] == "surface"
+        assert res["probe_fields"] == ["pressure"]
+        assert res["n_probes"] == 12
+        assert Path(res["checkpoint_path"]).exists()
+        assert np.isfinite(res["final_eval"]["mean_return"])
+
+    # Full benchmark_pomdp_afc end-to-end smoke exporting PNG + GIF on tiny CPU grid.
+    fig_path = tmp_path / "pomdp_bench.png"
+    gif_path = tmp_path / "surface_pomdp.gif"
+    summary = benchmark_pomdp_afc.run_benchmark_pomdp(
+        backend="cpu",
+        seeds=(0,),
+        num_envs=2,
+        rollout_steps=4,
+        total_timesteps_re100=8,
+        total_timesteps_re800=8,
+        re100_noise_std=0.10,
+        re800_noise_std=0.20,
+        eval_every_updates=1,
+        eval_phases_re100=(0,),
+        eval_phases_re800=(0,),
+        grid=(80, 32, 8.0),
+        sponge=(6, 0.4),
+        warmup_steps=16,
+        n_substeps=10,
+        ramp_chunks=2,
+        max_steps=4,
+        gif_steps=4,
+        out_dir=tmp_path / "pomdp_out",
+        fig_path=fig_path,
+        gif_path=gif_path,
+        verbose=0,
+    )
+    assert fig_path.exists() and fig_path.stat().st_size > 0
+    assert gif_path.exists() and gif_path.stat().st_size > 0
+    assert (tmp_path / "pomdp_out" / "pomdp_benchmark_summary.json").exists()
+    assert len(summary["re100_clean"]["surface_gru"]) == 1
+    assert len(summary["re800_noisy"]["surface_gru"]) == 1

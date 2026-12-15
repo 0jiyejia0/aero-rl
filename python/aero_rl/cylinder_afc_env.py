@@ -16,10 +16,17 @@ from aero_rl._core import (
     create_solver,
 )
 from aero_rl.geometry import cylinder_mask
-from aero_rl.probes import ProbeArray, ProbeField, ProbeHistoryBuffer, cylinder_wake_probes
+from aero_rl.probes import (
+    ProbeArray,
+    ProbeField,
+    ProbeHistoryBuffer,
+    cylinder_surface_probes,
+    cylinder_wake_probes,
+)
 from aero_rl.render import RenderField, render_afc_frame
 
 ObsMode = Literal["probes", "full_field"]
+ProbeLayout = Literal["wake", "surface"]
 
 _OBS_BOUND: float = 10.0
 _REWARD_CLIP: float = 10.0
@@ -50,9 +57,15 @@ def _validate_afc_args(
     w_lift: float,
     w_act: float,
     render_mode: str | None,
+    probe_layout: str = "wake",
+    obs_noise_std: float = 0.0,
 ) -> None:
     if obs_mode not in ("probes", "full_field"):
         raise ValueError(f"Unknown obs_mode {obs_mode!r}; expected 'probes' or 'full_field'.")
+    if probe_layout not in ("wake", "surface"):
+        raise ValueError(f"Unknown probe_layout {probe_layout!r}; expected 'wake' or 'surface'.")
+    if not (np.isfinite(obs_noise_std) and obs_noise_std >= 0.0):
+        raise ValueError(f"obs_noise_std must be finite and >= 0, got {obs_noise_std}.")
     if jet_profile not in ("cosine", "uniform"):
         raise ValueError(f"Unknown jet_profile {jet_profile!r}; expected 'cosine' or 'uniform'.")
     if render_mode not in (None, "rgb_array"):
@@ -78,6 +91,41 @@ def _validate_afc_args(
         raise ValueError("w_lift and w_act must be finite and >= 0.")
 
 
+def _resolve_afc_probes(
+    *,
+    nx: int,
+    ny: int,
+    cx: float,
+    cy: float,
+    diameter: float,
+    mask: NDArray[np.uint8],
+    sponge_width: int,
+    probe_coords: NDArray[np.integer] | None,
+    probe_layout: ProbeLayout,
+    probe_fields: tuple[ProbeField, ...] | None,
+) -> tuple[NDArray[np.integer], tuple[ProbeField, ...]]:
+    """Resolve probe coordinates and default sensor channels for wake vs. wall-mounted POMDP."""
+    x_probe_max = (nx - int(sponge_width) - 2) if sponge_width > 0 else (nx - 2)
+    if probe_coords is not None:
+        coords = probe_coords
+    elif probe_layout == "surface":
+        coords = cylinder_surface_probes(
+            nx, ny, cx, cy, diameter, mask=mask, margin=1, x_max=max(2, x_probe_max)
+        )
+    else:
+        coords = cylinder_wake_probes(
+            nx, ny, cx, cy, diameter, mask=mask, margin=1, x_max=max(2, x_probe_max)
+        )
+
+    if probe_fields is not None:
+        fields = probe_fields
+    elif probe_layout == "surface":
+        fields = ("pressure",)
+    else:
+        fields = ("pressure", "ux", "uy")
+    return coords, fields
+
+
 class CylinderAFCEnv(gym.Env[Any, NDArray[np.float32]]):
     """Closed-loop 2D cylinder vortex-shedding active flow control via +-90 deg ZNMF jets."""
 
@@ -96,7 +144,7 @@ class CylinderAFCEnv(gym.Env[Any, NDArray[np.float32]]):
         smagorinsky_cs: float = 0.0,
         obs_mode: ObsMode = "probes",
         probe_coords: NDArray[np.integer] | None = None,
-        probe_fields: tuple[ProbeField, ...] = ("pressure", "ux", "uy"),
+        probe_fields: tuple[ProbeField, ...] | None = None,
         history_len: int = 1,
         include_prev_action: bool = True,
         jet_half_angle_deg: float = 12.0,
@@ -115,6 +163,8 @@ class CylinderAFCEnv(gym.Env[Any, NDArray[np.float32]]):
         w_act: float = 0.05,
         render_mode: Literal["rgb_array"] | None = None,
         render_field: RenderField = "vorticity",
+        probe_layout: ProbeLayout = "wake",
+        obs_noise_std: float = 0.0,
     ) -> None:
         super().__init__()
         _validate_afc_args(
@@ -128,12 +178,15 @@ class CylinderAFCEnv(gym.Env[Any, NDArray[np.float32]]):
             ramp_chunks=ramp_chunks, force_sample_stride=force_sample_stride,
             max_steps=max_steps, max_phase_steps=max_phase_steps,
             w_lift=w_lift, w_act=w_act, render_mode=render_mode,
+            probe_layout=probe_layout, obs_noise_std=obs_noise_std,
         )
         self._nx, self._ny = int(nx), int(ny)
         self._diameter = float(diameter)
         self._u_inlet = float(u_inlet)
         self._rho0 = 1.0
         self._obs_mode: ObsMode = obs_mode
+        self._probe_layout: ProbeLayout = probe_layout
+        self._obs_noise_std = float(obs_noise_std)
         self._include_prev_action = bool(include_prev_action)
         self._warmup_steps = int(warmup_steps)
         self._baseline_window = int(baseline_window)
@@ -157,18 +210,21 @@ class CylinderAFCEnv(gym.Env[Any, NDArray[np.float32]]):
             self._mask, self._cx, self._cy, float(jet_half_angle_deg), v_jet_max, jet_profile
         )
 
-        x_probe_max = (self._nx - int(sponge_width) - 2) if sponge_width > 0 else (self._nx - 2)
-        coords = (
-            cylinder_wake_probes(
-                self._nx, self._ny, self._cx, self._cy, self._diameter,
-                mask=self._mask, margin=1, x_max=max(2, x_probe_max),
-            )
-            if probe_coords is None
-            else probe_coords
+        coords, resolved_fields = _resolve_afc_probes(
+            nx=self._nx,
+            ny=self._ny,
+            cx=self._cx,
+            cy=self._cy,
+            diameter=self._diameter,
+            mask=self._mask,
+            sponge_width=int(sponge_width),
+            probe_coords=probe_coords,
+            probe_layout=probe_layout,
+            probe_fields=probe_fields,
         )
         self._probes = ProbeArray(
             coords=coords, nx=self._nx, ny=self._ny, mask=self._mask,
-            fields=probe_fields, rho0=self._rho0, u_inlet=self._u_inlet,
+            fields=resolved_fields, rho0=self._rho0, u_inlet=self._u_inlet,
             char_length=self._diameter,
         )
         self._history = ProbeHistoryBuffer(self._probes.n_features, history_len=history_len)
@@ -286,8 +342,13 @@ class CylinderAFCEnv(gym.Env[Any, NDArray[np.float32]]):
     def _build_observation(self, *, is_reset: bool) -> Any:
         if self._obs_mode == "probes":
             frame = self._probes.sample_solver(self._solver)
-            if self._solver.is_diverged() or not np.all(np.isfinite(frame)):
+            diverged = self._solver.is_diverged()
+            if diverged or not np.all(np.isfinite(frame)):
                 np.nan_to_num(frame, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+            if self._obs_noise_std > 0.0 and not diverged:
+                frame = frame + self.np_random.normal(
+                    0.0, self._obs_noise_std, size=frame.shape
+                ).astype(np.float32)
             np.clip(frame, -_OBS_BOUND, _OBS_BOUND, out=frame)
             hist = self._history.reset(frame) if is_reset else self._history.push(frame)
             if not self._include_prev_action:

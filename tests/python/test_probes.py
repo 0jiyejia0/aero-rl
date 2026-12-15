@@ -10,6 +10,7 @@ from aero_rl import (
     SolverConfig,
     create_solver,
     cylinder_mask,
+    cylinder_surface_probes,
     cylinder_wake_probes,
 )
 
@@ -149,3 +150,63 @@ def test_probe_history_buffer_tiling_order_and_ownership() -> None:
 
     with pytest.raises(ValueError, match="Expected frame shape"):
         buf.push(np.zeros(4, dtype=np.float32))
+
+
+def test_cylinder_surface_probes_wall_adjacency_symmetry_and_validation() -> None:
+    nx, ny, diameter = 320, 128, 20.0
+    cx, cy = 0.20 * nx, 0.5 * (ny - 1)
+    sponge_width = 32
+    mask = cylinder_mask(nx, ny, cx, cy, 0.5 * diameter)
+    x_max = nx - sponge_width - 2
+
+    coords = cylinder_surface_probes(nx, ny, cx, cy, diameter, mask=mask, margin=1, x_max=x_max)
+    assert coords.shape == (12, 2)
+    assert coords.dtype == np.intp
+    ys, xs = coords[:, 0], coords[:, 1]
+    assert np.all((ys >= 1) & (ys < ny - 1))
+    assert np.all((xs >= 1) & (xs <= x_max))
+    assert np.all(mask[ys, xs] == 0)
+
+    # Every default (standoff=0) probe lies in the first fluid layer adjacent to the solid wall.
+    for y, x in coords:
+        neighborhood = mask[y - 1 : y + 2, x - 1 : x + 2]
+        assert np.any(neighborhood == 1), f"Probe {(y, x)} is not wall-adjacent"
+
+    # Default angles strictly avoid the +/-90 deg jet slots (half-angle 12 deg -> [78, 102] deg).
+    angles_deg = np.degrees(np.abs(np.arctan2(ys - cy, xs - cx)))
+    assert np.all(np.abs(angles_deg - 90.0) > 12.0)
+
+    # Consecutive entries form exact top/bottom vertical mirror pairs around cy = 63.5.
+    top = coords[0::2]
+    bot = coords[1::2]
+    np.testing.assert_array_equal(top[:, 1], bot[:, 1])
+    np.testing.assert_array_equal(top[:, 0] + bot[:, 0], ny - 1)
+    assert np.all(top[:, 0] > bot[:, 0])
+
+    # Positive standoff moves probes radially outward while keeping mirror symmetry.
+    standoff_coords = cylinder_surface_probes(
+        nx, ny, cx, cy, diameter, mask=mask, standoff_cells=2.0, margin=1, x_max=x_max
+    )
+    r_wall = np.hypot(coords[:, 1] - cx, coords[:, 0] - cy)
+    r_out = np.hypot(standoff_coords[:, 1] - cx, standoff_coords[:, 0] - cy)
+    assert np.all(r_out > r_wall + 1.0)
+    assert np.all(mask[standoff_coords[:, 0], standoff_coords[:, 1]] == 0)
+
+    # Stagnation-point angles 0 and 180 deg are supported without duplicate emission.
+    stag = cylinder_surface_probes(
+        nx, ny, cx, cy, diameter, mask=mask, angles_deg=(0.0, 180.0), margin=1, x_max=x_max
+    )
+    assert stag.shape[0] >= 2
+    assert np.all(mask[stag[:, 0], stag[:, 1]] == 0)
+
+    # Input validation errors.
+    with pytest.raises(ValueError, match="non-empty"):
+        cylinder_surface_probes(nx, ny, cx, cy, diameter, mask=mask, angles_deg=())
+    with pytest.raises(ValueError, match="angles_deg"):
+        cylinder_surface_probes(nx, ny, cx, cy, diameter, mask=mask, angles_deg=(-5.0, 45.0))
+    with pytest.raises(ValueError, match="angles_deg"):
+        cylinder_surface_probes(nx, ny, cx, cy, diameter, mask=mask, angles_deg=(45.0, 185.0))
+    with pytest.raises(ValueError, match="standoff_cells"):
+        cylinder_surface_probes(nx, ny, cx, cy, diameter, mask=mask, standoff_cells=-0.5)
+    with pytest.raises(ValueError, match="diameter"):
+        cylinder_surface_probes(nx, ny, cx, cy, 0.0, mask=mask)

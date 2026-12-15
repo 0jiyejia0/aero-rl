@@ -28,10 +28,12 @@ from aero_rl.cylinder_afc_env import (
     _OBS_BOUND,
     _REWARD_CLIP,
     _SYMMETRY_BREAK_ACTION,
+    ProbeLayout,
+    _resolve_afc_probes,
     _validate_afc_args,
 )
 from aero_rl.geometry import cylinder_mask
-from aero_rl.probes import ProbeArray, ProbeField, cylinder_wake_probes
+from aero_rl.probes import ProbeArray, ProbeField
 
 
 class VectorizedCylinderAFCEnv(gym.vector.VectorEnv):
@@ -56,7 +58,7 @@ class VectorizedCylinderAFCEnv(gym.vector.VectorEnv):
         sponge_strength: float = 0.5,
         smagorinsky_cs: float = 0.0,
         probe_coords: NDArray[np.integer] | None = None,
-        probe_fields: tuple[ProbeField, ...] = ("pressure", "ux", "uy"),
+        probe_fields: tuple[ProbeField, ...] | None = None,
         history_len: int = 2,
         include_prev_action: bool = True,
         jet_half_angle_deg: float = 12.0,
@@ -73,6 +75,8 @@ class VectorizedCylinderAFCEnv(gym.vector.VectorEnv):
         reset_phase_steps: int | None = None,
         w_lift: float = 0.2,
         w_act: float = 0.05,
+        probe_layout: ProbeLayout = "wake",
+        obs_noise_std: float = 0.0,
     ) -> None:
         if int(num_envs) < 1:
             raise ValueError(f"num_envs must be >= 1, got {num_envs}.")
@@ -87,6 +91,7 @@ class VectorizedCylinderAFCEnv(gym.vector.VectorEnv):
             ramp_chunks=ramp_chunks, force_sample_stride=force_sample_stride,
             max_steps=max_steps, max_phase_steps=max_phase_steps,
             w_lift=w_lift, w_act=w_act, render_mode=None,
+            probe_layout=probe_layout, obs_noise_std=obs_noise_std,
         )
         if reset_phase_steps is not None and int(reset_phase_steps) < 0:
             raise ValueError(f"reset_phase_steps must be >= 0, got {reset_phase_steps}.")
@@ -96,6 +101,8 @@ class VectorizedCylinderAFCEnv(gym.vector.VectorEnv):
         self._diameter = float(diameter)
         self._u_inlet = float(u_inlet)
         self._rho0 = 1.0
+        self._probe_layout: ProbeLayout = probe_layout
+        self._obs_noise_std = float(obs_noise_std)
         self._history_len = int(history_len)
         self._include_prev_action = bool(include_prev_action)
         self._warmup_steps = int(warmup_steps)
@@ -119,18 +126,21 @@ class VectorizedCylinderAFCEnv(gym.vector.VectorEnv):
             self._mask, self._cx, self._cy, float(jet_half_angle_deg), v_jet_max, jet_profile
         )
 
-        x_probe_max = (self._nx - int(sponge_width) - 2) if sponge_width > 0 else (self._nx - 2)
-        coords = (
-            cylinder_wake_probes(
-                self._nx, self._ny, self._cx, self._cy, self._diameter,
-                mask=self._mask, margin=1, x_max=max(2, x_probe_max),
-            )
-            if probe_coords is None
-            else probe_coords
+        coords, resolved_fields = _resolve_afc_probes(
+            nx=self._nx,
+            ny=self._ny,
+            cx=self._cx,
+            cy=self._cy,
+            diameter=self._diameter,
+            mask=self._mask,
+            sponge_width=int(sponge_width),
+            probe_coords=probe_coords,
+            probe_layout=probe_layout,
+            probe_fields=probe_fields,
         )
         self._probes = ProbeArray(
             coords=coords, nx=self._nx, ny=self._ny, mask=self._mask,
-            fields=probe_fields, rho0=self._rho0, u_inlet=self._u_inlet,
+            fields=resolved_fields, rho0=self._rho0, u_inlet=self._u_inlet,
             char_length=self._diameter,
         )
 
@@ -164,6 +174,7 @@ class VectorizedCylinderAFCEnv(gym.vector.VectorEnv):
             history_len=self._history_len,
             include_prev_action=self._include_prev_action,
             obs_bound=_OBS_BOUND,
+            obs_noise_std=self._obs_noise_std,
         )
         self._cd_baseline = 0.0
         self._cl_rms_baseline = 0.0
@@ -409,6 +420,8 @@ class VectorizedCylinderAFCEnv(gym.vector.VectorEnv):
         self, seed: int | None, options: dict[str, Any] | None
     ) -> dict[str, Any]:
         super().reset(seed=seed)
+        if seed is not None:
+            self._observer.seed_gpu(int(seed))
         opts = options or {}
         cold_reset = bool(opts.get("cold_reset", False))
 
@@ -450,7 +463,9 @@ class VectorizedCylinderAFCEnv(gym.vector.VectorEnv):
     ) -> tuple[NDArray[np.float32], dict[str, Any]]:
         info = self._reset_core(seed=seed, options=options)
         all_ones = np.ones(self.num_envs, dtype=np.bool_)
-        obs = self._observer.observe_np(self._solver, self._prev_action, reset_mask=all_ones)
+        obs = self._observer.observe_np(
+            self._solver, self._prev_action, reset_mask=all_ones, rng=self.np_random
+        )
         self._observer.sync_gpu_from_np()
         return obs, info
 
@@ -467,12 +482,16 @@ class VectorizedCylinderAFCEnv(gym.vector.VectorEnv):
             raise RuntimeError("Environment must be reset() before calling step().")
         target_actions = self._validate_actions(actions)
         rewards, terminated, truncated, info = self._step_physics(target_actions)
-        obs = self._observer.observe_np(self._solver, self._prev_action, reset_mask=None)
+        obs = self._observer.observe_np(
+            self._solver, self._prev_action, reset_mask=None, rng=self.np_random
+        )
         done_mask = terminated | truncated
         if np.any(done_mask):
             info["final_obs"] = obs.copy()
             self._reset_done_slots(done_mask, info)
-            obs = self._observer.observe_np(self._solver, self._prev_action, reset_mask=done_mask)
+            obs = self._observer.observe_np(
+                self._solver, self._prev_action, reset_mask=done_mask, rng=self.np_random
+            )
         return obs, rewards, terminated, truncated, info
 
     def reset_gpu(

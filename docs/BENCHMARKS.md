@@ -1,0 +1,164 @@
+# Performance & RL Benchmarks
+
+[← Back to README](../README.md) · [Showcase Gallery](SHOWCASE.md) · [Usage & CLI](USAGE.md) · [Architecture Decisions](DECISIONS.md)
+
+All measurements below were collected on WSL2 (Ubuntu 24.04) with an **Intel Core i7-14700KF** (28 threads) and an **NVIDIA GeForce RTX 4070 Ti SUPER** (`sm_89`, 66 SMs, 48 MB L2 cache, 672 GB/s GDDR6X, CUDA 13.0). All CUDA kernels (single-instance, batched, `RR`, LES, moving walls, and sparse Bouzidi) compile with **0 bytes of local memory spill** (`nvcc --ptxas-options=-v`), and CPU vs. CUDA macroscopic field parity stays within **`~1e-6`** in `float32`.
+
+- [1. Single-Instance 2D & 3D Throughput + DLPack Export](#1-single-instance-2d--3d-throughput--dlpack-export)
+- [2. Multi-Environment 2D Batched Scaling & Design Note](#2-multi-environment-2d-batched-scaling--design-note)
+- [3. Deep RL Benchmarks](#3-deep-rl-benchmarks)
+  - [3.1 Multi-Algorithm Multi-Seed AFC (PPO / SAC / TD3 vs. CEM)](#31-multi-algorithm-multi-seed-afc-ppo--sac--td3-vs-cem)
+  - [3.2 GPU-Native Batched PPO vs. Single-Env SB3](#32-gpu-native-batched-ppo-vs-single-env-sb3)
+  - [3.3 Wall-Mounted Surface Pressure POMDP (GRU-PPO vs. MLP-PPO)](#33-wall-mounted-surface-pressure-pomdp-gru-ppo-vs-mlp-ppo)
+
+---
+
+## 1. Single-Instance 2D & 3D Throughput + DLPack Export
+
+### 1.1 2D D2Q9 Throughput (`examples/benchmark_backends.py`)
+
+Cylinder obstacle, TRT collision (`warmup=50`, `steps=400`, single-pass fused `Pull-BC-Macro-Collide` kernels):
+
+| Grid (`nx × ny`) | Cells | CPU 1T (MLUPS) | CPU OpenMP (MLUPS) | CUDA (MLUPS) | Speedup vs 1T | Speedup vs OpenMP |
+|---|---:|---:|---:|---:|---:|---:|
+| `160 × 64` | 10,240 | 86.4 | 294.1 | **1,654.9** | 19.1× | 5.6× |
+| `256 × 128` | 32,768 | 89.1 | 523.0 | **4,513.8** | 50.7× | 8.6× |
+| `512 × 256` | 131,072 | 83.3 | 484.5 | **11,943.7** | 143.4× | 24.7× |
+| `1024 × 512` | 524,288 | 50.7 | 367.1 | **13,842.7** | **272.9×** | **37.7×** |
+
+Exporting 3 macroscopic fields $(\rho, u_x, u_y)$ directly into a stacked `(3, ny, nx)` PyTorch CUDA Tensor via zero-external-dep DLPack (`iters=100`):
+
+| Grid (`nx × ny`) | Payload (MB) | Pinned Host → GPU (ms) | DLPack Zero-Copy (ms) | Speedup |
+|---|---:|---:|---:|---:|
+| `320 × 128` | 0.47 | 0.186 | **0.084** | **2.2×** |
+| `512 × 256` | 1.50 | 0.380 | **0.095** | **4.0×** |
+| `1024 × 512` | 6.00 | 1.377 | **0.103** | **13.4×** |
+
+### 1.2 3D D3Q19 Throughput & 4-Channel DLPack (`examples/benchmark_backends.py --dim 3`)
+
+3D sphere obstacle, TRT collision (`warmup=20`, `steps=120`; `128×64×64` `RR + MovingGround + LES` reaches **2,071 MLUPS**, and enabling sparse Bouzidi 2nd-order curved boundaries on `RR + LES + Sponge` maintains **3,141 MLUPS** vs `3,394 MLUPS` — only 7.4% overhead):
+
+| Grid (`nx × ny × nz`) | Cells | CPU 1T (MLUPS) | CPU OpenMP (MLUPS) | CUDA (MLUPS) | Speedup vs 1T | Speedup vs OpenMP |
+|---|---:|---:|---:|---:|---:|---:|
+| `64 × 32 × 32` | 65,536 | 21.7 | 145.9 | **5,809.6** | **268.0×** | **39.8×** |
+| `128 × 64 × 64` | 524,288 | 21.1 | 163.1 | **1,995.0** | 94.7× | 12.2× |
+| `192 × 96 × 96` | 1,769,472 | 19.8 | 154.6 | **1,911.6** | 96.7× | 12.4× |
+
+Exporting all 4 macroscopic fields $(\rho, u_x, u_y, u_z)$ into a stacked `(4, nz, ny, nx)` PyTorch CUDA Tensor (`iters=100`):
+
+| Grid (`nx × ny × nz`) | Payload (MB) | Pinned Host → GPU (ms) | DLPack Zero-Copy (ms) | Speedup |
+|---|---:|---:|---:|---:|
+| `64 × 32 × 32` | 1.00 | 0.302 | **0.093** | **3.2×** |
+| `128 × 64 × 64` | 8.00 | 1.823 | **0.145** | **12.5×** |
+| `192 × 96 × 96` | 27.00 | 6.761 | **0.271** | **25.0×** |
+
+```python
+import torch
+from aero_rl import SolverConfig, create_solver
+
+# nz >= 4 selects 3D D3Q19; nz == 1 selects 2D D2Q9
+solver = create_solver("cuda", SolverConfig(nx=128, ny=64, nz=64))
+solver.step(100)
+# Direct VRAM views synced via CUDA Events (zero PCIe roundtrip; shape (4, 64, 64, 128))
+obs_3d_gpu = torch.stack([
+    torch.from_dlpack(solver.density_device()),
+    torch.from_dlpack(solver.velocity_x_device()),
+    torch.from_dlpack(solver.velocity_y_device()),
+    torch.from_dlpack(solver.velocity_z_device()),
+], dim=0)
+```
+
+---
+
+## 2. Multi-Environment 2D Batched Scaling & Design Note
+
+Measured with `create_batched_solver("cuda" | "cpu", config, batch_size=B)` (`examples/benchmark_batched.py`, L2-aware batch chunking, 0-byte local spill across all 48 batched CUDA kernels):
+
+| Workload (`nx × ny`) | Backend | Single `ISolver` (MLUPS) | `B = 4` (MLUPS) | `B = 16` (MLUPS) | `B = 32` (MLUPS) | `B = 64` (MLUPS) | Peak Aggregate Env Steps/s |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Airfoil TRT `step()` (`160 × 64`) | **CUDA** | 1,190.5 | 4,174.9 | 12,914.1 | **17,292.2** (14.5×) | 14,294.4 (12.0×) | **1,688,694** |
+| Airfoil TRT `step()` (`160 × 64`) | CPU OpenMP | 251.1 | 322.8 | 738.6 | 780.0 (3.1×) | **781.5** (3.1×) | **76,319** |
+| Cylinder AFC LES+Sponge+Jet `step()` (`320 × 128`) | **CUDA** | 3,421.9 | 11,708.1 | **12,744.2** (3.7×) | 10,575.9 (3.1×) | 10,250.7 (3.0×) | **311,138** |
+| Cylinder AFC LES+Sponge+Jet `step()` (`320 × 128`) | CPU OpenMP | 320.5 | 193.8 | **470.9** (1.5×) | 458.8 (1.4×) | 443.8 (1.4×) | **11,498** |
+| Cylinder AFC `step_and_sample_forces(100, 100, 5)` (`320 × 128`) | **CUDA** | 4,732.3 | **11,156.1** (2.4×) | 7,997.4 (1.7×) | 8,199.7 (1.7×) | 7,802.5 (1.7×) | **272,365** |
+| Cylinder AFC `step_and_sample_forces(100, 100, 5)` (`320 × 128`) | CPU OpenMP | 301.8 | 189.5 | 441.7 (1.5×) | **448.4** (1.5×) | 441.0 (1.5×) | **10,946** |
+
+Selective 1× shared VRAM snapshot restore and batched `(B, 3, ny, nx)` DLPack GPU Tensor export on `320 × 128` (`iters=50`):
+
+| Batch `B` | Payload (MB) | `restore_snapshot_masked` 10% (ms) | `restore_snapshot_masked` 100% (ms) | Pinned Host → GPU (ms) | Batched DLPack (ms) | DLPack Speedup |
+|---:|---:|---:|---:|---:|---:|---:|
+| `16` | 7.50 | 0.115 | 0.220 | 2.274 | **0.170** | **13.4×** |
+| `32` | 15.00 | 0.171 | 0.351 | 4.389 | **0.253** | **17.4×** |
+| `64` | 30.00 | 0.177 | 0.718 | 8.334 | **0.370** | **22.5×** |
+
+```python
+import torch
+from aero_rl import SolverConfig, create_batched_solver
+
+batched = create_batched_solver("cuda", SolverConfig(nx=320, ny=128, smagorinsky_cs=0.14), batch_size=32)
+batched.step(100)
+obs_gpu = torch.stack([
+    torch.from_dlpack(batched.density_device()),
+    torch.from_dlpack(batched.velocity_x_device()),
+    torch.from_dlpack(batched.velocity_y_device()),
+], dim=1)  # shape (B, 3, ny, nx), zero PCIe copy
+```
+
+### Design Note: Why 2D Batched, 3D Single-Instance?
+
+On a single desktop GPU (RTX 4070 Ti SUPER: 66 SMs, 48 MB L2 cache, 672 GB/s GDDR6X), 2D and 3D LBM sit in completely different occupancy regimes:
+
+- **2D grids under-utilize the GPU in single-instance mode:** `160 × 64` (40 blocks of 256 threads) and `320 × 128` (160 blocks) cannot fill 66 SMs or hide global-memory latency, capping single-instance throughput at `1,191–3,422 MLUPS`. Batching `B = 16–32` environments in one launch unlocks **3.7×–14.5×** higher GPU utilization (**`12,744–17,292 MLUPS`**, up to `1.69M env steps/s`).
+- **3D grids already saturate the GPU in single-instance mode:** A practical 3D wind-tunnel or AFC domain such as `144 × 64 × 64` (2,304 blocks, ~45 MB ping-pong `f` footprint) already saturates all 66 SMs, the 48 MB L2 cache, and the 672 GB/s memory bus (`2,000–2,226 MLUPS` at 152 B/cell fused bandwidth). Packing multiple 3D grids onto one GPU immediately spills out of L2 and contends for the same DRAM bandwidth without net MLUPS gain while multiplying VRAM footprint (~60+ MB per slot).
+- **Clean extensibility:** `aero-rl` implements `IBatchedSolver` for 2D where single-GPU speedup is dramatic, and focuses 3D on maximum single-instance fusion and physics fidelity—while reserving `nz` in `IBatchedSolver` / `BatchedFieldView` and 4D `(B, nz, ny, nx)` support in `dlpack_bridge.hpp` for future tiny-grid 3D or multi-GPU batching.
+
+---
+
+## 3. Deep RL Benchmarks
+
+### 3.1 Multi-Algorithm Multi-Seed AFC (PPO / SAC / TD3 vs. CEM)
+
+![Multi-Algorithm Multi-Seed AFC Benchmark](assets/afc_benchmark_summary.png)
+
+Trained on `CylinderAFCEnv` (`Re = 100`, 3 seeds × 12,000 env steps, `randomize_phase=True`, 397-D dimensionless probe obs `history_len=2`) and evaluated deterministically across 4 shedding phases `(0, 325, 650, 975)` (`examples/benchmark_afc.py`):
+
+| Algorithm | 4-Phase Return | Drag Reduction (%) | Lift RMS Suppression (%) | Control Effort $\|a\|_{\text{rms}}$ | Wall Time (s) |
+|---|---:|---:|---:|---:|---:|
+| **PPO** (`MlpPolicy`, 128×128) | `+10.28 ± 0.40` | **`+10.15 ± 0.13`** | `+51.12 ± 4.33` | `0.311 ± 0.051` | **`77.5 ± 1.5`** |
+| **SAC** (`MlpPolicy`, 128×128) | **`+10.49 ± 0.10`** | `+9.06 ± 0.08` | `+57.63 ± 1.83` | **`0.151 ± 0.001`** | `161.6 ± 4.1` |
+| **TD3** (`MlpPolicy`, 128×128) | `+9.91 ± 0.19` | `+8.53 ± 0.18` | **`+58.03 ± 2.50`** | `0.180 ± 0.015` | `111.7 ± 1.4` |
+| **CEM (13-D Symmetry Prior)** | `+11.30` | `+10.20` | `+64.69` | `0.209` | `~48.0` |
+
+### 3.2 GPU-Native Batched PPO vs. Single-Env SB3
+
+![GPU-Native Batched PPO vs Single-Env SB3 PPO Benchmark](assets/batched_ppo_benchmark.png)
+
+Driving `VectorizedCylinderAFCEnv(num_envs=16)` via `reset_gpu()` / `step_gpu()` keeps DLPack probe observations, sliding history buffers, GAE, and the `128×128` Actor-Critic MLP entirely in VRAM (`examples/benchmark_afc_batched.py`):
+
+| Method & Regime | Timesteps | Throughput (env steps/s) | Train Wall Time (s) | 4-Phase Return | Drag Reduction (%) | Lift RMS Suppression (%) |
+|---|---:|---:|---:|---:|---:|---:|
+| **v0.3d Single-Env SB3 SAC** (`Re = 100`, 3 seeds) | 12,000 | 74 | 161.6 ± 4.1 | `+10.49 ± 0.10` | `+9.06 ± 0.08` | `+57.63 ± 1.83` |
+| **v0.3d Single-Env SB3 PPO** (`Re = 100`, 3 seeds) | 12,000 | 155 | 77.5 ± 1.5 | `+10.28 ± 0.40` | `+10.15 ± 0.13` | `+51.12 ± 4.33` |
+| **v0.4 Single-Env SB3 PPO** (`Re = 100`, 3 seeds) | 12,000 | 227 | 53.0 ± 1.8 | `+9.96 ± 0.64` | `+10.12 ± 0.14` | `+41.81 ± 7.72` |
+| **GPU-Native Batched PPO (`B=16`)** (`Re = 100`, 3 seeds) | 25,600 | **1,100** (**7.1×** vs v0.3d) | **23.3 ± 0.5** (**3.3×** faster) | **`+10.58 ± 0.37`** | **`+10.19 ± 0.06`** | **`+53.04 ± 4.07`** |
+| **v0.3d Single-Env SB3 SAC** (`Re = 800`, LES $C_s = 0.14$) | 14,000 | 71 | 197.3 | `+8.35` | `+25.03` | `+17.25` |
+| **GPU-Native Batched PPO (`B=16`)** (`Re = 800`, LES $C_s = 0.14$) | 32,000 | **1,184** (**16.7×** vs SAC) | **27.0** (**7.3×** faster) | **`+8.60`** | **`+26.26`** | **`+24.05`** |
+
+### 3.3 Wall-Mounted Surface Pressure POMDP (GRU-PPO vs. MLP-PPO)
+
+![Wall-Mounted Surface Pressure POMDP Benchmark](assets/pomdp_gru_afc_benchmark.png)
+
+Strict single-frame partial observability (`probe_layout="surface"`, 12 wall-mounted $C_p$ taps, zero wake probes, `history_len=1`) comparing memoryless MLP-PPO vs. full-VRAM **GPU-Native Batched GRU-PPO** (`examples/train_afc_recurrent.py` / `examples/benchmark_pomdp_afc.py`, `B=16`, 3 seeds mean ± std, 4-phase deterministic evaluation):
+
+| Regime & Policy (`B=16`, 3 seeds) | 4-Phase Return | Drag Reduction (%) | Lift RMS Suppression (%) | Effort $\|a\|_{\text{rms}}$ | Throughput (steps/s) |
+|---|---:|---:|---:|---:|---:|
+| **`Re=100` Clean** — Surface MLP (`12p Cp, h=1`) | `+5.75 ± 0.89` | `+6.65 ± 0.38` | `+43.71 ± 4.52` | `0.304 ± 0.09` | `1,426` |
+| **`Re=100` Clean** — **Surface GRU (`12p Cp, h=1`)** | **`+7.15 ± 0.87`** | **`+7.94 ± 0.43`** | `+40.66 ± 5.62` | `0.625 ± 0.07` | **`1,294`** |
+| **`Re=100` Clean** — Wake Oracle (`66p p+u+v, h=2`) | `+9.61 ± 0.49` | `+10.06 ± 0.14` | `+40.98 ± 7.44` | `0.541 ± 0.11` | `1,409` |
+| **`Re=100` Noisy ($\sigma_{C_p}=0.20$)** — Surface MLP (`h=1`) | `+4.97 ± 0.32` | `+6.33 ± 0.18` | `+17.39 ± 0.14` | `0.397 ± 0.04` | `1,357` |
+| **`Re=100` Noisy ($\sigma_{C_p}=0.20$)** — **Surface GRU (`h=1`)** | **`+6.08 ± 0.17`** | **`+7.52 ± 0.29`** | `+7.23 ± 13.36` | `0.558 ± 0.06` | **`1,141`** |
+| **`Re=800` LES Clean** — Surface MLP (`12p Cp, h=1`) | `+1.03 ± 1.05` | `+13.21 ± 2.26` | `+1.32 ± 5.04` | `0.857 ± 0.03` | `1,549` |
+| **`Re=800` LES Clean** — **Surface GRU (`12p Cp, h=1`)** | **`+5.31 ± 0.84`** | **`+16.56 ± 0.34`** | **`+10.84 ± 4.11`** | `0.866 ± 0.00` | **`1,292`** |
+| **`Re=800` LES Clean** — Wake Oracle (`66p p+u+v, h=2`) | `+17.03 ± 0.29` | `+25.88 ± 0.57` | `+19.11 ± 5.91` | `0.882 ± 0.02` | `1,368` |
+| **`Re=800` LES Noisy ($\sigma_{C_p}=0.50$)** — Surface MLP (`h=1`) | `-0.49 ± 3.57` | `+13.56 ± 4.21` | `+1.60 ± 6.09` | `0.854 ± 0.01` | `1,559` |
+| **`Re=800` LES Noisy ($\sigma_{C_p}=0.50$)** — **Surface GRU (`h=1`)** | **`+4.01 ± 0.95`** | **`+16.11 ± 0.88`** | **`+11.79 ± 5.58`** | `0.851 ± 0.03` | **`1,241`** |

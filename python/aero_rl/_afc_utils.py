@@ -117,12 +117,14 @@ class BatchedProbeObserver:
         history_len: int,
         include_prev_action: bool,
         obs_bound: float,
+        obs_noise_std: float = 0.0,
     ) -> None:
         self._probes = probes
         self._num_envs = int(num_envs)
         self._history_len = int(history_len)
         self._include_prev_action = bool(include_prev_action)
         self._obs_bound = float(obs_bound)
+        self._obs_noise_std = float(obs_noise_std)
         self._hist_np = np.zeros(
             (self._num_envs, self._history_len, probes.n_features), dtype=np.float32
         )
@@ -132,8 +134,20 @@ class BatchedProbeObserver:
         self._xs_gpu: Any = None
         self._hist_gpu: Any = None
         self._prev_action_gpu: Any = None
+        self._gpu_rng: Any = None
+        self._gpu_seed: int | None = None
 
-    def _sample_np(self, solver: Any) -> NDArray[np.float32]:
+    def seed_gpu(self, seed: int | None) -> None:
+        """Seed the VRAM-resident sensor-noise RNG for reproducible noisy GPU rollouts."""
+        if seed is None:
+            return
+        self._gpu_seed = int(seed)
+        if self._gpu_rng is not None:
+            self._gpu_rng.manual_seed(self._gpu_seed)
+
+    def _sample_np(
+        self, solver: Any, rng: np.random.Generator | None = None
+    ) -> NDArray[np.float32]:
         rho, ux, uy = solver.density(), solver.velocity_x(), solver.velocity_y()
         ys, xs = self._probes.ys, self._probes.xs
         m = self._probes.n_probes
@@ -153,6 +167,10 @@ class BatchedProbeObserver:
         div_flags = solver.diverged_flags()
         if np.any(div_flags) or not np.all(np.isfinite(frame)):
             np.nan_to_num(frame, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+        if self._obs_noise_std > 0.0:
+            gen = np.random.default_rng() if rng is None else rng
+            frame += gen.normal(0.0, self._obs_noise_std, size=frame.shape).astype(np.float32)
+        if np.any(div_flags):
             frame[div_flags] = 0.0
         np.clip(frame, -self._obs_bound, self._obs_bound, out=frame)
         return frame
@@ -162,8 +180,9 @@ class BatchedProbeObserver:
         solver: Any,
         prev_action: NDArray[np.float64],
         reset_mask: NDArray[np.bool_] | None = None,
+        rng: np.random.Generator | None = None,
     ) -> NDArray[np.float32]:
-        frame = self._sample_np(solver)
+        frame = self._sample_np(solver, rng=rng)
         if reset_mask is None:
             if self._history_len > 1:
                 self._hist_np[:, :-1, :] = self._hist_np[:, 1:, :]
@@ -199,6 +218,9 @@ class BatchedProbeObserver:
         self._prev_action_gpu = torch_mod.as_tensor(
             prev_action.astype(np.float32)[:, None], device=device
         ).clone()
+        self._gpu_rng = torch_mod.Generator(device=device)
+        if self._gpu_seed is not None:
+            self._gpu_rng.manual_seed(self._gpu_seed)
 
     def observe_gpu(
         self,
@@ -209,10 +231,15 @@ class BatchedProbeObserver:
         """Gather probes directly from VRAM DLPack fields and update GPU history (zero D2H)."""
         import torch
 
-        rho_t = torch.from_dlpack(solver.density_device())
-        ux_t = torch.from_dlpack(solver.velocity_x_device())
-        uy_t = torch.from_dlpack(solver.velocity_y_device())
-        dev = rho_t.device
+        fields = self._probes.fields
+        need_rho = "pressure" in fields
+        need_vel = any(f != "pressure" for f in fields)
+        rho_t = torch.from_dlpack(solver.density_device()) if need_rho else None
+        ux_t = torch.from_dlpack(solver.velocity_x_device()) if need_vel else None
+        uy_t = torch.from_dlpack(solver.velocity_y_device()) if need_vel else None
+        ref_t = rho_t if rho_t is not None else ux_t
+        assert ref_t is not None
+        dev = ref_t.device
         self._ensure_gpu(torch, dev, prev_action)
 
         ys, xs = self._ys_gpu, self._xs_gpu
@@ -221,20 +248,30 @@ class BatchedProbeObserver:
         p_scale = float(self._probes._pressure_scale)
         inv_u = float(self._probes._inv_u)
         vort_scale = float(self._probes._vort_scale)
-        for field in self._probes.fields:
+        for field in fields:
             if field == "pressure":
+                assert rho_t is not None
                 parts.append((rho_t[:, ys, xs] - rho0_f) * p_scale)
             elif field == "ux":
+                assert ux_t is not None
                 parts.append(ux_t[:, ys, xs] * inv_u)
             elif field == "uy":
+                assert uy_t is not None
                 parts.append(uy_t[:, ys, xs] * inv_u)
             else:
+                assert ux_t is not None and uy_t is not None
                 duy_2 = uy_t[:, ys, xs + 1] - uy_t[:, ys, xs - 1]
                 dux_2 = ux_t[:, ys + 1, xs] - ux_t[:, ys - 1, xs]
                 parts.append((duy_2 - dux_2) * vort_scale)
 
         frame = torch.cat(parts, dim=1)
         torch.nan_to_num_(frame, nan=0.0, posinf=0.0, neginf=0.0)
+        if self._obs_noise_std > 0.0:
+            # Generate sensor Gaussian noise directly in VRAM (zero PCIe copy; prev_action clean).
+            noise = torch.randn(
+                frame.shape, generator=self._gpu_rng, device=dev, dtype=torch.float32
+            )
+            frame.add_(noise, alpha=self._obs_noise_std)
         div_flags = solver.diverged_flags()
         if np.any(div_flags):
             div_t = torch.as_tensor(div_flags, dtype=torch.bool, device=dev)

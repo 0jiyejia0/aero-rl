@@ -48,7 +48,12 @@ from aero_rl.mesh_3d import (
     voxelize_assembly,
     voxelize_mesh,
 )
-from aero_rl.probes import ProbeArray, ProbeHistoryBuffer, cylinder_wake_probes
+from aero_rl.probes import (
+    ProbeArray,
+    ProbeHistoryBuffer,
+    cylinder_surface_probes,
+    cylinder_wake_probes,
+)
 from aero_rl.probes_3d import ProbeArray3D, sphere_wake_probes
 from aero_rl.render import compute_vorticity, render_afc_frame, render_flow_frame, save_gif
 from aero_rl.render_3d import (
@@ -64,7 +69,7 @@ from aero_rl.vec_cylinder_afc_env import VectorizedCylinderAFCEnv
 from aero_rl.wake_env import WakeControlEnv
 from aero_rl.wing3d_env import Wing3DOptEnv
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 __all__ = [
     "AirfoilOptEnv",
@@ -107,6 +112,7 @@ __all__ = [
     "cylinder_curved_links",
     "cylinder_mask",
     "cylinder_splitter_mask",
+    "cylinder_surface_probes",
     "cylinder_wake_probes",
     "export_solver_vti",
     "export_vti",
