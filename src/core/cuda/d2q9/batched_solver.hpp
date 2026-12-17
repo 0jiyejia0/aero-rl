@@ -33,6 +33,13 @@ public:
     void clear_wall_velocities_masked(
         const std::uint8_t* env_mask, std::size_t batch_size) override;
 
+    void set_curved_boundary_links_all(
+        const std::size_t* fluid_cells,
+        const std::uint8_t* dirs,
+        const Scalar* q_values,
+        std::size_t count) override;
+    void clear_curved_boundaries() override;
+
     void save_snapshot_from_env(std::size_t src_env = 0) override;
     void restore_snapshot_masked(
         const std::uint8_t* env_mask, std::size_t batch_size) override;
@@ -69,6 +76,8 @@ public:
 
 private:
     [[nodiscard]] std::size_t choose_l2_batch_chunk(std::size_t n_steps) const noexcept;
+    void upload_curved_links(
+        const std::vector<std::size_t>& cells, const std::vector<Scalar>& q_packed);
     void sync_diverged_flags();
     void mark_slot_diverged_on_device(std::size_t b);
     void refresh_any_diverged() const noexcept;
@@ -90,11 +99,19 @@ private:
     std::vector<std::size_t> last_shared_wall_indices_;
     bool wall_indices_uniform_ = false;
 
+    // Host mirrors of 1x shared curved topology and per-slot post-collision cache validity.
+    std::vector<std::size_t> active_curved_cells_;
+    std::vector<Scalar> active_curved_q_;
+    std::vector<std::uint8_t> curved_f_star_valid_;
+
     // 1x single-slot shared snapshot metadata (bulk arrays live in VRAM inside buffers_).
     bool has_snapshot_ = false;
     bool snap_has_wall_ = false;
     std::size_t snap_step_count_ = 0;
     std::vector<std::uint8_t> snap_h_mask_;
+    std::vector<std::size_t> snap_curved_cells_;
+    std::vector<Scalar> snap_curved_q_;
+    bool snap_curved_f_star_valid_ = false;
 
     // Mutable so const noexcept host views can lazily populate pinned staging and flag sync errors.
     mutable std::vector<std::uint8_t> diverged_;

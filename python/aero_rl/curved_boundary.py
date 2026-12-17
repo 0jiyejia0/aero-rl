@@ -10,7 +10,14 @@ from __future__ import annotations
 import numpy as np
 from numpy.typing import NDArray
 
+from aero_rl._curved_mesh import (
+    _PAIR_CHUNK_SIZE,
+    build_triangle_hash_csr,
+    expand_3d_box_bins,
+    moller_trumbore_chunk,
+)
 from aero_rl._mesh_core import TriangleMesh
+from aero_rl.geometry import AirfoilParams, _naca4_camber_line, _naca4_half_thickness
 
 # Exact D2Q9 & D3Q19 discrete velocity tables matching src/core/validation.hpp.
 _CX2 = np.array([0, 1, 0, -1, 0, 1, -1, -1, 1], dtype=np.intp)
@@ -25,8 +32,6 @@ _CY3 = np.array(
 _CZ3 = np.array(
     [0, 0, 0, 0, 0, 1, -1, 0, 0, 0, 0, 1, -1, -1, 1, 1, -1, -1, 1], dtype=np.intp
 )
-
-_PAIR_CHUNK_SIZE = 500_000
 
 
 def _validate_q_params(q_min: float, default_q: float) -> None:
@@ -243,131 +248,88 @@ def box_channel_curved_links(
     return coords, dirs, np.ascontiguousarray(q, dtype=np.float32)
 
 
-def _expand_3d_box_bins(
-    bx0: NDArray[np.intp],
-    bx1: NDArray[np.intp],
-    by0: NDArray[np.intp],
-    by1: NDArray[np.intp],
-    bz0: NDArray[np.intp],
-    bz1: NDArray[np.intp],
-    nbx: int,
-    nby: int,
-) -> tuple[NDArray[np.intp], NDArray[np.intp]]:
-    """Expand per-item 3D coarse-bin AABBs into flat (item_idx, bin_id) index arrays."""
-    sx = bx1 - bx0 + 1
-    sy = by1 - by0 + 1
-    sz = bz1 - bz0 + 1
-    cnt = sx * sy * sz
-    total = int(cnt.sum())
-    if total == 0:
-        return np.empty(0, dtype=np.intp), np.empty(0, dtype=np.intp)
-
-    item_idx = np.repeat(np.arange(cnt.size, dtype=np.intp), cnt)
-    offs = np.cumsum(cnt) - cnt
-    local = np.arange(total, dtype=np.intp) - np.repeat(offs, cnt)
-    sx_r = np.repeat(sx, cnt)
-    sy_r = np.repeat(sy, cnt)
-    ix = np.repeat(bx0, cnt) + (local % sx_r)
-    rem = local // sx_r
-    iy = np.repeat(by0, cnt) + (rem % sy_r)
-    iz = np.repeat(bz0, cnt) + (rem // sy_r)
-    bin_id = (iz * nby + iy) * nbx + ix
-    return item_idx, bin_id
+def _naca4_inside(
+    x_bar: NDArray[np.float64],
+    y_bar: NDArray[np.float64],
+    m: float,
+    p: float,
+    t: float,
+) -> NDArray[np.bool_]:
+    """Exact NACA 4-digit interior predicate matching geometry.naca4_mask."""
+    x_clamped = np.clip(x_bar, 0.0, 1.0)
+    y_t = _naca4_half_thickness(x_clamped, t)
+    y_c = _naca4_camber_line(x_clamped, m, p)
+    return (x_bar >= 0.0) & (x_bar <= 1.0) & (np.abs(y_bar - y_c) <= y_t)
 
 
-def _build_triangle_hash_csr(
-    verts: NDArray[np.float64],
-    origin: NDArray[np.float64],
-    nbx: int,
-    nby: int,
-    nbz: int,
-    cell_size: float,
-) -> tuple[NDArray[np.intp], NDArray[np.intp], NDArray[np.intp]]:
-    """Build CSR coarse-grid spatial hash mapping each bin_id -> overlapping triangle indices."""
-    n_bins = nbx * nby * nbz
-    inv_h = 1.0 / cell_size
-    pad = 1e-5
-    t_min = verts.min(axis=1)
-    t_max = verts.max(axis=1)
+def naca4_curved_links(
+    mask: NDArray[np.uint8],
+    chord: float,
+    x_pivot: float,
+    y_pivot: float,
+    params: AirfoilParams | None = None,
+    *,
+    q_min: float = 1e-3,
+    default_q: float = 0.5,
+    periodic: bool = False,
+) -> tuple[NDArray[np.intp], NDArray[np.uint8], NDArray[np.float32]]:
+    """Compute exact sub-grid Bouzidi wall distances q for a 2D NACA 4-digit airfoil mask.
 
-    bx0 = np.floor((t_min[:, 0] - origin[0] - pad) * inv_h).astype(np.intp)
-    by0 = np.floor((t_min[:, 1] - origin[1] - pad) * inv_h).astype(np.intp)
-    bz0 = np.floor((t_min[:, 2] - origin[2] - pad) * inv_h).astype(np.intp)
-    bx1 = np.floor((t_max[:, 0] - origin[0] + pad) * inv_h).astype(np.intp)
-    by1 = np.floor((t_max[:, 1] - origin[1] + pad) * inv_h).astype(np.intp)
-    bz1 = np.floor((t_max[:, 2] - origin[2] + pad) * inv_h).astype(np.intp)
+    Reuses aero_rl.geometry._naca4_camber_line / _naca4_half_thickness (single source of truth)
+    and runs 40 rounds of vectorized bisection (~1e-12 precision) across all fluid->solid links,
+    avoiding leading-edge sqrt(x_bar) derivative singularities and sharp trailing-edge issues.
+    """
+    _validate_q_params(q_min, default_q)
+    if not np.isfinite(chord) or chord <= 0.0:
+        raise ValueError(f"Chord must be finite and > 0, got {chord}.")
+    if not (np.isfinite(x_pivot) and np.isfinite(y_pivot)):
+        raise ValueError(f"Pivot coordinates must be finite, got ({x_pivot}, {y_pivot}).")
+    params = AirfoilParams() if params is None else params
+    params.validate()
 
-    overlap = (
-        (bx1 >= 0) & (bx0 < nbx) & (by1 >= 0) & (by0 < nby) & (bz1 >= 0) & (bz0 < nbz)
-    )
-    active = np.nonzero(overlap)[0]
-    if active.size == 0:
-        empty = np.zeros(n_bins, dtype=np.intp)
-        return empty, empty, np.empty(0, dtype=np.intp)
+    coords, dirs = _find_fluid_to_solid_links_2d(mask, periodic=periodic)
+    if coords.shape[0] == 0:
+        return coords, dirs, np.empty(0, dtype=np.float32)
 
-    bx0 = np.clip(bx0[active], 0, nbx - 1)
-    by0 = np.clip(by0[active], 0, nby - 1)
-    bz0 = np.clip(bz0[active], 0, nbz - 1)
-    bx1 = np.clip(bx1[active], 0, nbx - 1)
-    by1 = np.clip(by1[active], 0, nby - 1)
-    bz1 = np.clip(bz1[active], 0, nbz - 1)
+    # Rotate link origins and lattice direction vectors once into airfoil chord coordinates.
+    inv_c = 1.0 / float(chord)
+    alpha = np.deg2rad(params.alpha_deg)
+    cos_a = float(np.cos(alpha))
+    sin_a = float(np.sin(alpha))
 
-    local_tri, bin_id = _expand_3d_box_bins(bx0, bx1, by0, by1, bz0, bz1, nbx, nby)
-    tri_idx = active[local_tri]
-    order = np.argsort(bin_id, kind="mergesort")
-    bin_sorted = bin_id[order]
-    tri_sorted = tri_idx[order]
+    ox = coords[:, 1].astype(np.float64) - float(x_pivot)
+    oy = coords[:, 0].astype(np.float64) - float(y_pivot)
+    dx = _CX2[dirs].astype(np.float64)
+    dy = _CY2[dirs].astype(np.float64)
 
-    counts = np.bincount(bin_sorted, minlength=n_bins).astype(np.intp)
-    starts = np.cumsum(counts) - counts
-    return starts, counts, tri_sorted
+    x_bar0 = (0.25 * float(chord) + ox * cos_a - oy * sin_a) * inv_c
+    y_bar0 = (ox * sin_a + oy * cos_a) * inv_c
+    dx_bar = (dx * cos_a - dy * sin_a) * inv_c
+    dy_bar = (dx * sin_a + dy * cos_a) * inv_c
 
+    in0 = _naca4_inside(x_bar0, y_bar0, params.m, params.p, params.t)
+    in1 = _naca4_inside(x_bar0 + dx_bar, y_bar0 + dy_bar, params.m, params.p, params.t)
+    bracketed = (~in0) & in1
 
-def _moller_trumbore_chunk(
-    orig: NDArray[np.float64],
-    ray_dir: NDArray[np.float64],
-    v0: NDArray[np.float64],
-    e1: NDArray[np.float64],
-    e2: NDArray[np.float64],
-    link_ids: NDArray[np.intp],
-    tri_ids: NDArray[np.intp],
-    q_min: float,
-    q_best: NDArray[np.float64],
-) -> None:
-    """Evaluate vectorized double-sided Moller-Trumbore intersections for one pair chunk."""
-    o = orig[link_ids]
-    d = ray_dir[link_ids]
-    tv0 = v0[tri_ids]
-    te1 = e1[tri_ids]
-    te2 = e2[tri_ids]
+    q_out = np.full(coords.shape[0], float(default_q), dtype=np.float64)
+    if np.any(bracketed):
+        xb0 = x_bar0[bracketed]
+        yb0 = y_bar0[bracketed]
+        dxb = dx_bar[bracketed]
+        dyb = dy_bar[bracketed]
+        lo = np.zeros(xb0.shape, dtype=np.float64)
+        hi = np.ones(xb0.shape, dtype=np.float64)
+        # 40 bisection iterations shrink every bracket to 2^-40 (~9.1e-13).
+        for _ in range(40):
+            mid = 0.5 * (lo + hi)
+            in_mid = _naca4_inside(
+                xb0 + mid * dxb, yb0 + mid * dyb, params.m, params.p, params.t
+            )
+            hi = np.where(in_mid, mid, hi)
+            lo = np.where(in_mid, lo, mid)
+        q_out[bracketed] = np.clip(0.5 * (lo + hi), q_min, 1.0)
 
-    pvec = np.cross(d, te2)
-    det = np.einsum("ij,ij->i", te1, pvec)
-    valid = np.abs(det) > 1e-12
-    if not np.any(valid):
-        return
-
-    o, d = o[valid], d[valid]
-    tv0, te1, te2 = tv0[valid], te1[valid], te2[valid]
-    pvec = pvec[valid]
-    inv_det = 1.0 / det[valid]
-    l_sub = link_ids[valid]
-
-    tvec = o - tv0
-    u = np.einsum("ij,ij->i", tvec, pvec) * inv_det
-    tol = 1e-6
-    keep_u = (u >= -tol) & (u <= 1.0 + tol)
-    if not np.any(keep_u):
-        return
-
-    tvec, te1, te2 = tvec[keep_u], te1[keep_u], te2[keep_u]
-    d, inv_det, u, l_sub = d[keep_u], inv_det[keep_u], u[keep_u], l_sub[keep_u]
-    qvec = np.cross(tvec, te1)
-    v = np.einsum("ij,ij->i", d, qvec) * inv_det
-    t = np.einsum("ij,ij->i", te2, qvec) * inv_det
-    hit = (v >= -tol) & (u + v <= 1.0 + tol) & (t >= -tol) & (t <= 1.0 + tol)
-    if np.any(hit):
-        np.minimum.at(q_best, l_sub[hit], np.clip(t[hit], q_min, 1.0))
+    return coords, dirs, np.ascontiguousarray(q_out, dtype=np.float32)
 
 
 def mesh_curved_links(
@@ -413,7 +375,7 @@ def mesh_curved_links(
     nbz = max(1, int(np.ceil(float(span[2]) / cell_size)))
 
     verts = mesh.vertices
-    starts, counts, tri_sorted = _build_triangle_hash_csr(
+    starts, counts, tri_sorted = build_triangle_hash_csr(
         verts, grid_origin, nbx, nby, nbz, cell_size
     )
     q_best = np.full(n_links, 2.0, dtype=np.float64)
@@ -429,7 +391,7 @@ def mesh_curved_links(
     lby1 = np.clip(np.floor((seg_max[:, 1] - grid_origin[1]) * inv_h).astype(np.intp), 0, nby - 1)
     lbz1 = np.clip(np.floor((seg_max[:, 2] - grid_origin[2]) * inv_h).astype(np.intp), 0, nbz - 1)
 
-    lb_link, lb_bin = _expand_3d_box_bins(lbx0, lbx1, lby0, lby1, lbz0, lbz1, nbx, nby)
+    lb_link, lb_bin = expand_3d_box_bins(lbx0, lbx1, lby0, lby1, lbz0, lbz1, nbx, nby)
     lb_cnt = counts[lb_bin]
     nonempty = lb_cnt > 0
     if np.any(nonempty):
@@ -457,7 +419,7 @@ def mesh_curved_links(
             local = np.arange(total, dtype=np.intp) - np.repeat(offs, c_cnt)
             pair_links = np.repeat(c_link, c_cnt)
             pair_tris = tri_sorted[np.repeat(c_start, c_cnt) + local]
-            _moller_trumbore_chunk(orig, ray_dir, v0, e1, e2, pair_links, pair_tris, q_min, q_best)
+            moller_trumbore_chunk(orig, ray_dir, v0, e1, e2, pair_links, pair_tris, q_min, q_best)
             chunk_start = chunk_end
 
     q_out = np.where(q_best <= 1.0, q_best, float(default_q))
@@ -468,5 +430,6 @@ __all__ = [
     "box_channel_curved_links",
     "cylinder_curved_links",
     "mesh_curved_links",
+    "naca4_curved_links",
     "sphere_curved_links",
 ]

@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import time
 
 import numpy as np
 import pytest
 
 from aero_rl import (
+    AirfoilParams,
     BoundaryCondition,
     CollisionModel,
     SolverConfig,
@@ -19,10 +21,13 @@ from aero_rl import (
     cylinder_curved_links,
     cylinder_mask,
     mesh_curved_links,
+    naca4_curved_links,
+    naca4_mask,
     sphere_curved_links,
     sphere_mask,
     voxelize_mesh,
 )
+from aero_rl.geometry import _naca4_camber_line, _naca4_half_thickness
 
 
 def _uv_sphere_mesh(
@@ -277,3 +282,194 @@ def test_subgrid_translation_drag_smoothness_3d() -> None:
     ptp_bouz = float(np.ptp(fx_bouz))
     assert std_bouz < 0.25 * std_stair, f"3D std: stair={std_stair:.6f}, bouz={std_bouz:.6f}"
     assert ptp_bouz < 0.30 * ptp_stair, f"3D ptp: stair={ptp_stair:.6f}, bouz={ptp_bouz:.6f}"
+
+
+def test_naca4_curved_links_accuracy_symmetry_and_speed() -> None:
+    """Verify exact NACA 4-digit contour accuracy, mirror symmetry, fallbacks, and speed."""
+    cx2 = np.array([0, 1, 0, -1, 0, 1, -1, -1, 1], dtype=np.float64)
+    cy2 = np.array([0, 0, 1, 0, -1, 1, 1, -1, -1], dtype=np.float64)
+    flip_y = (0, 1, 4, 3, 2, 8, 7, 6, 5)
+
+    nx, ny = 240, 120
+    chord = 48.0
+    x_pivot = 80.35
+    y_pivot = 0.5 * (ny - 1)
+
+    cases = [
+        ("NACA0012_a0", AirfoilParams(m=0.0, p=0.4, t=0.12, alpha_deg=0.0)),
+        ("NACA4415_a0", AirfoilParams(m=0.04, p=0.4, t=0.15, alpha_deg=0.0)),
+        ("NACA0012_a+20", AirfoilParams(m=0.0, p=0.4, t=0.12, alpha_deg=20.0)),
+        ("NACA4415_a-18", AirfoilParams(m=0.04, p=0.4, t=0.15, alpha_deg=-18.0)),
+    ]
+
+    def _to_airfoil_local(
+        wx: np.ndarray, wy: np.ndarray, alpha_deg: float
+    ) -> tuple[np.ndarray, np.ndarray]:
+        a = np.deg2rad(alpha_deg)
+        ca, sa = float(np.cos(a)), float(np.sin(a))
+        dx = wx - x_pivot
+        dy = wy - y_pivot
+        return (0.25 * chord + dx * ca - dy * sa) / chord, (dx * sa + dy * ca) / chord
+
+    def _inside(xb: np.ndarray, yb: np.ndarray, prm: AirfoilParams) -> np.ndarray:
+        xc = np.clip(xb, 0.0, 1.0)
+        yc = _naca4_camber_line(xc, prm.m, prm.p)
+        yt = _naca4_half_thickness(xc, prm.t)
+        return (xb >= 0.0) & (xb <= 1.0) & (np.abs(yb - yc) <= yt)
+
+    for label, params in cases:
+        mask = naca4_mask(nx, ny, chord, x_pivot, y_pivot, params)
+        coords, dirs, q_vals = naca4_curved_links(mask, chord, x_pivot, y_pivot, params)
+        assert coords.ndim == 2 and coords.shape[1] == 2 and coords.shape[0] > 200
+        assert dirs.dtype == np.uint8 and q_vals.dtype == np.float32
+        assert np.all((q_vals >= 1e-3) & (q_vals <= 1.0))
+
+        # Every non-clamped link must bracket the exact contour within +-1e-6 in q.
+        q64 = q_vals.astype(np.float64)
+        non_clamped = (q64 > 1e-3 + 1e-5) & (q64 < 1.0 - 1e-5)
+        assert int(non_clamped.sum()) > 100, f"{label}: too few non-clamped links"
+
+        xf = coords[non_clamped, 1].astype(np.float64)
+        yf = coords[non_clamped, 0].astype(np.float64)
+        dx = cx2[dirs[non_clamped]]
+        dy = cy2[dirs[non_clamped]]
+        qc = q64[non_clamped]
+
+        xb_lo, yb_lo = _to_airfoil_local(
+            xf + (qc - 1e-6) * dx, yf + (qc - 1e-6) * dy, params.alpha_deg
+        )
+        xb_hi, yb_hi = _to_airfoil_local(
+            xf + (qc + 1e-6) * dx, yf + (qc + 1e-6) * dy, params.alpha_deg
+        )
+        assert np.all(~_inside(xb_lo, yb_lo, params)), f"{label}: q - 1e-6 not outside contour"
+        assert np.all(_inside(xb_hi, yb_hi, params)), f"{label}: q + 1e-6 not inside contour"
+
+        # Explicit implicit-surface residual on interior chord points (away from LE sqrt cusp).
+        xb, yb = _to_airfoil_local(xf + qc * dx, yf + qc * dy, params.alpha_deg)
+        interior = (xb >= 0.01) & (xb <= 0.99)
+        assert np.any(interior)
+        xc = xb[interior]
+        yc = _naca4_camber_line(xc, params.m, params.p)
+        yt = _naca4_half_thickness(xc, params.t)
+        surf_res = np.abs(np.abs(yb[interior] - yc) - yt)
+        assert float(surf_res.max()) < 1e-6, f"{label}: max surf residual={surf_res.max():.3e}"
+
+        # Bit-exact vertical mirror symmetry for symmetric NACA 0012 at alpha=0.
+        if label == "NACA0012_a0":
+            q_map = {
+                (int(coords[k, 0]), int(coords[k, 1]), int(dirs[k])): float(q_vals[k])
+                for k in range(coords.shape[0])
+            }
+            for (y_i, x_i, d_i), q_v in q_map.items():
+                mirror_key = (ny - 1 - y_i, x_i, flip_y[d_i])
+                assert mirror_key in q_map
+                assert q_map[mirror_key] == q_v
+
+    # Stray solid pixel outside airfoil must fall back cleanly to default_q.
+    p_ref = AirfoilParams(m=0.0, p=0.4, t=0.12, alpha_deg=15.0)
+    mask_stray = naca4_mask(nx, ny, chord, x_pivot, y_pivot, p_ref)
+    mask_stray[4, 4] = 1
+    c_s, _, q_s = naca4_curved_links(mask_stray, chord, x_pivot, y_pivot, p_ref, default_q=0.5)
+    near_stray = (c_s[:, 0] <= 5) & (c_s[:, 1] <= 5)
+    assert np.any(near_stray)
+    np.testing.assert_allclose(q_s[near_stray], 0.5, atol=1e-6)
+
+    # Speed check on 320x128 AFC grid (typical < 1-2 ms).
+    p_afc = AirfoilParams(m=0.02, p=0.4, t=0.12, alpha_deg=20.0)
+    mask_afc = naca4_mask(320, 128, 50.0, 96.0, 63.5, p_afc)
+    _ = naca4_curved_links(mask_afc, 50.0, 96.0, 63.5, p_afc)
+    t0 = time.perf_counter()
+    for _ in range(10):
+        naca4_curved_links(mask_afc, 50.0, 96.0, 63.5, p_afc)
+    avg_ms = (time.perf_counter() - t0) / 10.0 * 1e3
+    assert avg_ms < 50.0, f"naca4_curved_links unexpectedly slow: {avg_ms:.2f} ms"
+
+    # Parameter validation errors.
+    with pytest.raises(ValueError, match="Chord"):
+        naca4_curved_links(mask_afc, -10.0, 96.0, 63.5)
+    with pytest.raises(ValueError, match="Pivot"):
+        naca4_curved_links(mask_afc, 50.0, float("nan"), 63.5)
+    with pytest.raises(ValueError, match="q_min"):
+        naca4_curved_links(mask_afc, 50.0, 96.0, 63.5, q_min=0.0)
+
+
+def test_naca4_subdegree_aoa_and_shift_smoothness() -> None:
+    """Bouzidi NACA airfoil reduces staircase Cd/Cl jitter under tiny shift and high-AoA sweeps."""
+    backend = "cuda" if "cuda" in available_backends() else "cpu"
+    cfg = SolverConfig(
+        nx=200,
+        ny=96,
+        nu=0.08,
+        u_inlet=0.03,
+        collision=CollisionModel.TRT,
+        trt_magic=0.1875,
+        boundary=BoundaryCondition.ChannelFreeSlip,
+        sponge_width=28,
+        sponge_strength=0.4,
+    )
+    chord = 56.0
+    x_pivot = 64.0
+    y_pivot = 47.5
+    q_dyn = 0.5 * cfg.rho0 * cfg.u_inlet * cfg.u_inlet * chord
+    # Full longitudinal acoustic cycle (~4*sqrt(3)*nx = 1386 steps) avoids standing-wave aliasing.
+    total_steps, avg_window, stride = 3000, 1400, 10
+
+    # 1. Sub-grid horizontal translation at alpha = 12 deg (steady Re = 21).
+    shifts = (0.0, 0.2, 0.4, 0.6, 0.8)
+    cd_stair: list[float] = []
+    cd_bouz: list[float] = []
+
+    solver = create_solver(backend, cfg)
+    p12 = AirfoilParams(m=0.0, p=0.4, t=0.24, alpha_deg=12.0)
+    for dx in shifts:
+        xp = x_pivot + dx
+        mask = naca4_mask(cfg.nx, cfg.ny, chord, xp, y_pivot, p12)
+
+        solver.set_obstacle_mask(mask)
+        solver.reset()
+        st = solver.step_and_sample_forces(total_steps, avg_window, stride)
+        cd_stair.append(st.fx_mean / q_dyn)
+
+        coords, dirs, q_vals = naca4_curved_links(mask, chord, xp, y_pivot, p12)
+        solver.set_curved_boundary_links(coords, dirs, q_vals)
+        solver.reset()
+        bz = solver.step_and_sample_forces(total_steps, avg_window, stride)
+        cd_bouz.append(bz.fx_mean / q_dyn)
+
+    assert float(np.std(cd_bouz)) < 0.50 * float(np.std(cd_stair)), (
+        f"NACA shift Cd std: stair={np.std(cd_stair):.6f}, bouz={np.std(cd_bouz):.6f}"
+    )
+
+    # 2. High-AoA sub-degree sweep (14.0 .. 15.25 deg, step 0.25 deg): lower Cd & Cl roughness.
+    alphas = (14.0, 14.25, 14.5, 14.75, 15.0, 15.25)
+    cd_aoa_stair: list[float] = []
+    cl_aoa_stair: list[float] = []
+    cd_aoa_bouz: list[float] = []
+    cl_aoa_bouz: list[float] = []
+    for alpha in alphas:
+        prm = AirfoilParams(m=0.0, p=0.4, t=0.20, alpha_deg=alpha)
+        mask = naca4_mask(cfg.nx, cfg.ny, chord, x_pivot, y_pivot, prm)
+
+        solver.set_obstacle_mask(mask)
+        solver.reset()
+        st = solver.step_and_sample_forces(total_steps, avg_window, stride)
+        cd_aoa_stair.append(st.fx_mean / q_dyn)
+        cl_aoa_stair.append(st.fy_mean / q_dyn)
+
+        coords, dirs, q_vals = naca4_curved_links(mask, chord, x_pivot, y_pivot, prm)
+        solver.set_curved_boundary_links(coords, dirs, q_vals)
+        solver.reset()
+        bz = solver.step_and_sample_forces(total_steps, avg_window, stride)
+        cd_aoa_bouz.append(bz.fx_mean / q_dyn)
+        cl_aoa_bouz.append(bz.fy_mean / q_dyn)
+
+    cd_rough_stair = float(np.sqrt(np.mean(np.diff(cd_aoa_stair, n=2) ** 2)))
+    cd_rough_bouz = float(np.sqrt(np.mean(np.diff(cd_aoa_bouz, n=2) ** 2)))
+    cl_rough_stair = float(np.sqrt(np.mean(np.diff(cl_aoa_stair, n=2) ** 2)))
+    cl_rough_bouz = float(np.sqrt(np.mean(np.diff(cl_aoa_bouz, n=2) ** 2)))
+    assert cd_rough_bouz < cd_rough_stair, (
+        f"NACA high-AoA Cd roughness: stair={cd_rough_stair:.6f}, bouz={cd_rough_bouz:.6f}"
+    )
+    assert cl_rough_bouz < 0.85 * cl_rough_stair, (
+        f"NACA high-AoA Cl roughness: stair={cl_rough_stair:.6f}, bouz={cl_rough_bouz:.6f}"
+    )

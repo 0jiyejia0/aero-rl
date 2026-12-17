@@ -70,20 +70,34 @@ inline py::array_t<Scalar, py::array::c_style | py::array::forcecast> extract_q_
     return py::array_t<Scalar, py::array::c_style | py::array::forcecast>::ensure(arr);
 }
 
+struct ExtractedCurvedLinks {
+    std::vector<std::size_t> flat_indices;
+    std::vector<std::uint8_t> dirs;
+    py::array_t<Scalar, py::array::c_style | py::array::forcecast> q_values;
+};
+
+inline ExtractedCurvedLinks extract_curved_links(
+    const SolverConfig& cfg,
+    const py::array& fluid_cells,
+    const py::array& dirs,
+    const py::array& q_values) {
+    auto flat_idx = extract_flat_indices(fluid_cells, cfg);
+    const std::size_t count = flat_idx.size();
+    auto dirs_u8 = extract_dirs_1d(dirs, count);
+    auto q_arr = extract_q_1d(q_values, count);
+    return ExtractedCurvedLinks{std::move(flat_idx), std::move(dirs_u8), std::move(q_arr)};
+}
+
 inline void validate_and_set_curved_links(
     ISolver& solver,
     const py::array& fluid_cells,
     const py::array& dirs,
     const py::array& q_values) {
-    const auto& cfg = solver.config();
-    const auto flat_idx = extract_flat_indices(fluid_cells, cfg);
-    const std::size_t count = flat_idx.size();
-    const auto dirs_u8 = extract_dirs_1d(dirs, count);
-    const auto q_arr = extract_q_1d(q_values, count);
-
-    const std::size_t* idx_ptr = count > 0 ? flat_idx.data() : nullptr;
-    const std::uint8_t* dir_ptr = count > 0 ? dirs_u8.data() : nullptr;
-    const Scalar* q_ptr = count > 0 ? q_arr.data() : nullptr;
+    const auto extracted = extract_curved_links(solver.config(), fluid_cells, dirs, q_values);
+    const std::size_t count = extracted.flat_indices.size();
+    const std::size_t* idx_ptr = count > 0 ? extracted.flat_indices.data() : nullptr;
+    const std::uint8_t* dir_ptr = count > 0 ? extracted.dirs.data() : nullptr;
+    const Scalar* q_ptr = count > 0 ? extracted.q_values.data() : nullptr;
     {
         py::gil_scoped_release release;
         solver.set_curved_boundary_links(idx_ptr, dir_ptr, q_ptr, count);

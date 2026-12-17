@@ -20,6 +20,7 @@ from aero_rl.curved_boundary import (
     box_channel_curved_links,
     cylinder_curved_links,
     mesh_curved_links,
+    naca4_curved_links,
     sphere_curved_links,
 )
 from aero_rl.cylinder_afc_env import CylinderAFCEnv
@@ -120,6 +121,7 @@ __all__ = [
     "load_stl",
     "make_fastback_body_meshes",
     "mesh_curved_links",
+    "naca4_curved_links",
     "naca4_mask",
     "place_mesh_in_tunnel",
     "render_3d_comparison_frame",

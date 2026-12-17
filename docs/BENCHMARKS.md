@@ -72,7 +72,7 @@ obs_3d_gpu = torch.stack([
 
 ## 2. Multi-Environment 2D Batched Scaling & Design Note
 
-Measured with `create_batched_solver("cuda" | "cpu", config, batch_size=B)` (`examples/benchmark_batched.py`, L2-aware batch chunking, 0-byte local spill across all 48 batched CUDA kernels):
+Measured with `create_batched_solver("cuda" | "cpu", config, batch_size=B)` (`examples/benchmark_batched.py`, L2-aware batch chunking, 0-byte local spill across all 54 batched bulk kernels and 56 batched Bouzidi kernels):
 
 | Workload (`nx × ny`) | Backend | Single `ISolver` (MLUPS) | `B = 4` (MLUPS) | `B = 16` (MLUPS) | `B = 32` (MLUPS) | `B = 64` (MLUPS) | Peak Aggregate Env Steps/s |
 |---|---|---:|---:|---:|---:|---:|---:|
@@ -90,6 +90,15 @@ Selective 1× shared VRAM snapshot restore and batched `(B, 3, ny, nx)` DLPack G
 | `16` | 7.50 | 0.115 | 0.220 | 2.274 | **0.170** | **13.4×** |
 | `32` | 15.00 | 0.171 | 0.351 | 4.389 | **0.253** | **17.4×** |
 | `64` | 30.00 | 0.177 | 0.718 | 8.334 | **0.370** | **22.5×** |
+
+Shared-geometry 2nd-order Bouzidi curved boundaries on `320 × 128` AFC workloads (`LES + Sponge + Jet`, `warmup=100`, `steps=400`, `examples/benchmark_batched.py --backends cuda --batches 16 32 --curved-only`; `naca4_curved_links` extraction takes **`1.39 ms`** for `K = 306` links):
+
+| Geometry (`320 × 128` AFC) | Batch `B` | Staircase `step()` (MLUPS) | Shared Bouzidi `step()` (MLUPS) | Overhead | Bouzidi `step_and_sample(100,100,5)` (MLUPS) | Same-Topology `restore_snapshot` 10% / 100% (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| Cylinder AFC | `16` | 17,774.4 | **13,003.3** | 26.8% | **9,280.4** | 0.074 / 0.142 |
+| Cylinder AFC | `32` | 18,551.3 | **14,057.4** | 24.2% | **9,189.6** | 0.082 / 0.234 |
+| NACA 0012 AoA=20° AFC | `16` | 18,085.7 | **12,225.5** | 32.4% | **8,935.1** | 0.079 / 0.159 |
+| NACA 0012 AoA=20° AFC | `32` | 20,971.4 | **17,063.8** | 18.6% | **11,460.7** | 0.080 / 0.235 |
 
 ```python
 import torch

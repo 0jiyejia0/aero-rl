@@ -458,6 +458,69 @@ template <int kQ>
         mask, nx, ny, 1, boundary, kCx2, kCy2, kCz2, fluid_cells, dirs, q_values, count);
 }
 
+[[nodiscard]] inline PackedCurvedLinks pack_and_validate_curved_links_2d_batched(
+    const std::uint8_t* batched_mask,
+    std::size_t batch_size,
+    std::size_t nx,
+    std::size_t ny,
+    BoundaryCondition boundary,
+    const std::size_t* fluid_cells,
+    const std::uint8_t* dirs,
+    const Scalar* q_values,
+    std::size_t count) {
+    if (batched_mask == nullptr || batch_size == 0) {
+        throw std::invalid_argument(
+            "Batched obstacle mask must be non-null with batch_size >= 1.");
+    }
+    // Validate and pack against slot 0 first for strong exception safety.
+    PackedCurvedLinks packed = pack_and_validate_curved_links_2d(
+        batched_mask, nx, ny, boundary, fluid_cells, dirs, q_values, count);
+    if (packed.cells.empty() || batch_size <= 1) {
+        return packed;
+    }
+
+    constexpr std::array<int, 9> kCx2 = {0, 1, 0, -1, 0, 1, -1, -1, 1};
+    constexpr std::array<int, 9> kCy2 = {0, 0, 1, 0, -1, 1, 1, -1, -1};
+    constexpr std::size_t kStride = 8;
+    const std::size_t num_cells = nx * ny;
+    const auto nx_s = static_cast<std::ptrdiff_t>(nx);
+    const auto ny_s = static_cast<std::ptrdiff_t>(ny);
+    const bool periodic = (boundary == BoundaryCondition::Periodic);
+
+    // Verify fluid/solid compatibility of every active link across slots b = 1 .. B - 1.
+    for (std::size_t b = 1; b < batch_size; ++b) {
+        const std::uint8_t* mask_b = batched_mask + b * num_cells;
+        for (std::size_t m = 0; m < packed.cells.size(); ++m) {
+            const std::size_t xf = packed.cells[m];
+            if (mask_b[xf] != 0) {
+                throw std::invalid_argument(
+                    "Curved boundary fluid cell must be fluid (mask == 0) in every slot.");
+            }
+            const auto x = static_cast<std::ptrdiff_t>(xf % nx);
+            const auto y = static_cast<std::ptrdiff_t>(xf / nx);
+            const Scalar* q_row = packed.q.data() + m * kStride;
+            for (int dir = 1; dir < 9; ++dir) {
+                if (q_row[dir - 1] <= Scalar{0}) {
+                    continue;
+                }
+                std::ptrdiff_t nbx = x + kCx2[dir];
+                std::ptrdiff_t nby = y + kCy2[dir];
+                if (periodic) {
+                    nbx = (nbx + nx_s) % nx_s;
+                    nby = (nby + ny_s) % ny_s;
+                }
+                const auto xs = static_cast<std::size_t>(nby * nx_s + nbx);
+                if (mask_b[xs] == 0) {
+                    throw std::invalid_argument(
+                        "Curved boundary neighbor (xf + c_dir) must be solid (mask != 0) "
+                        "in every slot.");
+                }
+            }
+        }
+    }
+    return packed;
+}
+
 [[nodiscard]] inline PackedCurvedLinks pack_and_validate_curved_links_3d(
     const std::uint8_t* mask,
     std::size_t nx,

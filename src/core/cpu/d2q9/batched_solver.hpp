@@ -33,6 +33,13 @@ public:
     void clear_wall_velocities_masked(
         const std::uint8_t* env_mask, std::size_t batch_size) override;
 
+    void set_curved_boundary_links_all(
+        const std::size_t* fluid_cells,
+        const std::uint8_t* dirs,
+        const Scalar* q_values,
+        std::size_t count) override;
+    void clear_curved_boundaries() override;
+
     void save_snapshot_from_env(std::size_t src_env = 0) override;
     void restore_snapshot_masked(
         const std::uint8_t* env_mask, std::size_t batch_size) override;
@@ -72,7 +79,8 @@ public:
     void sync_for_external_stream(std::uintptr_t /*consumer_stream*/ = 0) const override {}
 
 private:
-    [[nodiscard]] CpuGridSlice slice_env(std::size_t b) noexcept;
+    [[nodiscard]] CpuGridSlice slice_env(
+        std::size_t b, bool include_curved_f_star = true) noexcept;
     void ensure_wall_velocities_allocated();
     void clear_wall_velocities_env(std::size_t b) noexcept;
     void reset_env(std::size_t b) noexcept;
@@ -102,6 +110,12 @@ private:
     std::vector<Scalar> wall_uy_; // Lazy-allocated [B][N]
     std::vector<std::vector<std::size_t>> env_wall_indices_;
     std::vector<std::uint8_t> env_has_wall_;
+
+    // 1x shared Bouzidi curved boundary topology + per-slot post-collision outgoing cache.
+    std::vector<std::size_t> curved_cells_;      // [M]
+    std::vector<Scalar> curved_q_;               // [M * 8]
+    std::vector<Scalar> curved_f_star_out_;      // [B * M * 8]
+    std::vector<std::uint8_t> curved_f_star_valid_; // [B]
 
     std::vector<std::size_t> step_counts_;
     std::vector<std::uint8_t> diverged_;

@@ -58,15 +58,19 @@ BatchedCpuSolver::BatchedCpuSolver(const SolverConfig& config, std::size_t batch
     row_near_solid_.assign(batch_size_ * config_.ny, std::uint8_t{0});
     env_wall_indices_.resize(batch_size_);
     env_has_wall_.assign(batch_size_, std::uint8_t{0});
+    curved_f_star_valid_.assign(batch_size_, std::uint8_t{0});
     step_counts_.assign(batch_size_, std::size_t{0});
     diverged_.assign(batch_size_, std::uint8_t{0});
 
     reset_all();
 }
 
-CpuGridSlice BatchedCpuSolver::slice_env(std::size_t b) noexcept {
+CpuGridSlice BatchedCpuSolver::slice_env(
+    std::size_t b, bool include_curved_f_star) noexcept {
     const std::size_t off = b * num_cells_;
     const bool wall_alloc = !wall_ux_.empty();
+    const std::size_t m = curved_cells_.size();
+    const std::size_t curved_stride = curved_q_.size();
     return CpuGridSlice{
         config_.nx,
         config_.ny,
@@ -80,6 +84,10 @@ CpuGridSlice BatchedCpuSolver::slice_env(std::size_t b) noexcept {
         row_near_solid_.data() + b * config_.ny,
         wall_alloc ? (wall_ux_.data() + off) : nullptr,
         wall_alloc ? (wall_uy_.data() + off) : nullptr,
+        (m > 0) ? curved_cells_.data() : nullptr,
+        (m > 0) ? curved_q_.data() : nullptr,
+        (m > 0 && include_curved_f_star) ? (curved_f_star_out_.data() + b * curved_stride) : nullptr,
+        m,
     };
 }
 
@@ -113,6 +121,7 @@ void BatchedCpuSolver::reset_env(std::size_t b) noexcept {
     }
     step_counts_[b] = 0;
     diverged_[b] = 0;
+    curved_f_star_valid_[b] = 0;
 }
 
 void BatchedCpuSolver::apply_mask_env(std::size_t b, const std::uint8_t* mask_src) {
@@ -159,6 +168,7 @@ void BatchedCpuSolver::reset_masked(const std::uint8_t* env_mask, std::size_t ba
 
 void BatchedCpuSolver::set_obstacle_mask_all(const std::uint8_t* mask, std::size_t cell_count) {
     detail::validate_obstacle_mask(mask, cell_count, num_cells_, /*is_3d=*/false);
+    clear_curved_boundaries();
     for (std::size_t b = 0; b < batch_size_; ++b) {
         apply_mask_env(b, mask);
     }
@@ -171,6 +181,7 @@ void BatchedCpuSolver::set_obstacle_masks(const std::uint8_t* masks, std::size_t
     if (total_size != batch_size_ * num_cells_) {
         throw std::invalid_argument("Batched obstacle masks size must equal batch_size * nx * ny.");
     }
+    clear_curved_boundaries();
     for (std::size_t b = 0; b < batch_size_; ++b) {
         apply_mask_env(b, masks + b * num_cells_);
     }
@@ -180,6 +191,7 @@ void BatchedCpuSolver::set_obstacle_mask_env(
     std::size_t env_id, const std::uint8_t* mask, std::size_t cell_count) {
     detail::validate_env_index(env_id, batch_size_);
     detail::validate_obstacle_mask(mask, cell_count, num_cells_, /*is_3d=*/false);
+    clear_curved_boundaries();
     apply_mask_env(env_id, mask);
 }
 
@@ -237,6 +249,31 @@ void BatchedCpuSolver::set_wall_velocity_cells_batched(
     }
 }
 
+void BatchedCpuSolver::clear_curved_boundaries() {
+    curved_cells_.clear();
+    curved_q_.clear();
+    curved_f_star_out_.clear();
+    std::fill(curved_f_star_valid_.begin(), curved_f_star_valid_.end(), std::uint8_t{0});
+}
+
+void BatchedCpuSolver::set_curved_boundary_links_all(
+    const std::size_t* fluid_cells,
+    const std::uint8_t* dirs,
+    const Scalar* q_values,
+    std::size_t count) {
+    if (count == 0) {
+        clear_curved_boundaries();
+        return;
+    }
+    auto packed = detail::pack_and_validate_curved_links_2d_batched(
+        mask_.data(), batch_size_, config_.nx, config_.ny, config_.boundary,
+        fluid_cells, dirs, q_values, count);
+    curved_cells_ = std::move(packed.cells);
+    curved_q_ = std::move(packed.q);
+    curved_f_star_out_.assign(batch_size_ * curved_q_.size(), Scalar{0});
+    std::fill(curved_f_star_valid_.begin(), curved_f_star_valid_.end(), std::uint8_t{0});
+}
+
 void BatchedCpuSolver::save_snapshot_from_env(std::size_t src_env) {
     detail::validate_env_index(src_env, batch_size_);
     if (diverged_[src_env] != 0) {
@@ -264,6 +301,19 @@ void BatchedCpuSolver::save_snapshot_from_env(std::size_t src_env) {
         snapshot_.wall_ux[k] = wall_ux_[off + idx];
         snapshot_.wall_uy[k] = wall_uy_[off + idx];
     }
+    snapshot_.curved_cells = curved_cells_;
+    snapshot_.curved_q = curved_q_;
+    const std::size_t curved_stride = curved_q_.size();
+    if (curved_stride > 0) {
+        const std::size_t c_off = src_env * curved_stride;
+        snapshot_.curved_f_star_out.assign(
+            curved_f_star_out_.begin() + static_cast<std::ptrdiff_t>(c_off),
+            curved_f_star_out_.begin() + static_cast<std::ptrdiff_t>(c_off + curved_stride));
+        snapshot_.curved_f_star_valid = (curved_f_star_valid_[src_env] != 0);
+    } else {
+        snapshot_.curved_f_star_out.clear();
+        snapshot_.curved_f_star_valid = false;
+    }
     snapshot_.valid = true;
 }
 
@@ -273,10 +323,40 @@ void BatchedCpuSolver::restore_snapshot_masked(
     if (!snapshot_.valid) {
         throw std::runtime_error("No snapshot has been saved yet.");
     }
+    std::size_t restore_count = 0;
+    for (std::size_t b = 0; b < batch_size_; ++b) {
+        if (env_mask[b] != 0) {
+            ++restore_count;
+        }
+    }
+    if (restore_count == 0) {
+        return;
+    }
+    const bool all_restore = (restore_count == batch_size_);
+    const bool same_topology =
+        (snapshot_.curved_cells == curved_cells_ && snapshot_.curved_q == curved_q_);
+    if (!same_topology && !all_restore) {
+        throw std::runtime_error(
+            "Cannot partially restore a snapshot whose shared curved boundary topology differs "
+            "from the active solver; restore all slots or align curved boundaries first.");
+    }
+
+    if (!same_topology) {
+        if (snapshot_.curved_cells.empty()) {
+            clear_curved_boundaries();
+        } else {
+            curved_cells_ = snapshot_.curved_cells;
+            curved_q_ = snapshot_.curved_q;
+            curved_f_star_out_.assign(batch_size_ * curved_q_.size(), Scalar{0});
+            std::fill(curved_f_star_valid_.begin(), curved_f_star_valid_.end(), std::uint8_t{0});
+        }
+    }
+
     const bool snap_has_wall = !snapshot_.wall_indices.empty();
     if (snap_has_wall) {
         ensure_wall_velocities_allocated();
     }
+    const std::size_t curved_stride = curved_q_.size();
 
     for (std::size_t b = 0; b < batch_size_; ++b) {
         if (env_mask[b] == 0) {
@@ -304,6 +384,14 @@ void BatchedCpuSolver::restore_snapshot_masked(
                 wall_uy_[off + idx] = snapshot_.wall_uy[k];
             }
             env_has_wall_[b] = 1;
+        }
+        if (curved_stride > 0) {
+            curved_f_star_valid_[b] = snapshot_.curved_f_star_valid ? std::uint8_t{1} : std::uint8_t{0};
+            if (snapshot_.curved_f_star_valid) {
+                std::copy(
+                    snapshot_.curved_f_star_out.begin(), snapshot_.curved_f_star_out.end(),
+                    curved_f_star_out_.data() + b * curved_stride);
+            }
         }
     }
     refresh_any_diverged();
@@ -335,6 +423,8 @@ void BatchedCpuSolver::step_impl(
         if (slot_div) {
             diverged_[single_env] = 1;
             any_diverged_ = true;
+        } else if (!curved_cells_.empty()) {
+            curved_f_star_valid_[single_env] = 1;
         }
         return;
     }
@@ -342,6 +432,7 @@ void BatchedCpuSolver::step_impl(
     // Parallelize across independent environment slots (zero inter-step barriers, L2 cache local).
     [[maybe_unused]] const int n_threads = choose_batch_omp_threads(active_count);
     const auto batch_s = static_cast<std::ptrdiff_t>(batch_size_);
+    const bool has_curved = !curved_cells_.empty();
 #ifdef _OPENMP
 #pragma omp parallel for num_threads(n_threads) if (n_threads > 1) schedule(dynamic, 1)
 #endif
@@ -357,6 +448,8 @@ void BatchedCpuSolver::step_impl(
             collide_params_, n_steps, step_counts_[b], slot_div, /*use_omp=*/false);
         if (slot_div) {
             diverged_[b] = 1;
+        } else if (has_curved) {
+            curved_f_star_valid_[b] = 1;
         }
     }
     refresh_any_diverged();
@@ -399,7 +492,8 @@ std::vector<ForceResult> BatchedCpuSolver::compute_forces() {
         }
         bool slot_div = false;
         results[b] = compute_obstacle_forces(
-            slice_env(b), config_.boundary, config_.rho0,
+            slice_env(b, /*include_curved_f_star=*/curved_f_star_valid_[b] != 0),
+            config_.boundary, config_.rho0,
             env_has_wall_[b] != 0, slot_div, /*from_post_collision=*/false, inner_omp);
         if (slot_div) {
             diverged_[b] = 1;
@@ -439,12 +533,15 @@ std::vector<ForceStats> BatchedCpuSolver::step_and_sample_forces(
         if (slot_div) {
             diverged_[single_env] = 1;
             any_diverged_ = true;
+        } else if (!curved_cells_.empty()) {
+            curved_f_star_valid_[single_env] = 1;
         }
         return results;
     }
 
     [[maybe_unused]] const int n_threads = choose_batch_omp_threads(healthy_count);
     const auto batch_s = static_cast<std::ptrdiff_t>(batch_size_);
+    const bool has_curved = !curved_cells_.empty();
 #ifdef _OPENMP
 #pragma omp parallel for num_threads(n_threads) if (n_threads > 1) schedule(dynamic, 1)
 #endif
@@ -461,6 +558,8 @@ std::vector<ForceStats> BatchedCpuSolver::step_and_sample_forces(
             step_counts_[b], slot_div, /*use_omp=*/false);
         if (slot_div) {
             diverged_[b] = 1;
+        } else if (has_curved) {
+            curved_f_star_valid_[b] = 1;
         }
     }
     refresh_any_diverged();

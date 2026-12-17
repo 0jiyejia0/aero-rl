@@ -58,6 +58,7 @@ if(ENABLE_CUDA)
     find_package(CUDAToolkit REQUIRED)
 
     target_sources(aero_rl_core PRIVATE
+        src/core/cuda/d2q9/batched_curved.cu
         src/core/cuda/d2q9/batched_fused_step.cu
         src/core/cuda/d2q9/batched_kernels.cu
         src/core/cuda/d2q9/batched_reductions.cu

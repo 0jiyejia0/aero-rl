@@ -83,4 +83,47 @@ void launch_batched_accumulate_force_welford(
     const BatchedCudaBuffers& buf, std::size_t b_offset, std::size_t b_count);
 void launch_batched_total_mass(const BatchedCudaBuffers& buf);
 
+// Batched sparse Bouzidi (2001) curved boundary overwrite, force delta, and snapshot helpers.
+void launch_batched_curved_fused_pull_collide(
+    const BatchedCudaBuffers& buf,
+    const Scalar* f_curr,
+    Scalar* f_next,
+    CollisionMode mode,
+    BoundaryCondition boundary,
+    bool has_wall_velocity,
+    Scalar rho0,
+    Scalar u_inlet,
+    const CollideParams& params,
+    bool use_active_mask,
+    std::size_t b_offset,
+    std::size_t b_count);
+
+void launch_batched_curved_epilogue_pull_macro(
+    const BatchedCudaBuffers& buf,
+    const Scalar* f_curr,
+    Scalar* f_next,
+    BoundaryCondition boundary,
+    bool has_wall_velocity,
+    Scalar rho0,
+    Scalar u_inlet,
+    bool use_active_mask,
+    std::size_t b_offset,
+    std::size_t b_count);
+
+void launch_batched_curved_force_delta(
+    const BatchedCudaBuffers& buf,
+    const Scalar* f_curr,
+    BoundaryCondition boundary,
+    Scalar rho0,
+    bool has_wall_velocity,
+    bool from_post_collision,
+    std::size_t b_offset,
+    std::size_t b_count);
+
+void launch_batched_restore_curved_snapshot_masked(
+    const BatchedCudaBuffers& buf,
+    bool snap_curved_f_star_valid);
+
+void launch_batched_clear_curved_valid_masked(const BatchedCudaBuffers& buf);
+
 } // namespace aero_rl::cuda

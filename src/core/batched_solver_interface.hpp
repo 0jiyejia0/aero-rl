@@ -29,24 +29,25 @@ public:
     virtual ~IBatchedSolver() = default;
 
     // Reset all B slots to uniform equilibrium (rho0, u_inlet, 0), clearing step counts,
-    // divergence flags, and moving-wall velocities while preserving each slot's obstacle mask
-    // and any saved shared snapshot.
+    // divergence flags, and moving-wall velocities while preserving each slot's obstacle mask,
+    // shared curved boundaries (invalidating per-slot post-collision caches), and saved snapshot.
     virtual void reset_all() = 0;
 
-    // Reset only slots where env_mask[b] != 0 (including step_count[b], diverged[b], and slot b
-    // moving-wall velocities). Slots with env_mask[b] == 0 remain untouched.
+    // Reset only slots where env_mask[b] != 0 (including step_count[b], diverged[b], slot b
+    // moving-wall velocities, and slot b curved post-collision cache). Untouched slots keep theirs.
     virtual void reset_masked(const std::uint8_t* env_mask, std::size_t batch_size) = 0;
 
     // Broadcast a single obstacle mask (size == nx * ny * nz) to all B slots.
-    // Clears all moving-wall velocities while preserving saved snapshots.
+    // Clears all moving-wall velocities and shared curved boundaries while preserving snapshots.
     virtual void set_obstacle_mask_all(const std::uint8_t* mask, std::size_t cell_count) = 0;
 
     // Set independent obstacle masks for all B slots (total_size == B * nx * ny * nz).
-    // Clears all moving-wall velocities while preserving saved snapshots.
+    // Clears all moving-wall velocities and shared curved boundaries while preserving snapshots.
     virtual void set_obstacle_masks(const std::uint8_t* masks, std::size_t total_size) = 0;
 
     // Update the obstacle mask of a single slot env_id (size == nx * ny * nz).
-    // Clears moving-wall velocities for slot env_id only while preserving saved snapshots.
+    // Clears moving-wall velocities for slot env_id and shared curved boundaries while preserving
+    // saved snapshots.
     virtual void set_obstacle_mask_env(
         std::size_t env_id,
         const std::uint8_t* mask,
@@ -71,13 +72,29 @@ public:
     virtual void clear_wall_velocities_masked(
         const std::uint8_t* env_mask, std::size_t batch_size) = 0;
 
-    // Lazy-allocated 1x single-slot shared state snapshot (VRAM D2D on CUDA, not B x memory).
+    // Sparsely replace shared Bouzidi (2001) 2nd-order curved boundary links across all B slots.
+    // Every link (fluid_cells[k], dirs[k]) must satisfy mask[b, xf] == 0 and
+    // mask[b, xf + c_dir] != 0 in every slot b in [0, B), with q_values[k] in (0, 1] and
+    // no duplicate (fluid_cell, dir) pairs. Passing count == 0 clears active curved boundaries.
+    virtual void set_curved_boundary_links_all(
+        const std::size_t* fluid_cells,
+        const std::uint8_t* dirs,
+        const Scalar* q_values,
+        std::size_t count) = 0;
+
+    // Clear shared curved boundaries across all slots and revert to half-way bounce-back.
+    virtual void clear_curved_boundaries() = 0;
+
+    // Lazy-allocated 1x single-slot shared state snapshot (VRAM D2D on CUDA, not B x memory),
+    // including shared curved boundary topology and slot src_env's post-collision curved cache.
     // Throws std::out_of_range if src_env >= B, or std::runtime_error if slot src_env is diverged.
     virtual void save_snapshot_from_env(std::size_t src_env = 0) = 0;
 
     // Restore the shared snapshot in parallel into every slot where env_mask[b] != 0
-    // (clearing diverged[b], restoring step_count[b], mask, fluid state, and wall velocities).
-    // Slots with env_mask[b] == 0 remain untouched. Throws std::runtime_error if no snapshot exists.
+    // (clearing diverged[b], restoring step_count[b], mask, fluid state, wall velocities, and
+    // curved post-collision cache). Slots with env_mask[b] == 0 remain untouched.
+    // Throws std::runtime_error if no snapshot exists, or if a partial restore has a snapshot
+    // curved boundary topology differing from the currently active shared curved topology.
     virtual void restore_snapshot_masked(
         const std::uint8_t* env_mask, std::size_t batch_size) = 0;
     [[nodiscard]] virtual bool has_snapshot() const noexcept = 0;

@@ -11,6 +11,7 @@
 #include <pybind11/pybind11.h>
 
 // STRICT ARCHITECTURE BOUNDARY: depend only on public solver interfaces (zero CUDA/backend headers).
+#include "bindings/curved_boundary_bridge.hpp"
 #include "bindings/dlpack_bridge.hpp"
 #include "bindings/wall_velocity_bridge.hpp"
 #include "core/batched_solver_interface.hpp"
@@ -188,6 +189,22 @@ inline void validate_and_set_wall_velocities_batched(
         flat_idx.data(), ux_arr.data(), uy_arr.data(), uz_arr.data(), count);
 }
 
+inline void validate_and_set_curved_links_all(
+    IBatchedSolver& solver,
+    const py::array& fluid_cells,
+    const py::array& dirs,
+    const py::array& q_values) {
+    const auto extracted = extract_curved_links(solver.config(), fluid_cells, dirs, q_values);
+    const std::size_t count = extracted.flat_indices.size();
+    const std::size_t* idx_ptr = count > 0 ? extracted.flat_indices.data() : nullptr;
+    const std::uint8_t* dir_ptr = count > 0 ? extracted.dirs.data() : nullptr;
+    const Scalar* q_ptr = count > 0 ? extracted.q_values.data() : nullptr;
+    {
+        py::gil_scoped_release release;
+        solver.set_curved_boundary_links_all(idx_ptr, dir_ptr, q_ptr, count);
+    }
+}
+
 inline void bind_batched_solver(py::module_& m) {
     py::class_<IBatchedSolver> cls(m, "IBatchedSolver");
     cls.def("reset_all", &IBatchedSolver::reset_all, py::call_guard<py::gil_scoped_release>())
@@ -215,6 +232,9 @@ inline void bind_batched_solver(py::module_& m) {
                 s.clear_wall_velocities_masked(mask.data(), mask.size());
             },
             py::arg("env_mask"))
+        .def("set_curved_boundary_links_all", &validate_and_set_curved_links_all,
+             py::arg("fluid_cells"), py::arg("dirs"), py::arg("q_values"))
+        .def("clear_curved_boundaries", &IBatchedSolver::clear_curved_boundaries)
         .def("save_snapshot_from_env", &IBatchedSolver::save_snapshot_from_env,
              py::arg("src_env") = 0, py::call_guard<py::gil_scoped_release>())
         .def(

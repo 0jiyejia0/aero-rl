@@ -21,6 +21,7 @@ add_aero_rl_cpp_test(test_fused_step_equivalence test_fused_step_equivalence.cpp
 add_aero_rl_cpp_test(test_batched_solver test_batched_solver.cpp)
 add_aero_rl_cpp_test(test_engineering_physics test_engineering_physics.cpp)
 add_aero_rl_cpp_test(test_bouzidi_curved_boundary test_bouzidi_curved_boundary.cpp)
+add_aero_rl_cpp_test(test_batched_bouzidi test_batched_bouzidi.cpp)
 
 if(ENABLE_CUDA)
     add_aero_rl_cpp_test(test_cpu_cuda_parity test_cpu_cuda_parity.cpp)
