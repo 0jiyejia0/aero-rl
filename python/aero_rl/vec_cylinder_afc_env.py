@@ -13,6 +13,7 @@ from numpy.typing import NDArray
 from aero_rl._afc_utils import (
     BatchedProbeObserver,
     JetProfile,
+    PrivilegedStateObserver,
     build_znmf_cylinder_jets,
     merge_force_stats,
 )
@@ -33,7 +34,7 @@ from aero_rl.cylinder_afc_env import (
     _validate_afc_args,
 )
 from aero_rl.geometry import cylinder_mask
-from aero_rl.probes import ProbeArray, ProbeField
+from aero_rl.probes import ProbeArray, ProbeField, cylinder_wake_probes
 
 
 class VectorizedCylinderAFCEnv(gym.vector.VectorEnv):
@@ -77,6 +78,7 @@ class VectorizedCylinderAFCEnv(gym.vector.VectorEnv):
         w_act: float = 0.05,
         probe_layout: ProbeLayout = "wake",
         obs_noise_std: float = 0.0,
+        return_privileged_state: bool = False,
     ) -> None:
         if int(num_envs) < 1:
             raise ValueError(f"num_envs must be >= 1, got {num_envs}.")
@@ -176,6 +178,27 @@ class VectorizedCylinderAFCEnv(gym.vector.VectorEnv):
             obs_bound=_OBS_BOUND,
             obs_noise_std=self._obs_noise_std,
         )
+        self._return_privileged_state = bool(return_privileged_state)
+        self._priv_observer: PrivilegedStateObserver | None = None
+        if self._return_privileged_state:
+            x_probe_max = (
+                (self._nx - int(sponge_width) - 2) if int(sponge_width) > 0 else (self._nx - 2)
+            )
+            wake_coords = cylinder_wake_probes(
+                self._nx, self._ny, self._cx, self._cy, self._diameter,
+                mask=self._mask, margin=1, x_max=max(2, x_probe_max),
+            )
+            wake_probes = ProbeArray(
+                coords=wake_coords, nx=self._nx, ny=self._ny, mask=self._mask,
+                fields=("pressure", "ux", "uy"), rho0=self._rho0,
+                u_inlet=self._u_inlet, char_length=self._diameter,
+            )
+            self._priv_observer = PrivilegedStateObserver(
+                wake_probes=wake_probes,
+                num_envs=self.num_envs,
+                include_prev_action=self._include_prev_action,
+                obs_bound=_OBS_BOUND,
+            )
         self._cd_baseline = 0.0
         self._cl_rms_baseline = 0.0
         self._reset_cl_mean = 0.0
@@ -183,6 +206,14 @@ class VectorizedCylinderAFCEnv(gym.vector.VectorEnv):
     @property
     def probes(self) -> ProbeArray:
         return self._probes
+
+    @property
+    def privileged_obs_dim(self) -> int:
+        return 0 if self._priv_observer is None else self._priv_observer.privileged_dim
+
+    @property
+    def aux_physics_dim(self) -> int:
+        return 0 if self._priv_observer is None else self._priv_observer.aux_dim
 
     @property
     def mask(self) -> NDArray[np.uint8]:
@@ -455,6 +486,48 @@ class VectorizedCylinderAFCEnv(gym.vector.VectorEnv):
             "step_counts": self._solver.step_counts(),
         }
 
+    def _instantaneous_forces(
+        self, mask: NDArray[np.bool_]
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64], NDArray[np.bool_]]:
+        div_flags = self._solver.diverged_flags()
+        cd_arr = np.zeros(self.num_envs, dtype=np.float64)
+        cl_arr = np.zeros(self.num_envs, dtype=np.float64)
+        cl_rms_arr = np.where(div_flags, 0.0, self._cl_rms_baseline)
+        div_out = div_flags.copy()
+        forces = self._solver.compute_forces()
+        for b in range(self.num_envs):
+            if mask[b]:
+                cd_b, cl_b, _, is_div = self._forces_to_coeffs(
+                    forces[b].fx, forces[b].fy, 0.0, bool(div_flags[b])
+                )
+                cd_arr[b], cl_arr[b], div_out[b] = cd_b, cl_b, is_div
+                if is_div:
+                    cl_rms_arr[b] = 0.0
+        return cd_arr, cl_arr, cl_rms_arr, div_out
+
+    def _observe_privileged(
+        self,
+        *,
+        gpu: bool,
+        cd_mean: NDArray[np.float64],
+        cl_mean: NDArray[np.float64],
+        cl_rms: NDArray[np.float64],
+        diverged: NDArray[np.bool_],
+        reset_mask: NDArray[np.bool_] | None,
+    ) -> tuple[Any, Any]:
+        assert self._priv_observer is not None
+        fn = self._priv_observer.observe_gpu if gpu else self._priv_observer.observe_np
+        return fn(
+            self._solver,
+            self._prev_action,
+            cd_mean=cd_mean,
+            cd_baseline=self._cd_baseline,
+            cl_mean=cl_mean,
+            cl_rms=cl_rms,
+            diverged=diverged,
+            reset_mask=reset_mask,
+        )
+
     def reset(
         self,
         *,
@@ -467,6 +540,15 @@ class VectorizedCylinderAFCEnv(gym.vector.VectorEnv):
             self._solver, self._prev_action, reset_mask=all_ones, rng=self.np_random
         )
         self._observer.sync_gpu_from_np()
+        if self._priv_observer is not None:
+            cd_i, cl_i, cl_rms_i, div_i = self._instantaneous_forces(all_ones)
+            priv, aux = self._observe_privileged(
+                gpu=False, cd_mean=cd_i, cl_mean=cl_i, cl_rms=cl_rms_i,
+                diverged=div_i, reset_mask=all_ones,
+            )
+            self._priv_observer.sync_gpu_from_np()
+            info["privileged_obs"] = priv
+            info["aux_physics"] = aux
         return obs, info
 
     def step(
@@ -485,13 +567,35 @@ class VectorizedCylinderAFCEnv(gym.vector.VectorEnv):
         obs = self._observer.observe_np(
             self._solver, self._prev_action, reset_mask=None, rng=self.np_random
         )
+        priv = aux = None
+        if self._priv_observer is not None:
+            priv, aux = self._observe_privileged(
+                gpu=False, cd_mean=info["cd_mean"], cl_mean=info["cl_mean"],
+                cl_rms=info["cl_rms"], diverged=info["diverged"], reset_mask=None,
+            )
         done_mask = terminated | truncated
         if np.any(done_mask):
             info["final_obs"] = obs.copy()
+            if self._priv_observer is not None and priv is not None and aux is not None:
+                info["final_privileged_obs"] = priv.copy()
+                info["final_aux_physics"] = aux.copy()
             self._reset_done_slots(done_mask, info)
             obs = self._observer.observe_np(
                 self._solver, self._prev_action, reset_mask=done_mask, rng=self.np_random
             )
+            if self._priv_observer is not None:
+                cd_i, cl_i, cl_rms_i, div_i = self._instantaneous_forces(done_mask)
+                priv, aux = self._observe_privileged(
+                    gpu=False,
+                    cd_mean=np.where(done_mask, cd_i, info["cd_mean"]),
+                    cl_mean=np.where(done_mask, cl_i, info["cl_mean"]),
+                    cl_rms=np.where(done_mask, cl_rms_i, info["cl_rms"]),
+                    diverged=np.where(done_mask, div_i, info["diverged"]),
+                    reset_mask=done_mask,
+                )
+        if self._priv_observer is not None:
+            info["privileged_obs"] = priv
+            info["aux_physics"] = aux
         return obs, rewards, terminated, truncated, info
 
     def reset_gpu(
@@ -504,6 +608,14 @@ class VectorizedCylinderAFCEnv(gym.vector.VectorEnv):
         info = self._reset_core(seed=seed, options=options)
         all_ones = np.ones(self.num_envs, dtype=np.bool_)
         obs_gpu = self.probe_obs_gpu(reset_mask=all_ones)
+        if self._priv_observer is not None:
+            cd_i, cl_i, cl_rms_i, div_i = self._instantaneous_forces(all_ones)
+            priv_gpu, aux_gpu = self._observe_privileged(
+                gpu=True, cd_mean=cd_i, cl_mean=cl_i, cl_rms=cl_rms_i,
+                diverged=div_i, reset_mask=all_ones,
+            )
+            info["privileged_obs_gpu"] = priv_gpu
+            info["aux_physics_gpu"] = aux_gpu
         return obs_gpu, info
 
     def step_gpu(
@@ -520,11 +632,33 @@ class VectorizedCylinderAFCEnv(gym.vector.VectorEnv):
         target_actions = self._validate_actions(act_np)
         rewards, terminated, truncated, info = self._step_physics(target_actions)
         obs_gpu = self.probe_obs_gpu(reset_mask=None)
+        priv_gpu = aux_gpu = None
+        if self._priv_observer is not None:
+            priv_gpu, aux_gpu = self._observe_privileged(
+                gpu=True, cd_mean=info["cd_mean"], cl_mean=info["cl_mean"],
+                cl_rms=info["cl_rms"], diverged=info["diverged"], reset_mask=None,
+            )
         done_mask = terminated | truncated
         if np.any(done_mask):
             info["final_obs_gpu"] = obs_gpu.clone()
+            if self._priv_observer is not None and priv_gpu is not None and aux_gpu is not None:
+                info["final_privileged_obs_gpu"] = priv_gpu.clone()
+                info["final_aux_physics_gpu"] = aux_gpu.clone()
             self._reset_done_slots(done_mask, info)
             obs_gpu = self.probe_obs_gpu(reset_mask=done_mask)
+            if self._priv_observer is not None:
+                cd_i, cl_i, cl_rms_i, div_i = self._instantaneous_forces(done_mask)
+                priv_gpu, aux_gpu = self._observe_privileged(
+                    gpu=True,
+                    cd_mean=np.where(done_mask, cd_i, info["cd_mean"]),
+                    cl_mean=np.where(done_mask, cl_i, info["cl_mean"]),
+                    cl_rms=np.where(done_mask, cl_rms_i, info["cl_rms"]),
+                    diverged=np.where(done_mask, div_i, info["diverged"]),
+                    reset_mask=done_mask,
+                )
+        if self._priv_observer is not None:
+            info["privileged_obs_gpu"] = priv_gpu
+            info["aux_physics_gpu"] = aux_gpu
 
         dev = obs_gpu.device
         rewards_gpu = torch.as_tensor(rewards, dtype=torch.float32, device=dev)

@@ -75,6 +75,21 @@ python examples/demo_optimize_airfoil.py --objective lift_to_drag --out-dir outp
 
 ## 3. Deep RL Training & Benchmarking Scripts
 
+### GPU-Native RL Core (`v0.8a`: Asymmetric Tanh GRU-PPO + Aux / Equivariant Batched SAC) vs. Pure-NumPy ERA/OKID-LQG
+
+Modular pure-PyTorch RL algorithms (`examples/_rl_core/`: `distributions.py`, `models.py`, `ppo_v2.py`, `sac_batched.py`, `replay_buffer.py`) and zero-PyTorch/zero-SciPy `era_lqg.py` evaluated strictly on unseen Held-Out shedding phases:
+
+```bash
+# Run all 3 Held-Out benchmarks (Re=100 cylinder, Re=800 LES Cp POMDP, AoA=20 stalled airfoil)
+python examples/benchmark_rl_v08a.py --backend auto --seeds 0 1 2
+
+# Run an individual benchmark (a | b | c) or merge cached bench_{a,b,c}.json & re-plot
+python examples/benchmark_rl_v08a.py --backend auto --seeds 0 1 2 --only a
+python examples/benchmark_rl_v08a.py --backend auto --seeds 0 1 2 --only b
+python examples/benchmark_rl_v08a.py --backend auto --seeds 0 1 2 --only c
+python examples/benchmark_rl_v08a.py --backend auto --only merge
+```
+
 ### High-AoA Stalled Airfoil Bouzidi DSJA Reattachment (Pure PyTorch, Zero SB3)
 
 ```bash

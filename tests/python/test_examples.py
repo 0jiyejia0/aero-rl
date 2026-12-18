@@ -558,3 +558,56 @@ def test_train_airfoil_stall_afc_smoke(tmp_path: Path) -> None:
     assert png_path.exists() and png_path.stat().st_size > 0
     assert gif_path.exists() and gif_path.stat().st_size > 0
     assert (tmp_path / "stall_out" / "stall_benchmark_summary.json").exists()
+
+
+def test_benchmark_rl_v08a_smoke(tmp_path: Path) -> None:
+    pytest.importorskip("torch")
+    _ensure_examples_on_path()
+    import benchmark_rl_v08a
+
+    fig_path = tmp_path / "rl_v08a_smoke.png"
+    summary = benchmark_rl_v08a.run_benchmark_v08a(
+        backend="cpu",
+        seeds=(0,),
+        num_envs=2,
+        cyl_grid=(80, 32, 8.0),
+        cyl_sponge=(6, 0.4),
+        cyl_warmup=16,
+        cyl_substeps=8,
+        cyl_ramp=2,
+        cyl_max_steps=4,
+        cyl_rollout=4,
+        re100_ppo_steps=8,
+        re100_sac_steps=8,
+        re800_ppo_steps=8,
+        re800_sac_steps=8,
+        re800_noise=0.10,
+        air_grid=(120, 64, 28.0),
+        air_sponge=(10, 0.4),
+        air_warmup=16,
+        air_substeps=8,
+        air_ramp=2,
+        air_max_steps=4,
+        air_max_phase=0,
+        air_rollout=4,
+        air_ppo_steps=8,
+        air_sac_steps=8,
+        re100_val_phases=(0,),
+        re100_test_phases=(2,),
+        re800_val_phases=(0,),
+        re800_test_phases=(2,),
+        air_val_phases=(0,),
+        air_test_phases=(2,),
+        cem_iters=1,
+        cem_pop=2,
+        sysid_steps=16,
+        out_dir=tmp_path / "v08a_out",
+        fig_path=fig_path,
+        verbose=0,
+    )
+    assert fig_path.exists() and fig_path.stat().st_size > 0
+    assert (tmp_path / "v08a_out" / "rl_v08a_summary.json").exists()
+    assert np.isfinite(summary["bench_a_re100"]["equiv_sac"]["mean_return_mean"])
+    assert np.isfinite(summary["bench_b_re800"]["clean"]["asym_gru_aux"]["mean_return_mean"])
+    assert np.isfinite(summary["bench_b_re800"]["physics_recon"]["r2_cd"])
+    assert np.isfinite(summary["bench_c_stall"]["asym_gru_aux"]["mean_return_mean"])

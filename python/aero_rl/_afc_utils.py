@@ -295,3 +295,121 @@ class BatchedProbeObserver:
             torch.as_tensor(prev_action.astype(np.float32)[:, None], device=dev)
         )
         return torch.cat([flat, self._prev_action_gpu], dim=1)
+
+
+def _select_aux_wake_indices(wake_probes: ProbeArray, n_per_channel: int = 4) -> NDArray[np.intp]:
+    """Select representative pressure and uy indices from a wake ProbeArray for aux targets."""
+    m = wake_probes.n_probes
+    k = min(int(n_per_channel), m)
+    base_idx = np.unique(np.linspace(0, m - 1, k, dtype=np.intp))
+    selected: list[NDArray[np.intp]] = []
+    for ch_name in ("pressure", "uy"):
+        if ch_name in wake_probes.fields:
+            ch_offset = wake_probes.fields.index(ch_name) * m
+            selected.append(base_idx + ch_offset)
+    if not selected:
+        selected.append(base_idx)
+    return np.ascontiguousarray(np.concatenate(selected), dtype=np.intp)
+
+
+class PrivilegedStateObserver:
+    """Zero-noise wake-probe + force-telemetry observer for Asymmetric Actor-Critic & Aux loss."""
+
+    def __init__(
+        self,
+        wake_probes: ProbeArray,
+        num_envs: int,
+        include_prev_action: bool,
+        obs_bound: float,
+        n_aux_per_channel: int = 4,
+    ) -> None:
+        self._wake_probes = wake_probes
+        self._obs_bound = float(obs_bound)
+        self._wake_observer = BatchedProbeObserver(
+            probes=wake_probes,
+            num_envs=num_envs,
+            history_len=1,
+            include_prev_action=include_prev_action,
+            obs_bound=obs_bound,
+            obs_noise_std=0.0,
+        )
+        self._aux_idx_np = _select_aux_wake_indices(wake_probes, n_per_channel=n_aux_per_channel)
+        self._aux_idx_gpu: Any = None
+        self._gpu_device: Any = None
+
+    @property
+    def wake_probes(self) -> ProbeArray:
+        return self._wake_probes
+
+    @property
+    def privileged_dim(self) -> int:
+        extra_act = 1 if self._wake_observer._include_prev_action else 0
+        return self._wake_probes.n_features + extra_act + 3
+
+    @property
+    def aux_dim(self) -> int:
+        return 3 + int(self._aux_idx_np.size)
+
+    def _pack_forces(
+        self,
+        cd_mean: NDArray[np.float64],
+        cd_baseline: float,
+        cl_mean: NDArray[np.float64],
+        cl_rms: NDArray[np.float64],
+        diverged: NDArray[np.bool_],
+    ) -> NDArray[np.float32]:
+        forces = np.stack(
+            (cd_mean - float(cd_baseline), cl_mean, cl_rms), axis=1
+        ).astype(np.float32)
+        if np.any(diverged) or not np.all(np.isfinite(forces)):
+            np.nan_to_num(forces, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+            forces[diverged] = 0.0
+        np.clip(forces, -self._obs_bound, self._obs_bound, out=forces)
+        return forces
+
+    def observe_np(
+        self,
+        solver: Any,
+        prev_action: NDArray[np.float64],
+        *,
+        cd_mean: NDArray[np.float64],
+        cd_baseline: float,
+        cl_mean: NDArray[np.float64],
+        cl_rms: NDArray[np.float64],
+        diverged: NDArray[np.bool_],
+        reset_mask: NDArray[np.bool_] | None = None,
+    ) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
+        wake_np = self._wake_observer.observe_np(solver, prev_action, reset_mask=reset_mask)
+        forces_np = self._pack_forces(cd_mean, cd_baseline, cl_mean, cl_rms, diverged)
+        priv_np = np.concatenate((wake_np, forces_np), axis=1)
+        aux_np = np.concatenate((forces_np, wake_np[:, self._aux_idx_np]), axis=1)
+        return priv_np, aux_np
+
+    def sync_gpu_from_np(self) -> None:
+        self._wake_observer.sync_gpu_from_np()
+
+    def observe_gpu(
+        self,
+        solver: Any,
+        prev_action: NDArray[np.float64],
+        *,
+        cd_mean: NDArray[np.float64],
+        cd_baseline: float,
+        cl_mean: NDArray[np.float64],
+        cl_rms: NDArray[np.float64],
+        diverged: NDArray[np.bool_],
+        reset_mask: NDArray[np.bool_] | None = None,
+    ) -> tuple[Any, Any]:
+        """Gather zero-noise wake probes in VRAM and append force telemetry (zero D2H)."""
+        import torch
+
+        wake_gpu = self._wake_observer.observe_gpu(solver, prev_action, reset_mask=reset_mask)
+        dev = wake_gpu.device
+        if self._aux_idx_gpu is None or self._gpu_device != dev:
+            self._gpu_device = dev
+            self._aux_idx_gpu = torch.as_tensor(self._aux_idx_np, dtype=torch.long, device=dev)
+        forces_np = self._pack_forces(cd_mean, cd_baseline, cl_mean, cl_rms, diverged)
+        forces_gpu = torch.as_tensor(forces_np, dtype=torch.float32, device=dev)
+        priv_gpu = torch.cat((wake_gpu, forces_gpu), dim=1)
+        aux_gpu = torch.cat((forces_gpu, wake_gpu[:, self._aux_idx_gpu]), dim=1)
+        return priv_gpu, aux_gpu

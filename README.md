@@ -44,7 +44,7 @@ Measured on Intel i7-14700KF + NVIDIA RTX 4070 Ti SUPER (`sm_89`, CUDA 13.0, 0-b
 | **3D Single-Instance CUDA (`64×32×32` / `128×64×64`)** | **5,810 / 2,071 MLUPS** | `RR + MovingGround + LES` · Bouzidi adds only `7.4%` (`3,141 MLUPS`) |
 | **2D Multi-Env Batched CUDA (`B = 32`, Staircase / Bouzidi NACA)** | **17,292 / 17,064 MLUPS** | **1.69M env steps/s** · `0.08 ms` same-topology VRAM reset |
 | **Zero-Copy DLPack Export (3D / Batched 2D)** | **25.0× / 22.5× faster** | `0.27 ms` (`192×96×96`) · `0.37 ms` (`B=64`, `320×128`) |
-| **End-to-End GPU-Native RL (`B = 16`, Cylinder / Stalled Airfoil)** | **1,292 / 1,813 env steps/s** | Cylinder `Cd -26.3%` (`27 s`) · Airfoil GRU `Ret +65.8` (`L/D 3.03`, beats open-loop) |
+| **End-to-End GPU-Native RL (`B = 16`, Held-Out Phases)** | **1,266 / 1,369 env steps/s** | `Re=100` Equiv. SAC **`+12.15`** (beats CEM) · Airfoil Asym. SAC **`+86.1`** (`Cl +67%`, `3.7×` vs ERA-LQG) |
 
 👉 **Full CPU/CUDA/DLPack/Batched & Deep RL benchmark tables (plus *Why 2D Batched, 3D Single-Instance?*) → [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)**
 
@@ -89,8 +89,8 @@ aero-rl/
 │   └── cuda/{d2q9,d3q19}/   # Optional CUDA backends (-DENABLE_CUDA=ON, 0-spill fused)
 ├── src/bindings/      # Thin pybind11 glue (zero-copy NumPy + zero-dep DLPack; public headers only)
 ├── python/aero_rl/    # 9 Gymnasium envs, pure-NumPy 3D FFD, STL/VTK I/O, NACA/STL Bouzidi q, probes, render
-├── examples/          # Demos, GPU-Native Batched PPO/GRU-PPO trainers & scaling benchmarks
-├── tests/             # CTest (13 CPU / 15 CUDA physics & parity) + Pytest (235 tests)
+├── examples/          # Demos, modular GPU-Native RL core (`_rl_core/`: PPOv2, SAC, pure-NumPy ERA-LQG) & benchmarks
+├── tests/             # CTest (13 CPU / 15 CUDA physics & parity) + Pytest (247 tests)
 └── docs/              # Showcase, benchmarks, usage guide, ADRs & progress board
 ```
 
@@ -101,7 +101,7 @@ aero-rl/
 | [`docs/SHOWCASE.md`](docs/SHOWCASE.md) | Visual gallery, cold-start tables & code snippets for all 9 envs, F1/Ahmed STL & Bouzidi |
 | [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) | 2D/3D CPU vs. CUDA MLUPS, DLPack latency, batched scaling, design notes & RL benchmarks |
 | [`docs/USAGE.md`](docs/USAGE.md) | Full build options (`CPU`/`CUDA`/`[rl]`/`[viz3d]`), CLI recipes & self-verification commands |
-| [`docs/DECISIONS.md`](docs/DECISIONS.md) | Concise Architecture Decision Records (`ADR-001` – `ADR-031`) |
+| [`docs/DECISIONS.md`](docs/DECISIONS.md) | Concise Architecture Decision Records (`ADR-001` – `ADR-032`) |
 | [`docs/PROGRESS.md`](docs/PROGRESS.md) | Internal milestone tracker & session handoff snapshot |
 
 ## Roadmap
@@ -113,6 +113,7 @@ aero-rl/
 - [x] **v0.5** — 6-DoF multi-part wrenches, `ChannelMovingGround`, 3rd-order `RR`, zero-dep STL/VTK wind tunnel (F1 AMR23 & Ahmed Body), 2D/3D sparse Bouzidi 2nd-order curved boundaries
 - [x] **v0.6** — Pure-NumPy 3D $C^1$ Bernstein FFD + `STLShapeOptEnv` (`Cd -7.4%`, `3.0×` smoother drag), wall-mounted surface pressure POMDP & GPU-Native Batched GRU-PPO
 - [x] **v0.7** — Shared-geometry 2D batched Bouzidi (`IBatchedSolver`, `17,064 MLUPS`), pure-NumPy `naca4_curved_links`, high-AoA stalled airfoil DSJA (`AirfoilStallAFCEnv` & `VectorizedAirfoilStallAFCEnv`) & Wall-Surface $C_p$ GRU-PPO reattachment (`Cl +53%`, `L/D 3.03`, `-54%` bubble)
+- [x] **v0.8a** — Zero-copy privileged state (`return_privileged_state`), modular GPU-Native RL core (`TanhNormal`, Asymmetric Critic, GRU Aux Physics Observer $R^2(C_l)=0.84$, exact odd equivariance, VRAM Batched SAC) & pure-NumPy ERA/OKID-LQG baseline across 3 Held-Out benchmarks
 
 ## License & Attribution
 

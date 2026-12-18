@@ -11,6 +11,7 @@ All measurements below were collected on WSL2 (Ubuntu 24.04) with an **Intel Cor
   - [3.2 GPU-Native Batched PPO vs. Single-Env SB3](#32-gpu-native-batched-ppo-vs-single-env-sb3)
   - [3.3 Wall-Mounted Surface Pressure POMDP (GRU-PPO vs. MLP-PPO)](#33-wall-mounted-surface-pressure-pomdp-gru-ppo-vs-mlp-ppo)
   - [3.4 High-AoA Stalled Airfoil Active Reattachment (Bouzidi DSJA, `v0.7.0`)](#34-high-aoa-stalled-airfoil-active-reattachment-bouzidi-dsja-v070)
+  - [3.5 GPU-Native RL Core (`v0.8a`) vs. Pure-NumPy ERA/OKID-LQG (Held-Out Phases)](#35-gpu-native-rl-core-v08a-vs-pure-numpy-eraokid-lqg-held-out-phases)
 
 ---
 
@@ -188,3 +189,47 @@ Driving `VectorizedAirfoilStallAFCEnv(num_envs=16, use_curved_boundary=True)` on
 | **Surface $C_p$ GRU-PPO (`14p Cp, h=1`)** | **`+65.8 ± 10.6`** | **`1.319` (`+41.0%`)** | `0.480` (`+10.9%`) | `2.77 ± 0.21` | **`+73.4` / `1.433` (`+53.2%`) / `3.03`** | **`1,289`** (peak **`1,813`**, `21.2 s`/seed) |
 
 - **Time-Averaged Reattachment Verification (Best Surface $C_p$ GRU-PPO vs. Uncontrolled):** Recirculation area drops by **`-54%`** (`325 → 150` cells) while the leading-edge suction peak recovers from `-Cp = 1.55` (flat stalled plateau `~0.9`) to **`-Cp = 2.75`** using zero wake sensors.
+
+### 3.5 GPU-Native RL Core (`v0.8a`) vs. Pure-NumPy ERA/OKID-LQG (Held-Out Phases)
+
+![v0.8a GPU-Native RL Core vs Pure-NumPy ERA/OKID-LQG Held-Out Benchmark](assets/rl_v08a_benchmark.png)
+
+All numbers below are measured on **strictly unseen Held-Out shedding phases** (`examples/benchmark_rl_v08a.py`, RTX 4070 Ti SUPER CUDA, `B = 16`, 3 seeds mean ± std). Training uses randomized phases; checkpoint selection, 13D CEM optimization, and ERA/OKID-LQG hyperparameter selection use **only** the 4 validation phases (`Re=100`: `(0, 325, 650, 975)`, `Re=800`: `(0, 260, 520, 780)`, `AoA=20°`: `(0, 250, 500, 750)`), while final evaluation is reported exclusively on the 4 midpoint held-out phases. All Asymmetric policies deploy strictly from wall-surface $C_p$ taps (`h=1`, zero wake sensors).
+
+**Benchmark A — `Re = 100` Laminar Cylinder AFC (Held-Out Phases `(162, 487, 812, 1137)`):**
+
+| Method | Held-Out Return | Drag Reduction (%) | Lift RMS Suppression (%) | Control Effort $\|a\|_{\text{rms}}$ | Train Time (s) / Throughput |
+|---|---:|---:|---:|---:|---:|
+| Uncontrolled | `-2.77` | `0.00` | `0.00` | `0.00` | `—` |
+| **Pure-NumPy ERA/OKID-LQG** (Surface `12p`) | `+0.37` | `+2.39` | `+21.67` | `0.23` | `~3 s` (360-step PRBS) |
+| **Pure-NumPy ERA/OKID-LQG** (Wake `66p` → 16 POD) | `+5.01` | `+6.35` | `+0.88` | `0.27` | `~3 s` (360-step PRBS) |
+| 13D Hand-Crafted Symmetry CEM (Val-tuned) | `+11.74` | `+10.10` | `+77.02` | `0.12` | `~55 s` |
+| **Equivariant Tanh-PPO** (Wake `h=2`, 3 seeds) | `+10.62 ± 0.10` | `+9.61 ± 0.19` | `+64.10 ± 0.90` | `0.13 ± 0.01` | **`30.3 ± 0.2 s`** (`1,266 sps`) |
+| **Equivariant Batched SAC** (Wake `h=2`, 3 seeds) | **`+12.15 ± 0.01`** | **`+10.26 ± 0.03`** | **`+79.75 ± 1.40`** | **`0.07 ± 0.01`** | `121.5 ± 0.2 s` (`263 sps`) |
+
+**Benchmark B — `Re = 800` Turbulent LES Wall-Surface $C_p$ POMDP (`12p, h=1`, Held-Out Phases `(130, 390, 650, 910)`):**
+
+Uncontrolled baseline: `Ret = -24.23`, $C_d = 2.190$, $C_{l,\text{rms}} = 1.025$. **Wake Oracle Upper Bound** (`66p p+u+v, h=2`, Equiv. Tanh-PPO, 3 seeds): **`Ret = +15.94 ± 2.26`** (`Cd -23.24 ± 1.52%`, `Cl_rms -33.23 ± 2.19%`, `1,331 sps`).
+
+| Regime & Surface-Only Policy (`12p Cp, h=1`, Zero Wake at Deployment) | Held-Out Return | Drag Reduction (%) | Lift RMS Suppression (%) | Effort $\|a\|_{\text{rms}}$ | Throughput (env steps/s) |
+|---|---:|---:|---:|---:|---:|
+| **Clean ($\sigma=0$)** — Pure-NumPy ERA/OKID-LQG | `-14.71` | `+8.51` | `-13.28` | `0.70` | `—` |
+| **Clean ($\sigma=0$)** — v0.6b Surface GRU-PPO (vanilla) | `-0.30 ± 3.82` | `+9.20 ± 3.06` | `-1.66 ± 10.11` | `0.86 ± 0.01` | `1,302` |
+| **Clean ($\sigma=0$)** — **Asym. Equiv. Tanh GRU-PPO + Aux** | **`+10.00 ± 0.21`** | `+17.28 ± 0.72` | **`+23.96 ± 5.49`** | **`0.60 ± 0.01`** | **`1,261`** (`60.9 s`/seed) |
+| **Clean ($\sigma=0$)** — **Asym. Equiv. Batched SAC** | **`+11.57 ± 2.25`** | **`+19.17 ± 1.72`** | `+14.31 ± 4.65` | `0.76 ± 0.01` | `264` (`145.4 s`/seed) |
+| **Noisy ($\sigma_{C_p}=0.50$)** — Pure-NumPy ERA/OKID-LQG | `-11.62` | `+14.81` | `-11.94` | `0.79` | `—` |
+| **Noisy ($\sigma_{C_p}=0.50$)** — v0.6b Surface GRU-PPO (vanilla) | `-0.43 ± 2.76` | `+10.52 ± 2.37` | `-3.65 ± 2.15` | `0.82 ± 0.05` | `1,302` |
+| **Noisy ($\sigma_{C_p}=0.50$)** — Asym. Equiv. Batched SAC (memoryless) | `+2.74 ± 4.96` | `+15.60 ± 4.22` | `+6.01 ± 2.34` | `0.74 ± 0.02` | `261` (`147.1 s`/seed) |
+| **Noisy ($\sigma_{C_p}=0.50$)** — **Asym. Equiv. Tanh GRU-PPO + Aux** | **`+4.33 ± 1.77`** | **`+15.47 ± 1.12`** | **`+8.63 ± 5.67`** | **`0.61 ± 0.01`** | **`1,237`** (`62.1 s`/seed) |
+
+- **Closing the Oracle Gap & Real-Time Force Observer:** On clean wall $C_p$, Asymmetric Batched SAC reaches **`72.6%`** of the full-wake Oracle (`1.38×` gap vs. `3.2×` in v0.6b) while Asymmetric Equivariant Tanh GRU-PPO + Aux reaches **`+10.00 ± 0.21`** (`±0.21` seed variance, best lift suppression `-24.0%`) and takes **#1 under heavy sensor noise ($\sigma_{C_p}=0.50$)**. Deploying solely from the 12 wall pressure taps on held-out phase `130`, the GRU hidden-state auxiliary observer reconstructs instantaneous aerodynamic forces with **$R^2(C_l) = 0.838$ ($r = 0.920$)** and **$R^2(C_d) = 0.518$ ($r = 0.728$)**.
+
+**Benchmark C — `AoA = 20°` Stalled Airfoil Bouzidi DSJA (`14p Cp, h=1`, Held-Out Phases `(125, 375, 625, 875)`):**
+
+| Method (Surface `14p Cp, h=1` Deployment) | Held-Out Return | Mean $C_l$ ($\Delta C_l$) | Mean $C_d$ (Drag Red.) | Mean $L/D$ ($\Delta L/D$) | Train Time (s) / Throughput |
+|---|---:|---:|---:|---:|---:|
+| Uncontrolled (Deep Stall) | `+12.15` | `0.93` (`—`) | `0.53` (`—`) | `1.74` (`—`) | `—` |
+| **Pure-NumPy ERA/OKID-LQG** (Surface `14p`) | `+23.13` | `0.98` (`+5.6%`) | `0.51` (`+4.1%`) | `1.91` (`+10.0%`) | `~4 s` (360-step PRBS) |
+| Open-Loop Optimal DSJA ($F^+ = 0.65$) | `+63.09` | `1.23` (`+31.8%`) | **`0.41`** (**`+23.3%`**) | `2.99` (`+71.8%`) | `—` |
+| **Asym. Tanh GRU-PPO + Aux** (3 seeds) | **`+67.01 ± 2.69`** | `1.26 ± 0.12` (`+35.4%`) | `0.42 ± 0.03` (`+22.0%`) | `3.01 ± 0.07` (`+73.2%`) | **`56.1 ± 0.6 s`** (`1,369 sps`) |
+| **Asym. Batched SAC** (3 seeds) | **`+86.09 ± 1.73`** | **`1.56 ± 0.02`** (**`+67.3%`**) | `0.52 ± 0.01` (`+3.5%`) | **`3.02 ± 0.02`** (**`+73.4%`**) | `134.1 ± 0.4 s` (`286 sps`) |
