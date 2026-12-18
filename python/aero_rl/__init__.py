@@ -16,6 +16,7 @@ from aero_rl._core import (
     create_batched_solver,
     create_solver,
 )
+from aero_rl.airfoil_stall_afc_env import AirfoilStallAFCEnv
 from aero_rl.curved_boundary import (
     box_channel_curved_links,
     cylinder_curved_links,
@@ -52,6 +53,8 @@ from aero_rl.mesh_3d import (
 from aero_rl.probes import (
     ProbeArray,
     ProbeHistoryBuffer,
+    airfoil_surface_probes,
+    airfoil_wake_probes,
     cylinder_surface_probes,
     cylinder_wake_probes,
 )
@@ -66,15 +69,17 @@ from aero_rl.render_3d import (
 )
 from aero_rl.sphere3d_afc_env import Sphere3DAFCEnv
 from aero_rl.stl_opt_env import STLShapeOptEnv
+from aero_rl.vec_airfoil_stall_afc_env import VectorizedAirfoilStallAFCEnv
 from aero_rl.vec_cylinder_afc_env import VectorizedCylinderAFCEnv
 from aero_rl.wake_env import WakeControlEnv
 from aero_rl.wing3d_env import Wing3DOptEnv
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 __all__ = [
     "AirfoilOptEnv",
     "AirfoilParams",
+    "AirfoilStallAFCEnv",
     "BodyWrenchResult",
     "BoundaryCondition",
     "CollisionModel",
@@ -96,12 +101,15 @@ __all__ = [
     "SplitterParams",
     "TriangleMesh",
     "TunnelPlacement",
+    "VectorizedAirfoilStallAFCEnv",
     "VectorizedCylinderAFCEnv",
     "WakeControlEnv",
     "Wing3DOptEnv",
     "Wing3DParams",
     "WrenchResult",
     "__version__",
+    "airfoil_surface_probes",
+    "airfoil_wake_probes",
     "available_backends",
     "box_channel_curved_links",
     "compute_slice_speed_xz",

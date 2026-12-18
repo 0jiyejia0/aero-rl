@@ -10,6 +10,7 @@ All measurements below were collected on WSL2 (Ubuntu 24.04) with an **Intel Cor
   - [3.1 Multi-Algorithm Multi-Seed AFC (PPO / SAC / TD3 vs. CEM)](#31-multi-algorithm-multi-seed-afc-ppo--sac--td3-vs-cem)
   - [3.2 GPU-Native Batched PPO vs. Single-Env SB3](#32-gpu-native-batched-ppo-vs-single-env-sb3)
   - [3.3 Wall-Mounted Surface Pressure POMDP (GRU-PPO vs. MLP-PPO)](#33-wall-mounted-surface-pressure-pomdp-gru-ppo-vs-mlp-ppo)
+  - [3.4 High-AoA Stalled Airfoil Active Reattachment (Bouzidi DSJA, `v0.7.0`)](#34-high-aoa-stalled-airfoil-active-reattachment-bouzidi-dsja-v070)
 
 ---
 
@@ -171,3 +172,19 @@ Strict single-frame partial observability (`probe_layout="surface"`, 12 wall-mou
 | **`Re=800` LES Clean** — Wake Oracle (`66p p+u+v, h=2`) | `+17.03 ± 0.29` | `+25.88 ± 0.57` | `+19.11 ± 5.91` | `0.882 ± 0.02` | `1,368` |
 | **`Re=800` LES Noisy ($\sigma_{C_p}=0.50$)** — Surface MLP (`h=1`) | `-0.49 ± 3.57` | `+13.56 ± 4.21` | `+1.60 ± 6.09` | `0.854 ± 0.01` | `1,559` |
 | **`Re=800` LES Noisy ($\sigma_{C_p}=0.50$)** — **Surface GRU (`h=1`)** | **`+4.01 ± 0.95`** | **`+16.11 ± 0.88`** | **`+11.79 ± 5.58`** | `0.851 ± 0.03` | **`1,241`** |
+
+### 3.4 High-AoA Stalled Airfoil Active Reattachment (Bouzidi DSJA, `v0.7.0`)
+
+![High-AoA Stalled Airfoil Active Reattachment Summary](assets/airfoil_stall_afc_summary.png)
+
+Driving `VectorizedAirfoilStallAFCEnv(num_envs=16, use_curved_boundary=True)` on `320 × 160` NACA 0015 (`AoA = 20°`, `chord = 48`, `Re_c = 1,500`, `RR + Smagorinsky LES Cs=0.15 + East Sponge + Shared 2nd-Order Bouzidi + Exact Discrete-ZNMF DSJA`, `n_substeps = 60`, `ramp_chunks = 3`, `max_steps = 80`) with pure-PyTorch full-VRAM PPO / full-episode BPTT GRU-PPO (`rollout_steps = 80`, `38,400` env steps = `480` full episodes per seed, 3 seeds, unified 4-phase `(0, 250, 500, 750)` deterministic evaluation, `examples/train_airfoil_stall_afc.py`):
+
+| Policy / Baseline (`B=16`, 3 seeds) | 4-Phase Return | Mean $C_l$ ($\Delta C_l$) | Mean $C_d$ (Drag Red.) | Mean $L/D$ | Best Seed (Ret / $C_l$ / $L/D$) | Throughput (env steps/s) |
+|---|---:|---:|---:|---:|---|---:|
+| **Uncontrolled Deep Stall** | `+12.2` | `0.936` (`—`) | `0.539` (`—`) | `1.73` | `—` | `—` |
+| **Static `+1` / `-1` (Anti-Cheat)** | `+11.9` / `+16.9` | `0.967` / `0.788` | `0.547` / `0.395` | `1.77` / `2.00` | `—` | `—` |
+| **Open-Loop Optimal DSJA ($F^+ = 0.65$)** | `+62.2` | `1.217` (`+30.2%`) | `0.408` (`+24.4%`) | `2.98` | `—` | `—` |
+| **Wake MLP-PPO (`49p p+u+v, h=5`)** | `+60.3 ± 14.0` | `1.141` (`+22.1%`) | `0.415` (`+23.0%`) | `2.73 ± 0.22` | `+80.1` / `1.396` (`+49.3%`) / `3.04` | `301` (`~128 s`/seed) |
+| **Surface $C_p$ GRU-PPO (`14p Cp, h=1`)** | **`+65.8 ± 10.6`** | **`1.319` (`+41.0%`)** | `0.480` (`+10.9%`) | `2.77 ± 0.21` | **`+73.4` / `1.433` (`+53.2%`) / `3.03`** | **`1,289`** (peak **`1,813`**, `21.2 s`/seed) |
+
+- **Time-Averaged Reattachment Verification (Best Surface $C_p$ GRU-PPO vs. Uncontrolled):** Recirculation area drops by **`-54%`** (`325 → 150` cells) while the leading-edge suction peak recovers from `-Cp = 1.55` (flat stalled plateau `~0.9`) to **`-Cp = 2.75`** using zero wake sensors.

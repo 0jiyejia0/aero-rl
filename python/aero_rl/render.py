@@ -124,6 +124,8 @@ def _draw_jet_overlay(
     bot_jet_coords: NDArray[np.integer],
     jet_action: float,
     arrow_scale: float,
+    top_jet_normal: tuple[float, float] | None = None,
+    bot_jet_normal: tuple[float, float] | None = None,
 ) -> None:
     blow_color = "#ff4d6d"
     suck_color = "#00bbf9"
@@ -139,18 +141,36 @@ def _draw_jet_overlay(
         return
 
     length = arrow_scale * (0.35 + 0.65 * mag)
-    tx = float(np.mean(top_jet_coords[:, 1]))
-    ty = float(np.max(top_jet_coords[:, 0])) + 1.0
-    bx = float(np.mean(bot_jet_coords[:, 1]))
-    by = float(np.min(bot_jet_coords[:, 0])) - 1.0
-    # Top blowing (+y) / suction (-y); bottom suction (+y) / blowing (-y).
-    t_y0, t_y1 = (ty, ty + length) if jet_action > 0.0 else (ty + length, ty)
-    b_y0, b_y1 = (by - length, by) if jet_action > 0.0 else (by, by - length)
-    for x_pos, y0, y1, color in ((tx, t_y0, t_y1, top_color), (bx, b_y0, b_y1, bot_color)):
+    if top_jet_normal is None and bot_jet_normal is None:
+        tx = float(np.mean(top_jet_coords[:, 1]))
+        ty = float(np.max(top_jet_coords[:, 0])) + 1.0
+        bx = float(np.mean(bot_jet_coords[:, 1]))
+        by = float(np.min(bot_jet_coords[:, 0])) - 1.0
+        t_y0, t_y1 = (ty, ty + length) if jet_action > 0.0 else (ty + length, ty)
+        b_y0, b_y1 = (by - length, by) if jet_action > 0.0 else (by, by - length)
+        arrows = [
+            ((tx, t_y0), (tx, t_y1), top_color),
+            ((bx, b_y0), (bx, b_y1), bot_color),
+        ]
+    else:
+        n1 = (0.0, 1.0) if top_jet_normal is None else top_jet_normal
+        n2 = (0.0, -1.0) if bot_jet_normal is None else bot_jet_normal
+        arrows = []
+        for coords, normal, is_blowing, color in (
+            (top_jet_coords, n1, jet_action > 0.0, top_color),
+            (bot_jet_coords, n2, jet_action < 0.0, bot_color),
+        ):
+            cx = float(np.mean(coords[:, 1])) + 1.2 * normal[0]
+            cy = float(np.mean(coords[:, 0])) + 1.2 * normal[1]
+            tip = (cx + length * normal[0], cy + length * normal[1])
+            start, end = ((cx, cy), tip) if is_blowing else (tip, (cx, cy))
+            arrows.append((start, end, color))
+
+    for start, end, color in arrows:
         ax.annotate(  # type: ignore[attr-defined]
             "",
-            xy=(x_pos, y1),
-            xytext=(x_pos, y0),
+            xy=end,
+            xytext=start,
             arrowprops={"arrowstyle": "-|>", "color": color, "lw": 2.0, "mutation_scale": 10},
             zorder=6,
         )
@@ -166,12 +186,14 @@ def render_afc_frame(
     probe_coords: NDArray[np.integer] | None = None,
     top_jet_coords: NDArray[np.integer] | None = None,
     bot_jet_coords: NDArray[np.integer] | None = None,
+    top_jet_normal: tuple[float, float] | None = None,
+    bot_jet_normal: tuple[float, float] | None = None,
     jet_action: float = 0.0,
     arrow_scale: float = 12.0,
     dpi: int = 100,
     figsize: tuple[float, float] | None = None,
 ) -> NDArray[np.uint8]:
-    """Render a 2D AFC flow frame with optional probe markers and top/bottom jet indicators."""
+    """Render a 2D AFC flow frame with optional probe markers and paired jet indicators."""
     data, cmap, vmin, vmax_val = _prepare_scalar_field(ux, uy, mask, field, vmax)
     ny, nx = data.shape
     fig_size = (6.4, 6.4 * ny / nx) if figsize is None else figsize
@@ -197,7 +219,15 @@ def render_afc_frame(
             zorder=4,
         )
     if top_jet_coords is not None and bot_jet_coords is not None:
-        _draw_jet_overlay(ax, top_jet_coords, bot_jet_coords, jet_action, arrow_scale)
+        _draw_jet_overlay(
+            ax,
+            top_jet_coords,
+            bot_jet_coords,
+            jet_action,
+            arrow_scale,
+            top_jet_normal=top_jet_normal,
+            bot_jet_normal=bot_jet_normal,
+        )
 
     canvas.draw()
     rgba = np.asarray(canvas.buffer_rgba())

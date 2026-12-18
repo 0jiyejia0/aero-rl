@@ -2,7 +2,7 @@
 
 [← Back to README](../README.md) · [Benchmarks](BENCHMARKS.md) · [Usage & CLI](USAGE.md) · [Architecture Decisions](DECISIONS.md)
 
-Complete visual gallery, cold-start verification tables, and minimal code examples across all 7 Gymnasium environments and CFD wind-tunnel workflows in `aero-rl`.
+Complete visual gallery, cold-start verification tables, and minimal code examples across all 9 Gymnasium environments and CFD wind-tunnel workflows in `aero-rl`.
 
 - [1. 3D STL CAD, 2nd-Order Bouzidi & C1 FFD Auto-Shaping](#1-3d-stl-cad-2nd-order-bouzidi--c1-ffd-auto-shaping)
   - [1.1 3D STL + C1 FFD Automotive Rear Auto-Shaping (`STLShapeOptEnv`)](#11-3d-stl--c1-ffd-automotive-rear-auto-shaping-stlshapeoptenv)
@@ -10,9 +10,10 @@ Complete visual gallery, cold-start verification tables, and minimal code exampl
   - [1.3 Multi-Part Academic Validation — 3D Ahmed Body](#13-multi-part-academic-validation--3d-ahmed-body)
   - [1.4 2D/3D Sparse Bouzidi 2nd-Order Curved Boundaries](#14-2d3d-sparse-bouzidi-2nd-order-curved-boundaries)
 - [2. Closed-Loop Active Flow Control (2D & 3D)](#2-closed-loop-active-flow-control-2d--3d)
-  - [2.1 Wall-Mounted Surface Pressure POMDP + GRU-PPO](#21-wall-mounted-surface-pressure-pomdp--gru-ppo)
-  - [2.2 3D Sphere Hairpin-Vortex Control (`Sphere3DAFCEnv`)](#22-3d-sphere-hairpin-vortex-control-sphere3dafcenv)
-  - [2.3 2D Cylinder Synthetic-Jet Control (`CylinderAFCEnv`)](#23-2d-cylinder-synthetic-jet-control-cylinderafcenv)
+  - [2.1 High-AoA Stalled Airfoil Active Reattachment (`AirfoilStallAFCEnv` & `VectorizedAirfoilStallAFCEnv`)](#21-high-aoa-stalled-airfoil-active-reattachment-airfoilstallafcenv--vectorizedairfoilstallafcenv)
+  - [2.2 Wall-Mounted Surface Pressure POMDP + GRU-PPO (2D Cylinder)](#22-wall-mounted-surface-pressure-pomdp--gru-ppo-2d-cylinder)
+  - [2.3 3D Sphere Hairpin-Vortex Control (`Sphere3DAFCEnv`)](#23-3d-sphere-hairpin-vortex-control-sphere3dafcenv)
+  - [2.4 2D Cylinder Synthetic-Jet Control (`CylinderAFCEnv`)](#24-2d-cylinder-synthetic-jet-control-cylinderafcenv)
 - [3. Classical 2D/3D Shape & Wake Optimization](#3-classical-2d3d-shape--wake-optimization)
   - [3.1 3D Finite-Span Wing Optimization (`Wing3DOptEnv`)](#31-3d-finite-span-wing-optimization-wing3doptenv)
   - [3.2 2D Kármán Vortex Street Suppression (`WakeControlEnv`)](#32-2d-kármán-vortex-street-suppression-wakecontrolenv)
@@ -127,7 +128,42 @@ export_vtp("surface.vtp", placed.mesh, cell_scalars={"Cp": cp})
 
 ## 2. Closed-Loop Active Flow Control (2D & 3D)
 
-### 2.1 Wall-Mounted Surface Pressure POMDP + GRU-PPO
+### 2.1 High-AoA Stalled Airfoil Active Reattachment (`AirfoilStallAFCEnv` & `VectorizedAirfoilStallAFCEnv`)
+
+![High-AoA Stalled Airfoil Active Reattachment Surface Cp GRU-PPO](assets/airfoil_stall_afc.gif)
+
+![High-AoA Stalled Airfoil Active Reattachment Summary](assets/airfoil_stall_afc_summary.png)
+
+Built on `v0.7`'s **shared-geometry 2D batched Bouzidi** (`IBatchedSolver::set_curved_boundary_links_all`, `17,064 MLUPS`) and pure-NumPy **`naca4_curved_links`**, `AirfoilStallAFCEnv` and `VectorizedAirfoilStallAFCEnv` place a deeply stalled **NACA 0015** airfoil at **$\alpha = 20^\circ$, $Re_c = 1,500$** (`320 × 160`, `c = 48`, `CollisionModel.RR + Smagorinsky LES Cs=0.15 + ChannelFreeSlip + East Sponge + 2nd-Order Bouzidi`). An upper-surface **Dual Synthetic Jet Actuator (DSJA)** (`x/c ∈ [0.06, 0.16]` & `[0.20, 0.30]`) balances Slot 2's wall-normal velocity against Slot 1 using the exact per-link Ladd/Bouzidi discrete flux factor $\alpha(q)$ (single-step mass drift `< 1e-6`, 100-step drift `< 6e-6`, preventing acoustic drift and static-thrust cheating).
+
+Unified **4-phase deterministic evaluation** (`phase_steps = 0, 250, 500, 750` spanning one shedding period $T_{\text{shed}} \approx 1,000$, RTX 4070 Ti SUPER CUDA, 3 seeds × 38,400 steps, `B = 16`, `examples/train_airfoil_stall_afc.py`):
+
+| Controller (`320×160`, NACA 0015 $\alpha=20^\circ$, $Re_c=1500$, Bouzidi ON) | 4-Phase Return | $C_l$ ($\Delta C_l$) | $C_d$ (Drag Red.) | $L/D$ ($\Delta L/D$) | Best-Seed $L/D$ / $C_l$ |
+|---|---:|---:|---:|---:|---:|
+| **Uncontrolled Deep Stall** | `+12.2` | `0.936` (`—`) | `0.539` (`—`) | `1.73` (`—`) | `—` |
+| **Static `+1` (Anti-Cheat)** | `+11.9` | `0.967` (`+3.5%`) | `0.547` (`-1.5%`) | `1.77` (`+2.3%`) | `—` |
+| **Static `-1` (Anti-Cheat)** | `+16.9` | `0.788` (`-15.8%`) | `0.395` (`+26.7%`) | `2.00` (`+15.6%`) | `—` |
+| **Open-Loop Optimal Periodic DSJA ($F^+ = 0.65$)** | `+62.2` | `1.217` (`+30.2%`) | **`0.408` (`+24.4%`)** | **`2.98` (`+72.1%`)** | `—` |
+| **GPU-Native Wake MLP-PPO (`49p`, `h=5`, 3 seeds)** | `+60.3 ± 14.0` | `1.141` (`+22.1%`) | `0.415` (`+23.0%`) | `2.73 ± 0.22` | **`3.04` / `1.396` (`+49.3%`, Ret `+80.1`)** |
+| **Wall-Surface $C_p$ POMDP GRU-PPO (`14p Cp`, `h=1`, 3 seeds)** | **`+65.8 ± 10.6`** | **`1.319` (`+41.0%`)** | `0.480` (`+10.9%`) | `2.77 ± 0.21` | **`3.03` / `1.433` (`+53.2%`, Ret `+73.4`)** |
+
+- **Real Wall-Sensor Reattachment:** Using **only 14 wall-mounted $C_p$ taps** (`airfoil_surface_probes`, zero wake probes, `history_len=1`), Surface GRU-PPO beats both Open-Loop optimal $F^+=0.65$ (`+62.2`) and Wake MLP-PPO (`+60.3`) on 3-seed mean return (**`+65.8 ± 10.6`**), cuts the time-averaged recirculation bubble by **`-54%`** (`325 → 150` cells), and restores a **~2× stronger leading-edge suction peak** (`-Cp = 2.75` vs. stalled `1.55` plateau) while reaching up to **`1,813 env steps/s`** (`21.2 s` per 38,400-step seed).
+
+```python
+from aero_rl import VectorizedAirfoilStallAFCEnv
+
+env = VectorizedAirfoilStallAFCEnv(
+    num_envs=16, backend="cuda", use_curved_boundary=True, probe_layout="surface", history_len=1
+)
+obs_gpu, info = env.reset_gpu(seed=0)                        # 1x slot-0 warmup + 0.08 ms VRAM broadcast
+obs_gpu, rew_gpu, term_gpu, trunc_gpu, info = env.step_gpu(action_gpu)
+```
+
+*(See [Benchmarks → Stalled Airfoil Reattachment](BENCHMARKS.md#34-high-aoa-stalled-airfoil-active-reattachment-bouzidi-dsja-v070) for per-seed throughput and wall-clock details.)*
+
+---
+
+### 2.2 Wall-Mounted Surface Pressure POMDP + GRU-PPO (2D Cylinder)
 
 ![Surface-Only Wall Pressure Sensor POMDP GRU-PPO Closed-Loop Suppression](assets/surface_pomdp_afc.gif)
 
@@ -140,7 +176,7 @@ Passing `probe_layout="surface"` to `CylinderAFCEnv` or `VectorizedCylinderAFCEn
 
 ---
 
-### 2.2 3D Sphere Hairpin-Vortex Control (`Sphere3DAFCEnv`)
+### 2.3 3D Sphere Hairpin-Vortex Control (`Sphere3DAFCEnv`)
 
 ![3D Sphere Hairpin-Vortex Closed-Loop Active Flow Control](assets/sphere3d_afc_3d.gif)
 
@@ -154,7 +190,7 @@ Without LES (`smagorinsky_cs = 0` or `0.14`), 3D `Re = 500` diverges at step `38
 
 ---
 
-### 2.3 2D Cylinder Synthetic-Jet Control (`CylinderAFCEnv`)
+### 2.4 2D Cylinder Synthetic-Jet Control (`CylinderAFCEnv`)
 
 ![2D Cylinder Closed-Loop Synthetic-Jet Active Flow Control](assets/cylinder_afc.gif)
 

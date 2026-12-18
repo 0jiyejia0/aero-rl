@@ -4,14 +4,18 @@ import numpy as np
 import pytest
 
 from aero_rl import (
+    AirfoilParams,
     BoundaryCondition,
     ProbeArray,
     ProbeHistoryBuffer,
     SolverConfig,
+    airfoil_surface_probes,
+    airfoil_wake_probes,
     create_solver,
     cylinder_mask,
     cylinder_surface_probes,
     cylinder_wake_probes,
+    naca4_mask,
 )
 
 
@@ -210,3 +214,68 @@ def test_cylinder_surface_probes_wall_adjacency_symmetry_and_validation() -> Non
         cylinder_surface_probes(nx, ny, cx, cy, diameter, mask=mask, standoff_cells=-0.5)
     with pytest.raises(ValueError, match="diameter"):
         cylinder_surface_probes(nx, ny, cx, cy, 0.0, mask=mask)
+
+
+def test_airfoil_surface_and_wake_probes_avoid_solid_sponge_and_jets() -> None:
+    nx, ny, chord = 320, 160, 48.0
+    x_pivot, y_pivot = 96.0, 0.5 * (ny - 1)
+    sponge_width = 32
+    x_max = nx - sponge_width - 2
+    params = AirfoilParams(m=0.0, p=0.4, t=0.15, alpha_deg=20.0)
+    mask = naca4_mask(nx, ny, chord, x_pivot, y_pivot, params)
+
+    from aero_rl._airfoil_afc_utils import build_znmf_airfoil_dsja
+
+    jets, _ = build_znmf_airfoil_dsja(
+        mask, chord, x_pivot, y_pivot, params, (0.06, 0.16), (0.20, 0.30), 0.08
+    )
+    jet_cells = np.vstack((jets.slot1_coords, jets.slot2_coords))
+
+    surf = airfoil_surface_probes(
+        nx, ny, chord, x_pivot, y_pivot, params, mask, exclude_coords=jet_cells, x_max=x_max
+    )
+    assert surf.ndim == 2 and surf.shape[1] == 2
+    assert 12 <= surf.shape[0] <= 16
+    assert surf.dtype == np.intp
+    assert np.all((surf[:, 0] >= 1) & (surf[:, 0] < ny - 1))
+    assert np.all((surf[:, 1] >= 1) & (surf[:, 1] <= x_max))
+    assert np.all(mask[surf[:, 0], surf[:, 1]] == 0)
+
+    # Every default surface tap is wall-adjacent and strictly avoids the 1-ring of jet slots.
+    jet_ring = {
+        (int(y) + dy, int(x) + dx)
+        for y, x in jet_cells
+        for dy in (-1, 0, 1)
+        for dx in (-1, 0, 1)
+    }
+    for py, px in surf:
+        assert np.any(mask[py - 1 : py + 2, px - 1 : px + 2] == 1)
+        assert (int(py), int(px)) not in jet_ring
+
+    wake = airfoil_wake_probes(nx, ny, chord, x_pivot, y_pivot, params, mask, x_max=x_max)
+    assert wake.ndim == 2 and wake.shape[1] == 2
+    assert 40 <= wake.shape[0] <= 60
+    assert np.all((wake[:, 0] >= 1) & (wake[:, 0] < ny - 1))
+    assert np.all((wake[:, 1] >= 1) & (wake[:, 1] <= x_max))
+    assert np.all(mask[wake[:, 0], wake[:, 1]] == 0)
+
+    # Negative AoA mirrors wake y_offsets to cover the lower suction side cleanly.
+    neg_params = AirfoilParams(m=0.0, p=0.4, t=0.15, alpha_deg=-20.0)
+    neg_mask = naca4_mask(nx, ny, chord, x_pivot, y_pivot, neg_params)
+    neg_wake = airfoil_wake_probes(
+        nx, ny, chord, x_pivot, y_pivot, neg_params, neg_mask, x_max=x_max
+    )
+    assert np.all(neg_mask[neg_wake[:, 0], neg_wake[:, 1]] == 0)
+    assert float(np.mean(neg_wake[:, 0])) < y_pivot < float(np.mean(wake[:, 0]))
+
+    # Validation checks.
+    with pytest.raises(ValueError, match="non-empty"):
+        airfoil_surface_probes(
+            nx, ny, chord, x_pivot, y_pivot, params, mask, upper_x_fracs=(), lower_x_fracs=()
+        )
+    with pytest.raises(ValueError, match="strictly in"):
+        airfoil_surface_probes(
+            nx, ny, chord, x_pivot, y_pivot, params, mask, upper_x_fracs=(0.0, 0.5)
+        )
+    with pytest.raises(ValueError, match="non-empty"):
+        airfoil_wake_probes(nx, ny, chord, x_pivot, y_pivot, params, mask, x_offsets=())

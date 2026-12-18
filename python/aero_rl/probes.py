@@ -364,3 +364,9 @@ class ProbeHistoryBuffer:
         if not self._initialized:
             raise RuntimeError("ProbeHistoryBuffer must be reset() before calling current().")
         return self._buf.reshape(-1).copy()
+
+
+from aero_rl._airfoil_probes import (  # noqa: E402, F401
+    airfoil_surface_probes,
+    airfoil_wake_probes,
+)

@@ -75,7 +75,25 @@ python examples/demo_optimize_airfoil.py --objective lift_to_drag --out-dir outp
 
 ## 3. Deep RL Training & Benchmarking Scripts
 
-### GPU-Native Batched GRU-PPO & Surface Pressure POMDP (Pure PyTorch, Zero SB3)
+### High-AoA Stalled Airfoil Bouzidi DSJA Reattachment (Pure PyTorch, Zero SB3)
+
+```bash
+# Batched open-loop F+ & static anti-cheat baseline scan (NACA 0015 AoA=20 deg, Re=1500)
+python examples/train_airfoil_stall_afc.py --open-loop-scan --backend auto
+
+# Wall-surface 14-tap Cp POMDP GRU-PPO (zero wake probes, 2nd-order Bouzidi ON)
+python examples/train_airfoil_stall_afc.py \
+  --policy gru --probe-layout surface --num-envs 16 --total-timesteps 38400 --backend auto
+
+# Wake-probe MLP-PPO (49 shear-layer/wake probes, history_len=5)
+python examples/train_airfoil_stall_afc.py \
+  --policy mlp --probe-layout wake --num-envs 16 --total-timesteps 38400 --backend auto
+
+# Full 3-seed 4-way benchmark + aerospace summary PNG & comparison GIF
+python examples/train_airfoil_stall_afc.py --benchmark --backend auto
+```
+
+### GPU-Native Batched GRU-PPO & Surface Pressure POMDP (2D Cylinder, Zero SB3)
 
 ```bash
 # Wall-mounted 12-sensor surface Cp POMDP (Re=100 clean)

@@ -521,3 +521,40 @@ def test_train_afc_recurrent_and_benchmark_pomdp_smoke(tmp_path: Path) -> None:
     assert (tmp_path / "pomdp_out" / "pomdp_benchmark_summary.json").exists()
     assert len(summary["re100_clean"]["surface_gru"]) == 1
     assert len(summary["re800_noisy"]["surface_gru"]) == 1
+
+
+def test_train_airfoil_stall_afc_smoke(tmp_path: Path) -> None:
+    pytest.importorskip("torch")
+    _ensure_examples_on_path()
+    import train_airfoil_stall_afc
+
+    png_path = tmp_path / "stall_summary.png"
+    gif_path = tmp_path / "stall_afc.gif"
+    summary = train_airfoil_stall_afc.run_full_benchmark(
+        backend="cpu",
+        seeds=(0,),
+        num_envs=2,
+        rollout_steps=4,
+        total_timesteps=8,
+        eval_every_updates=1,
+        eval_phases=(0,),
+        grid=(120, 64, 28.0),
+        sponge=(10, 0.4),
+        warmup_steps=20,
+        n_substeps=10,
+        ramp_chunks=2,
+        max_steps=4,
+        max_phase_steps=0,
+        f_plus_grid=(0.65,),
+        out_dir=tmp_path / "stall_out",
+        png_path=png_path,
+        gif_path=gif_path,
+        verbose=0,
+    )
+    assert summary["use_curved_boundary"] is True
+    assert len(summary["wake_mlp"]) == 1 and len(summary["surface_gru"]) == 1
+    assert summary["surface_gru"][0]["probe_layout"] == "surface"
+    assert summary["surface_gru"][0]["probe_fields"] == ["pressure"]
+    assert png_path.exists() and png_path.stat().st_size > 0
+    assert gif_path.exists() and gif_path.stat().st_size > 0
+    assert (tmp_path / "stall_out" / "stall_benchmark_summary.json").exists()
