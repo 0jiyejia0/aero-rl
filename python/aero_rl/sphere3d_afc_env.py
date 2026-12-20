@@ -15,6 +15,7 @@ from aero_rl._core import (
     SolverConfig,
     create_solver,
 )
+from aero_rl.curved_boundary import sphere_curved_links
 from aero_rl.geometry_3d import sphere_mask
 from aero_rl.probes import ProbeHistoryBuffer
 from aero_rl.probes_3d import ProbeArray3D, ProbeField3D, sphere_wake_probes
@@ -118,6 +119,7 @@ class Sphere3DAFCEnv(gym.Env[Any, NDArray[np.float32]]):
         w_transverse: float = 1.0,
         w_act: float = 0.02,
         render_mode: Literal["rgb_array"] | None = None,
+        use_curved_boundary: bool = False,
     ) -> None:
         super().__init__()
         _validate_sphere_afc_args(
@@ -150,6 +152,7 @@ class Sphere3DAFCEnv(gym.Env[Any, NDArray[np.float32]]):
         self._use_snapshot = bool(use_snapshot)
         self._w_transverse, self._w_act = float(w_transverse), float(w_act)
         self.render_mode = render_mode
+        self._use_curved_boundary = bool(use_curved_boundary)
 
         # Exact centered (cy, cz) guarantees bit-exact y/z mirror symmetry for 4-nozzle 3D ZNMF.
         self._cx = 0.22 * self._nx
@@ -162,6 +165,13 @@ class Sphere3DAFCEnv(gym.Env[Any, NDArray[np.float32]]):
 
         self._mask = sphere_mask(
             self._nx, self._ny, self._nz, self._cx, self._cy, self._cz, 0.5 * self._diameter
+        )
+        self._curved_links = (
+            sphere_curved_links(
+                self._mask, self._cx, self._cy, self._cz, 0.5 * self._diameter
+            )
+            if self._use_curved_boundary
+            else None
         )
         v_jet_max = float(max_jet_speed_ratio) * self._u_inlet
         self._jets = build_znmf_sphere_jets(
@@ -267,6 +277,8 @@ class Sphere3DAFCEnv(gym.Env[Any, NDArray[np.float32]]):
     def _cold_warmup(self) -> tuple[float, float, float, float, float, bool]:
         self._solver.reset()
         self._solver.set_obstacle_mask(self._mask)
+        if self._curved_links is not None and self._curved_links[0].shape[0] > 0:
+            self._solver.set_curved_boundary_links(*self._curved_links)
         if self._warmup_steps >= 20:
             # Settle startup transient briefly before firing asymmetric 3D jet pulse.
             settle_steps = min(300, max(1, self._warmup_steps // 4))

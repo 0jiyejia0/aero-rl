@@ -30,7 +30,7 @@ struct CollideParams3D {
 
 // Pure C++-callable launchers defined in kernels.cu, fused_step.cu, boundaries.cu, reductions.cu.
 void launch_init_equilibrium_3d(const CudaBuffers3D& buf, Scalar rho0, Scalar u_inlet);
-void launch_apply_mask_3d(const CudaBuffers3D& buf, Scalar rho0);
+void launch_apply_mask_3d(const CudaBuffers3D& buf, BoundaryCondition boundary, Scalar rho0);
 
 // Prologue in-place collision on d_f_curr (transitions pre-collision -> post-collision).
 void launch_prologue_collide_3d(

@@ -55,18 +55,8 @@ void CpuSolver::set_obstacle_mask(const std::uint8_t* mask, std::size_t size) {
     clear_wall_velocities();
     clear_curved_boundaries();
 
-    present_body_ids_.fill(false);
-    for (std::size_t idx = 0; idx < grid_.num_cells; ++idx) {
-        const std::uint8_t new_label = mask[idx];
-        const std::uint8_t old_label = grid_.mask[idx];
-        grid_.mask[idx] = new_label;
-        if (new_label != 0) {
-            present_body_ids_[new_label] = true;
-        }
-        if (new_label != 0 || old_label != 0) {
-            set_cell_equilibrium(grid_, idx, config_.rho0, Scalar{0}, Scalar{0});
-        }
-    }
+    apply_obstacle_mask_refill_2d(grid_.slice(), mask, config_.boundary, config_.rho0);
+    detail::collect_active_body_ids(grid_.mask.data(), grid_.num_cells, present_body_ids_);
     grid_.update_row_solid_flags();
 }
 

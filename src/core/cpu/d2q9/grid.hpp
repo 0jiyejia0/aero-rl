@@ -1,6 +1,8 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <utility>
@@ -212,6 +214,82 @@ inline void set_cell_equilibrium(
     Scalar ux_val,
     Scalar uy_val) noexcept {
     set_cell_equilibrium(grid.slice(), cell_idx, rho_val, ux_val, uy_val);
+}
+
+// Race-free two-pass hot-start obstacle mask update with 8-neighbor persistent-fluid refill:
+// Pass 1 reads old mask (grid.mask) and new_mask without mutating old mask or persistent fluid
+// cells, extrapolating newly exposed fluid cells (old != 0 && new == 0) from persistent fluid
+// neighbors (old == 0 && new == 0). Pass 2 commits new_mask over grid.mask.
+inline void apply_obstacle_mask_refill_2d(
+    CpuGridSlice grid,
+    const std::uint8_t* new_mask,
+    BoundaryCondition boundary,
+    Scalar rho0) noexcept {
+    constexpr Scalar kMinRho = Scalar{0.1f};
+    constexpr Scalar kMaxSpeedSq = Scalar{0.35f} * Scalar{0.35f};
+    constexpr Scalar kSpeedCap = Scalar{0.3499f};
+    const bool periodic = (boundary == BoundaryCondition::Periodic);
+    const auto nx_s = static_cast<std::ptrdiff_t>(grid.nx);
+    const auto ny_s = static_cast<std::ptrdiff_t>(grid.ny);
+
+    for (std::size_t idx = 0; idx < grid.num_cells; ++idx) {
+        const std::uint8_t new_label = new_mask[idx];
+        const std::uint8_t old_label = grid.mask[idx];
+        if (new_label != 0) {
+            set_cell_equilibrium(grid, idx, rho0, Scalar{0}, Scalar{0});
+            continue;
+        }
+        if (old_label == 0) {
+            continue;
+        }
+        const auto x = static_cast<std::ptrdiff_t>(idx % grid.nx);
+        const auto y = static_cast<std::ptrdiff_t>(idx / grid.nx);
+        Scalar sum_rho = Scalar{0};
+        Scalar sum_ux = Scalar{0};
+        Scalar sum_uy = Scalar{0};
+        int count = 0;
+        for (int i = 1; i < kQ; ++i) {
+            std::ptrdiff_t nbx = x + kCx[i];
+            std::ptrdiff_t nby = y + kCy[i];
+            if (periodic) {
+                if (nbx < 0) nbx = nx_s - 1;
+                else if (nbx >= nx_s) nbx = 0;
+                if (nby < 0) nby = ny_s - 1;
+                else if (nby >= ny_s) nby = 0;
+            } else if (nbx < 0 || nbx >= nx_s || nby < 0 || nby >= ny_s) {
+                continue;
+            }
+            const auto nb = static_cast<std::size_t>(nby * nx_s + nbx);
+            if (grid.mask[nb] != 0 || new_mask[nb] != 0) {
+                continue;
+            }
+            const Scalar r = grid.rho[nb];
+            const Scalar vx = grid.ux[nb];
+            const Scalar vy = grid.uy[nb];
+            if (std::isfinite(r) && std::isfinite(vx) && std::isfinite(vy) && r > kMinRho) {
+                sum_rho += r;
+                sum_ux += vx;
+                sum_uy += vy;
+                ++count;
+            }
+        }
+        if (count > 0) {
+            const Scalar inv_cnt = Scalar{1} / static_cast<Scalar>(count);
+            const Scalar rho_avg = sum_rho * inv_cnt;
+            Scalar ux_avg = sum_ux * inv_cnt;
+            Scalar uy_avg = sum_uy * inv_cnt;
+            const Scalar u_sq = ux_avg * ux_avg + uy_avg * uy_avg;
+            if (u_sq >= kMaxSpeedSq) {
+                const Scalar scale = kSpeedCap / std::sqrt(u_sq);
+                ux_avg *= scale;
+                uy_avg *= scale;
+            }
+            set_cell_equilibrium(grid, idx, rho_avg, ux_avg, uy_avg);
+        } else {
+            set_cell_equilibrium(grid, idx, rho0, Scalar{0}, Scalar{0});
+        }
+    }
+    std::copy(new_mask, new_mask + grid.num_cells, grid.mask);
 }
 
 } // namespace aero_rl::cpu

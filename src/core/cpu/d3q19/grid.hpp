@@ -1,6 +1,8 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <utility>
@@ -200,6 +202,93 @@ inline void set_cell_equilibrium(
     grid.ux[cell_idx] = ux_val;
     grid.uy[cell_idx] = uy_val;
     grid.uz[cell_idx] = uz_val;
+}
+
+// Race-free two-pass hot-start 3D obstacle mask update with 18-neighbor persistent-fluid refill.
+inline void apply_obstacle_mask_refill_3d(
+    CpuGrid3D& grid,
+    const std::uint8_t* new_mask,
+    BoundaryCondition boundary,
+    Scalar rho0) noexcept {
+    constexpr Scalar kMinRho = Scalar{0.1f};
+    constexpr Scalar kMaxSpeedSq = Scalar{0.35f} * Scalar{0.35f};
+    constexpr Scalar kSpeedCap = Scalar{0.3499f};
+    const bool periodic = (boundary == BoundaryCondition::Periodic);
+    const std::size_t plane = grid.nx * grid.ny;
+    const auto nx_s = static_cast<std::ptrdiff_t>(grid.nx);
+    const auto ny_s = static_cast<std::ptrdiff_t>(grid.ny);
+    const auto nz_s = static_cast<std::ptrdiff_t>(grid.nz);
+
+    for (std::size_t idx = 0; idx < grid.num_cells; ++idx) {
+        const std::uint8_t new_label = new_mask[idx];
+        const std::uint8_t old_label = grid.mask[idx];
+        if (new_label != 0) {
+            set_cell_equilibrium(grid, idx, rho0, Scalar{0}, Scalar{0}, Scalar{0});
+            continue;
+        }
+        if (old_label == 0) {
+            continue;
+        }
+        const auto z = static_cast<std::ptrdiff_t>(idx / plane);
+        const std::size_t rem = idx - static_cast<std::size_t>(z) * plane;
+        const auto y = static_cast<std::ptrdiff_t>(rem / grid.nx);
+        const auto x = static_cast<std::ptrdiff_t>(rem - static_cast<std::size_t>(y) * grid.nx);
+        Scalar sum_rho = Scalar{0};
+        Scalar sum_ux = Scalar{0};
+        Scalar sum_uy = Scalar{0};
+        Scalar sum_uz = Scalar{0};
+        int count = 0;
+        for (int i = 1; i < kQ; ++i) {
+            std::ptrdiff_t nbx = x + kCx[i];
+            std::ptrdiff_t nby = y + kCy[i];
+            std::ptrdiff_t nbz = z + kCz[i];
+            if (periodic) {
+                if (nbx < 0) nbx = nx_s - 1;
+                else if (nbx >= nx_s) nbx = 0;
+                if (nby < 0) nby = ny_s - 1;
+                else if (nby >= ny_s) nby = 0;
+                if (nbz < 0) nbz = nz_s - 1;
+                else if (nbz >= nz_s) nbz = 0;
+            } else if (nbx < 0 || nbx >= nx_s || nby < 0 || nby >= ny_s ||
+                       nbz < 0 || nbz >= nz_s) {
+                continue;
+            }
+            const auto nb = static_cast<std::size_t>((nbz * ny_s + nby) * nx_s + nbx);
+            if (grid.mask[nb] != 0 || new_mask[nb] != 0) {
+                continue;
+            }
+            const Scalar r = grid.rho[nb];
+            const Scalar vx = grid.ux[nb];
+            const Scalar vy = grid.uy[nb];
+            const Scalar vz = grid.uz[nb];
+            if (std::isfinite(r) && std::isfinite(vx) && std::isfinite(vy) &&
+                std::isfinite(vz) && r > kMinRho) {
+                sum_rho += r;
+                sum_ux += vx;
+                sum_uy += vy;
+                sum_uz += vz;
+                ++count;
+            }
+        }
+        if (count > 0) {
+            const Scalar inv_cnt = Scalar{1} / static_cast<Scalar>(count);
+            const Scalar rho_avg = sum_rho * inv_cnt;
+            Scalar ux_avg = sum_ux * inv_cnt;
+            Scalar uy_avg = sum_uy * inv_cnt;
+            Scalar uz_avg = sum_uz * inv_cnt;
+            const Scalar u_sq = ux_avg * ux_avg + uy_avg * uy_avg + uz_avg * uz_avg;
+            if (u_sq >= kMaxSpeedSq) {
+                const Scalar scale = kSpeedCap / std::sqrt(u_sq);
+                ux_avg *= scale;
+                uy_avg *= scale;
+                uz_avg *= scale;
+            }
+            set_cell_equilibrium(grid, idx, rho_avg, ux_avg, uy_avg, uz_avg);
+        } else {
+            set_cell_equilibrium(grid, idx, rho0, Scalar{0}, Scalar{0}, Scalar{0});
+        }
+    }
+    std::copy(new_mask, new_mask + grid.num_cells, grid.mask.begin());
 }
 
 } // namespace aero_rl::cpu::d3q19

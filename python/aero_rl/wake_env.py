@@ -8,6 +8,7 @@ from gymnasium import spaces
 from numpy.typing import NDArray
 
 from aero_rl._core import BoundaryCondition, CollisionModel, SolverConfig, create_solver
+from aero_rl.curved_boundary import _CX2, _CY2, cylinder_curved_links
 from aero_rl.geometry import (
     MAX_SPLITTER_ANGLE_DEG,
     MAX_SPLITTER_GAP,
@@ -15,6 +16,7 @@ from aero_rl.geometry import (
     MIN_SPLITTER_GAP,
     MIN_SPLITTER_LENGTH,
     SplitterParams,
+    cylinder_mask,
     cylinder_splitter_mask,
 )
 from aero_rl.render import RenderField, render_flow_frame
@@ -72,6 +74,7 @@ class WakeControlEnv(gym.Env[dict[str, NDArray[np.float32]], NDArray[np.float32]
         randomize_init: bool = True,
         render_mode: Literal["rgb_array"] | None = None,
         render_field: RenderField = "vorticity",
+        use_curved_boundary: bool = False,
     ) -> None:
         super().__init__()
         _validate_wake_args(
@@ -101,10 +104,16 @@ class WakeControlEnv(gym.Env[dict[str, NDArray[np.float32]], NDArray[np.float32]
         self._randomize_init = randomize_init
         self.render_mode = render_mode
         self._render_field = render_field
+        self._use_curved_boundary = bool(use_curved_boundary)
 
         # Slight +0.5 vertical offset breaks exact symmetry to trigger clean Karman shedding.
         self._cx = 0.20 * nx
         self._cy = 0.5 * (ny - 1) + 0.5
+        self._cyl_only_mask = (
+            cylinder_mask(self._nx, self._ny, self._cx, self._cy, 0.5 * self._diameter)
+            if self._use_curved_boundary
+            else None
+        )
         nu = (self._u_inlet * self._diameter) / float(reynolds)
         cfg = SolverConfig(
             nx=nx,
@@ -162,6 +171,20 @@ class WakeControlEnv(gym.Env[dict[str, NDArray[np.float32]], NDArray[np.float32]
             self._nx, self._ny, self._cx, self._cy, self._diameter, params=self._params
         )
         self._solver.set_obstacle_mask(self._mask)
+        if self._use_curved_boundary and self._cyl_only_mask is not None:
+            # Apply analytic Bouzidi q strictly to fluid links hitting the main cylinder;
+            # downstream straight splitter-plate links retain exact half-way bounce-back (0.5).
+            coords, dirs, qs = cylinder_curved_links(
+                self._mask, self._cx, self._cy, 0.5 * self._diameter
+            )
+            if coords.shape[0] > 0:
+                nb_y = coords[:, 0] + _CY2[dirs]
+                nb_x = coords[:, 1] + _CX2[dirs]
+                on_cyl = self._cyl_only_mask[nb_y, nb_x] != 0
+                if np.any(on_cyl):
+                    self._solver.set_curved_boundary_links(
+                        coords[on_cyl], dirs[on_cyl], qs[on_cyl]
+                    )
         if reset_solver:
             self._solver.reset()
 

@@ -72,7 +72,7 @@ void CudaSolver3D::set_obstacle_mask(const std::uint8_t* mask, std::size_t size)
     AERO_CUDA_CHECK(cudaMemcpyAsync(
         buffers_.d_mask_staging, mask, size * sizeof(std::uint8_t),
         cudaMemcpyHostToDevice, buffers_.stream));
-    launch_apply_mask_3d(buffers_, config_.rho0);
+    launch_apply_mask_3d(buffers_, config_.boundary, config_.rho0);
     AERO_CUDA_CHECK(cudaGetLastError());
     AERO_CUDA_CHECK(cudaStreamSynchronize(buffers_.stream));
     host_fields_dirty_ = true;

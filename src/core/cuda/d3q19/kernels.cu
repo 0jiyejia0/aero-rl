@@ -36,18 +36,93 @@ __global__ void apply_mask_3d_kernel(
     Scalar* __restrict__ ux,
     Scalar* __restrict__ uy,
     Scalar* __restrict__ uz,
-    std::uint8_t* __restrict__ mask,
-    const std::uint8_t* __restrict__ mask_staging,
+    const std::uint8_t* __restrict__ old_mask,
+    const std::uint8_t* __restrict__ new_mask,
+    int nx,
+    int ny,
+    int nz,
     std::size_t n,
+    bool periodic,
     Scalar rho0) {
+    constexpr Scalar kMinRho = 0.1f;
+    constexpr Scalar kMaxSpeedSq = 0.35f * 0.35f;
+    constexpr Scalar kSpeedCap = 0.3499f;
+
     const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= n) {
         return;
     }
-    const std::uint8_t new_label = mask_staging[idx];
-    const std::uint8_t old_label = mask[idx];
-    mask[idx] = new_label;
-    if (new_label != 0 || old_label != 0) {
+    const std::uint8_t new_label = new_mask[idx];
+    const std::uint8_t old_label = old_mask[idx];
+    if (new_label != 0) {
+        write_equilibrium_3d(f_curr, rho, ux, uy, uz, n, idx, rho0, 0.0f, 0.0f, 0.0f);
+        return;
+    }
+    if (old_label == 0) {
+        return;
+    }
+
+    const std::size_t plane = static_cast<std::size_t>(nx) * static_cast<std::size_t>(ny);
+    const int z = static_cast<int>(idx / plane);
+    const std::size_t rem = idx - static_cast<std::size_t>(z) * plane;
+    const int y = static_cast<int>(rem / static_cast<std::size_t>(nx));
+    const int x = static_cast<int>(rem - static_cast<std::size_t>(y) * static_cast<std::size_t>(nx));
+
+    Scalar sum_rho = 0.0f;
+    Scalar sum_ux = 0.0f;
+    Scalar sum_uy = 0.0f;
+    Scalar sum_uz = 0.0f;
+    int count = 0;
+    #pragma unroll
+    for (int i = 1; i < kQ; ++i) {
+        int nbx = x + kCx[i];
+        int nby = y + kCy[i];
+        int nbz = z + kCz[i];
+        if (periodic) {
+            if (nbx < 0) nbx = nx - 1;
+            else if (nbx >= nx) nbx = 0;
+            if (nby < 0) nby = ny - 1;
+            else if (nby >= ny) nby = 0;
+            if (nbz < 0) nbz = nz - 1;
+            else if (nbz >= nz) nbz = 0;
+        } else if (nbx < 0 || nbx >= nx || nby < 0 || nby >= ny || nbz < 0 || nbz >= nz) {
+            continue;
+        }
+        const std::size_t nb =
+            (static_cast<std::size_t>(nbz) * static_cast<std::size_t>(ny) +
+             static_cast<std::size_t>(nby)) *
+                static_cast<std::size_t>(nx) +
+            static_cast<std::size_t>(nbx);
+        if (old_mask[nb] != 0 || new_mask[nb] != 0) {
+            continue;
+        }
+        const Scalar r = rho[nb];
+        const Scalar vx = ux[nb];
+        const Scalar vy = uy[nb];
+        const Scalar vz = uz[nb];
+        if (isfinite(r) && isfinite(vx) && isfinite(vy) && isfinite(vz) && r > kMinRho) {
+            sum_rho += r;
+            sum_ux += vx;
+            sum_uy += vy;
+            sum_uz += vz;
+            ++count;
+        }
+    }
+    if (count > 0) {
+        const Scalar inv_cnt = 1.0f / static_cast<Scalar>(count);
+        const Scalar rho_avg = sum_rho * inv_cnt;
+        Scalar ux_avg = sum_ux * inv_cnt;
+        Scalar uy_avg = sum_uy * inv_cnt;
+        Scalar uz_avg = sum_uz * inv_cnt;
+        const Scalar u_sq = ux_avg * ux_avg + uy_avg * uy_avg + uz_avg * uz_avg;
+        if (u_sq >= kMaxSpeedSq) {
+            const Scalar scale = kSpeedCap / sqrtf(u_sq);
+            ux_avg *= scale;
+            uy_avg *= scale;
+            uz_avg *= scale;
+        }
+        write_equilibrium_3d(f_curr, rho, ux, uy, uz, n, idx, rho_avg, ux_avg, uy_avg, uz_avg);
+    } else {
         write_equilibrium_3d(f_curr, rho, ux, uy, uz, n, idx, rho0, 0.0f, 0.0f, 0.0f);
     }
 }
@@ -125,10 +200,17 @@ void launch_init_equilibrium_3d(const CudaBuffers3D& buf, Scalar rho0, Scalar u_
         buf.d_mask, buf.num_cells, rho0, u_inlet);
 }
 
-void launch_apply_mask_3d(const CudaBuffers3D& buf, Scalar rho0) {
+void launch_apply_mask_3d(const CudaBuffers3D& buf, BoundaryCondition boundary, Scalar rho0) {
+    const bool periodic = (boundary == BoundaryCondition::Periodic);
+    // Pass 1: race-free 18-neighbor persistent-fluid refill reading d_mask & d_mask_staging.
     apply_mask_3d_kernel<<<grid_dim_1d(buf.num_cells, kBlockSize), kBlockSize, 0, buf.stream>>>(
-        buf.d_f_curr, buf.d_rho, buf.d_ux, buf.d_uy, buf.d_uz,
-        buf.d_mask, buf.d_mask_staging, buf.num_cells, rho0);
+        buf.d_f_curr, buf.d_rho, buf.d_ux, buf.d_uy, buf.d_uz, buf.d_mask, buf.d_mask_staging,
+        static_cast<int>(buf.nx), static_cast<int>(buf.ny), static_cast<int>(buf.nz),
+        buf.num_cells, periodic, rho0);
+    // Pass 2: commit new mask into d_mask in-stream after Pass 1 finishes.
+    AERO_CUDA_CHECK(cudaMemcpyAsync(
+        buf.d_mask, buf.d_mask_staging, buf.num_cells * sizeof(std::uint8_t),
+        cudaMemcpyDeviceToDevice, buf.stream));
 }
 
 void launch_prologue_collide_3d(

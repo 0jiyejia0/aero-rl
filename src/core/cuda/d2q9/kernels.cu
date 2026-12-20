@@ -34,19 +34,24 @@ __global__ void apply_mask_kernel(
     Scalar* __restrict__ rho,
     Scalar* __restrict__ ux,
     Scalar* __restrict__ uy,
-    std::uint8_t* __restrict__ mask,
-    const std::uint8_t* __restrict__ mask_staging,
+    const std::uint8_t* __restrict__ old_mask,
+    const std::uint8_t* __restrict__ new_mask,
+    int nx,
+    int ny,
     std::size_t n,
+    bool periodic,
     Scalar rho0) {
     const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= n) {
         return;
     }
-    const std::uint8_t new_label = mask_staging[idx];
-    const std::uint8_t old_label = mask[idx];
-    mask[idx] = new_label;
-    if (new_label != 0 || old_label != 0) {
+    const std::uint8_t new_label = new_mask[idx];
+    const std::uint8_t old_label = old_mask[idx];
+    if (new_label != 0) {
         write_equilibrium(f_curr, rho, ux, uy, n, idx, rho0, 0.0f, 0.0f);
+    } else if (old_label != 0) {
+        refill_exposed_fluid_cell_2d(
+            f_curr, rho, ux, uy, old_mask, new_mask, nx, ny, n, idx, periodic, rho0);
     }
 }
 
@@ -100,10 +105,16 @@ void launch_init_equilibrium(const CudaBuffers& buf, Scalar rho0, Scalar u_inlet
         buf.d_f_curr, buf.d_rho, buf.d_ux, buf.d_uy, buf.d_mask, buf.num_cells, rho0, u_inlet);
 }
 
-void launch_apply_mask(const CudaBuffers& buf, Scalar rho0) {
+void launch_apply_mask(const CudaBuffers& buf, BoundaryCondition boundary, Scalar rho0) {
+    const bool periodic = (boundary == BoundaryCondition::Periodic);
+    // Pass 1: race-free refill using read-only old mask (d_mask) and new mask (d_mask_staging).
     apply_mask_kernel<<<grid_dim_1d(buf.num_cells, kBlockSize), kBlockSize, 0, buf.stream>>>(
-        buf.d_f_curr, buf.d_rho, buf.d_ux, buf.d_uy,
-        buf.d_mask, buf.d_mask_staging, buf.num_cells, rho0);
+        buf.d_f_curr, buf.d_rho, buf.d_ux, buf.d_uy, buf.d_mask, buf.d_mask_staging,
+        static_cast<int>(buf.nx), static_cast<int>(buf.ny), buf.num_cells, periodic, rho0);
+    // Pass 2: commit new mask into d_mask in-stream after Pass 1 finishes.
+    AERO_CUDA_CHECK(cudaMemcpyAsync(
+        buf.d_mask, buf.d_mask_staging, buf.num_cells * sizeof(std::uint8_t),
+        cudaMemcpyDeviceToDevice, buf.stream));
 }
 
 void launch_prologue_collide(

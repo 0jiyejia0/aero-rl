@@ -28,13 +28,15 @@ class IBatchedSolver {
 public:
     virtual ~IBatchedSolver() = default;
 
-    // Reset all B slots to uniform equilibrium (rho0, u_inlet, 0), clearing step counts,
+    // Reset all B slots to uniform equilibrium (rho0, u_inlet[b], 0), clearing step counts,
     // divergence flags, and moving-wall velocities while preserving each slot's obstacle mask,
-    // shared curved boundaries (invalidating per-slot post-collision caches), and saved snapshot.
+    // per-slot flow parameters (nu[b], u_inlet[b]), shared curved boundaries (invalidating
+    // per-slot post-collision caches), and saved snapshot.
     virtual void reset_all() = 0;
 
     // Reset only slots where env_mask[b] != 0 (including step_count[b], diverged[b], slot b
-    // moving-wall velocities, and slot b curved post-collision cache). Untouched slots keep theirs.
+    // moving-wall velocities, and slot b curved post-collision cache), initializing each reset
+    // slot with its active u_inlet[b] while preserving per-slot flow parameters.
     virtual void reset_masked(const std::uint8_t* env_mask, std::size_t batch_size) = 0;
 
     // Broadcast a single obstacle mask (size == nx * ny * nz) to all B slots.
@@ -85,6 +87,20 @@ public:
     // Clear shared curved boundaries across all slots and revert to half-way bounce-back.
     virtual void clear_curved_boundaries() = 0;
 
+    // Override per-slot kinematic viscosity nu[b] and/or inlet velocity u_inlet[b] (length B).
+    // Passing nullptr for either pointer reverts that parameter to config().nu / config().u_inlet
+    // across all slots; passing both as nullptr restores defaults for all slots.
+    // Strong exception guarantee: throws std::invalid_argument if batch_size != B, any nu[b]
+    // is non-finite or <= 0, or any u_inlet[b] is non-finite or outside [0, 0.5).
+    virtual void set_slot_flow_params(
+        const Scalar* nu_per_env,
+        const Scalar* u_inlet_per_env,
+        std::size_t batch_size) = 0;
+
+    // Read-only copies of active per-slot kinematic viscosity nu[b] and inlet velocity u_inlet[b].
+    [[nodiscard]] virtual std::vector<Scalar> slot_nu() const = 0;
+    [[nodiscard]] virtual std::vector<Scalar> slot_u_inlet() const = 0;
+
     // Lazy-allocated 1x single-slot shared state snapshot (VRAM D2D on CUDA, not B x memory),
     // including shared curved boundary topology and slot src_env's post-collision curved cache.
     // Throws std::out_of_range if src_env >= B, or std::runtime_error if slot src_env is diverged.
@@ -92,7 +108,8 @@ public:
 
     // Restore the shared snapshot in parallel into every slot where env_mask[b] != 0
     // (clearing diverged[b], restoring step_count[b], mask, fluid state, wall velocities, and
-    // curved post-collision cache). Slots with env_mask[b] == 0 remain untouched.
+    // curved post-collision cache while preserving each slot's active nu[b] / u_inlet[b]).
+    // Slots with env_mask[b] == 0 remain untouched.
     // Throws std::runtime_error if no snapshot exists, or if a partial restore has a snapshot
     // curved boundary topology differing from the currently active shared curved topology.
     virtual void restore_snapshot_masked(

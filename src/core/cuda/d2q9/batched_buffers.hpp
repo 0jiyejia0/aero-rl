@@ -13,6 +13,14 @@
 
 namespace aero_rl::cuda {
 
+// Compact per-slot relaxation override (16 bytes/slot -> vectorized 128-bit uniform load in L1).
+struct alignas(16) SlotRelaxParams {
+    Scalar tau0 = Scalar{1};
+    Scalar three_nu = Scalar{0};
+    Scalar wp = Scalar{1};
+    Scalar wm = Scalar{1};
+};
+
 // RAII owner for pre-allocated batched 2D GPU SoA buffers ([B][Q][N] populations, [B][N] fields),
 // 1x single-slot VRAM snapshot, pinned host staging, and a dedicated non-blocking CUDA stream.
 struct BatchedCudaBuffers {
@@ -53,6 +61,12 @@ struct BatchedCudaBuffers {
     std::size_t curved_cell_count = 0;
     std::size_t curved_capacity = 0;
     std::size_t snap_curved_capacity = 0;
+
+    // Lazy-allocated O(B) per-slot flow parameter tables (active flags control nullptr fast path).
+    Scalar* d_slot_u_inlet = nullptr;        // [B]
+    SlotRelaxParams* d_slot_relax = nullptr; // [B]
+    bool slot_u_inlet_active = false;
+    bool slot_relax_active = false;
 
     // Lazy-allocated 1x single-slot shared VRAM snapshot (single env size, NOT B x size).
     Scalar* d_snap_f_curr = nullptr;     // [Q][N]
@@ -203,6 +217,18 @@ struct BatchedCudaBuffers {
         snap_curved_capacity = m_cells;
     }
 
+    void ensure_slot_u_inlet_allocated() {
+        if (d_slot_u_inlet == nullptr) {
+            alloc_device(d_slot_u_inlet, batch_size);
+        }
+    }
+
+    void ensure_slot_relax_allocated() {
+        if (d_slot_relax == nullptr) {
+            alloc_device(d_slot_relax, batch_size);
+        }
+    }
+
     void ensure_snapshot_allocated(bool need_wall_buffers) {
         if (d_snap_f_curr == nullptr) {
             const std::size_t pop_count = static_cast<std::size_t>(kQ) * num_cells;
@@ -282,6 +308,10 @@ struct BatchedCudaBuffers {
         free_device_nothrow(d_snap_mask);
         free_device_nothrow(d_snap_wall_ux);
         free_device_nothrow(d_snap_wall_uy);
+        free_device_nothrow(d_slot_u_inlet);
+        free_device_nothrow(d_slot_relax);
+        slot_u_inlet_active = false;
+        slot_relax_active = false;
 
         free_pinned_nothrow(h_rho);
         free_pinned_nothrow(h_ux);

@@ -48,6 +48,77 @@ __device__ inline void write_equilibrium(
     uy_arr[idx] = uy_val;
 }
 
+// Race-free Pass 1 refill for a newly exposed fluid cell (old_mask != 0 && new_mask == 0):
+// averages persistent fluid 8-neighbors (old_mask == 0 && new_mask == 0) which are read-only
+// during Pass 1, clamps |u_avg| < 0.35, and initializes equilibrium (falling back to rest rho0).
+__device__ inline void refill_exposed_fluid_cell_2d(
+    Scalar* __restrict__ f_curr,
+    Scalar* __restrict__ rho_arr,
+    Scalar* __restrict__ ux_arr,
+    Scalar* __restrict__ uy_arr,
+    const std::uint8_t* __restrict__ old_mask,
+    const std::uint8_t* __restrict__ new_mask,
+    int nx,
+    int ny,
+    std::size_t n,
+    std::size_t idx,
+    bool periodic,
+    Scalar rho0) {
+    constexpr Scalar kMinRho = 0.1f;
+    constexpr Scalar kMaxSpeedSq = 0.35f * 0.35f;
+    constexpr Scalar kSpeedCap = 0.3499f;
+
+    const int x = static_cast<int>(idx % static_cast<std::size_t>(nx));
+    const int y = static_cast<int>(idx / static_cast<std::size_t>(nx));
+    Scalar sum_rho = 0.0f;
+    Scalar sum_ux = 0.0f;
+    Scalar sum_uy = 0.0f;
+    int count = 0;
+    #pragma unroll
+    for (int i = 1; i < kQ; ++i) {
+        int nbx = x + kCx[i];
+        int nby = y + kCy[i];
+        if (periodic) {
+            if (nbx < 0) nbx = nx - 1;
+            else if (nbx >= nx) nbx = 0;
+            if (nby < 0) nby = ny - 1;
+            else if (nby >= ny) nby = 0;
+        } else if (nbx < 0 || nbx >= nx || nby < 0 || nby >= ny) {
+            continue;
+        }
+        const std::size_t nb =
+            static_cast<std::size_t>(nby) * static_cast<std::size_t>(nx) +
+            static_cast<std::size_t>(nbx);
+        if (old_mask[nb] != 0 || new_mask[nb] != 0) {
+            continue;
+        }
+        const Scalar r = rho_arr[nb];
+        const Scalar vx = ux_arr[nb];
+        const Scalar vy = uy_arr[nb];
+        if (isfinite(r) && isfinite(vx) && isfinite(vy) && r > kMinRho) {
+            sum_rho += r;
+            sum_ux += vx;
+            sum_uy += vy;
+            ++count;
+        }
+    }
+    if (count > 0) {
+        const Scalar inv_cnt = 1.0f / static_cast<Scalar>(count);
+        const Scalar rho_avg = sum_rho * inv_cnt;
+        Scalar ux_avg = sum_ux * inv_cnt;
+        Scalar uy_avg = sum_uy * inv_cnt;
+        const Scalar u_sq = ux_avg * ux_avg + uy_avg * uy_avg;
+        if (u_sq >= kMaxSpeedSq) {
+            const Scalar scale = kSpeedCap / sqrtf(u_sq);
+            ux_avg *= scale;
+            uy_avg *= scale;
+        }
+        write_equilibrium(f_curr, rho_arr, ux_arr, uy_arr, n, idx, rho_avg, ux_avg, uy_avg);
+    } else {
+        write_equilibrium(f_curr, rho_arr, ux_arr, uy_arr, n, idx, rho0, 0.0f, 0.0f);
+    }
+}
+
 __device__ inline void apply_pair_deltas(
     Scalar& fi, Scalar& fo, Scalar d_plus, Scalar d_minus) {
     fi = fi - d_plus - d_minus;

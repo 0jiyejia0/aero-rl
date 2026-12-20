@@ -59,6 +59,9 @@ BatchedCpuSolver::BatchedCpuSolver(const SolverConfig& config, std::size_t batch
     env_wall_indices_.resize(batch_size_);
     env_has_wall_.assign(batch_size_, std::uint8_t{0});
     curved_f_star_valid_.assign(batch_size_, std::uint8_t{0});
+    slot_nu_.assign(batch_size_, config_.nu);
+    slot_u_inlet_.assign(batch_size_, config_.u_inlet);
+    slot_collide_params_.assign(batch_size_, collide_params_);
     step_counts_.assign(batch_size_, std::size_t{0});
     diverged_.assign(batch_size_, std::uint8_t{0});
 
@@ -115,8 +118,9 @@ void BatchedCpuSolver::clear_wall_velocities_env(std::size_t b) noexcept {
 void BatchedCpuSolver::reset_env(std::size_t b) noexcept {
     clear_wall_velocities_env(b);
     CpuGridSlice grid = slice_env(b);
+    const Scalar u_init = slot_u_inlet_[b];
     for (std::size_t idx = 0; idx < num_cells_; ++idx) {
-        const Scalar ux_init = (grid.mask[idx] != 0) ? Scalar{0} : config_.u_inlet;
+        const Scalar ux_init = (grid.mask[idx] != 0) ? Scalar{0} : u_init;
         set_cell_equilibrium(grid, idx, config_.rho0, ux_init, Scalar{0});
     }
     step_counts_[b] = 0;
@@ -127,14 +131,7 @@ void BatchedCpuSolver::reset_env(std::size_t b) noexcept {
 void BatchedCpuSolver::apply_mask_env(std::size_t b, const std::uint8_t* mask_src) {
     clear_wall_velocities_env(b);
     CpuGridSlice grid = slice_env(b);
-    for (std::size_t idx = 0; idx < num_cells_; ++idx) {
-        const std::uint8_t new_label = mask_src[idx];
-        const std::uint8_t old_label = grid.mask[idx];
-        grid.mask[idx] = new_label;
-        if (new_label != 0 || old_label != 0) {
-            set_cell_equilibrium(grid, idx, config_.rho0, Scalar{0}, Scalar{0});
-        }
-    }
+    apply_obstacle_mask_refill_2d(grid, mask_src, config_.boundary, config_.rho0);
     compute_row_solid_flags(
         grid.mask, config_.nx, config_.ny, row_near_solid_.data() + b * config_.ny);
 }
@@ -272,6 +269,27 @@ void BatchedCpuSolver::set_curved_boundary_links_all(
     curved_q_ = std::move(packed.q);
     curved_f_star_out_.assign(batch_size_ * curved_q_.size(), Scalar{0});
     std::fill(curved_f_star_valid_.begin(), curved_f_star_valid_.end(), std::uint8_t{0});
+}
+
+void BatchedCpuSolver::set_slot_flow_params(
+    const Scalar* nu_per_env,
+    const Scalar* u_inlet_per_env,
+    std::size_t batch_size) {
+    detail::validate_slot_flow_params(nu_per_env, u_inlet_per_env, batch_size, batch_size_);
+    for (std::size_t b = 0; b < batch_size_; ++b) {
+        const Scalar nu_b = (nu_per_env != nullptr) ? nu_per_env[b] : config_.nu;
+        slot_nu_[b] = nu_b;
+        SolverConfig cfg_b = config_;
+        cfg_b.nu = nu_b;
+        const auto rp_b = detail::compute_relaxation_params(cfg_b);
+        CollideParams cp = collide_params_;
+        cp.tau0 = rp_b.tau0;
+        cp.three_nu = rp_b.three_nu;
+        cp.wp = rp_b.omega_plus;
+        cp.wm = rp_b.omega_minus;
+        slot_collide_params_[b] = cp;
+        slot_u_inlet_[b] = (u_inlet_per_env != nullptr) ? u_inlet_per_env[b] : config_.u_inlet;
+    }
 }
 
 void BatchedCpuSolver::save_snapshot_from_env(std::size_t src_env) {
@@ -418,8 +436,9 @@ void BatchedCpuSolver::step_impl(
         bool slot_div = false;
         run_fused_steps_2d(
             slice_env(single_env), collision_mode_, config_.boundary,
-            env_has_wall_[single_env] != 0, config_.rho0, config_.u_inlet,
-            collide_params_, n_steps, step_counts_[single_env], slot_div, /*use_omp=*/true);
+            env_has_wall_[single_env] != 0, config_.rho0, slot_u_inlet_[single_env],
+            slot_collide_params_[single_env], n_steps, step_counts_[single_env], slot_div,
+            /*use_omp=*/true);
         if (slot_div) {
             diverged_[single_env] = 1;
             any_diverged_ = true;
@@ -444,8 +463,8 @@ void BatchedCpuSolver::step_impl(
         bool slot_div = false;
         run_fused_steps_2d(
             slice_env(b), collision_mode_, config_.boundary,
-            env_has_wall_[b] != 0, config_.rho0, config_.u_inlet,
-            collide_params_, n_steps, step_counts_[b], slot_div, /*use_omp=*/false);
+            env_has_wall_[b] != 0, config_.rho0, slot_u_inlet_[b],
+            slot_collide_params_[b], n_steps, step_counts_[b], slot_div, /*use_omp=*/false);
         if (slot_div) {
             diverged_[b] = 1;
         } else if (has_curved) {
@@ -527,8 +546,8 @@ std::vector<ForceStats> BatchedCpuSolver::step_and_sample_forces(
         bool slot_div = false;
         results[single_env] = run_fused_step_and_sample_2d(
             slice_env(single_env), collision_mode_, config_.boundary,
-            env_has_wall_[single_env] != 0, config_.rho0, config_.u_inlet,
-            collide_params_, total_steps, sample_window, sample_stride,
+            env_has_wall_[single_env] != 0, config_.rho0, slot_u_inlet_[single_env],
+            slot_collide_params_[single_env], total_steps, sample_window, sample_stride,
             step_counts_[single_env], slot_div, /*use_omp=*/true);
         if (slot_div) {
             diverged_[single_env] = 1;
@@ -553,8 +572,8 @@ std::vector<ForceStats> BatchedCpuSolver::step_and_sample_forces(
         bool slot_div = false;
         results[b] = run_fused_step_and_sample_2d(
             slice_env(b), collision_mode_, config_.boundary,
-            env_has_wall_[b] != 0, config_.rho0, config_.u_inlet,
-            collide_params_, total_steps, sample_window, sample_stride,
+            env_has_wall_[b] != 0, config_.rho0, slot_u_inlet_[b],
+            slot_collide_params_[b], total_steps, sample_window, sample_stride,
             step_counts_[b], slot_div, /*use_omp=*/false);
         if (slot_div) {
             diverged_[b] = 1;

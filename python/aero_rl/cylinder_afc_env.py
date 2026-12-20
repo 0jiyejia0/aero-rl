@@ -7,14 +7,22 @@ import numpy as np
 from gymnasium import spaces
 from numpy.typing import NDArray
 
+from aero_rl._afc_dr import (
+    GustType,
+    SingleSlotBatchedAdapter,
+    compute_gust_u_inlet,
+    validate_dr_gust_args,
+)
 from aero_rl._afc_utils import JetProfile, build_znmf_cylinder_jets, merge_force_stats
 from aero_rl._core import (
     BoundaryCondition,
     CollisionModel,
     ForceStats,
     SolverConfig,
+    create_batched_solver,
     create_solver,
 )
+from aero_rl.curved_boundary import cylinder_curved_links
 from aero_rl.geometry import cylinder_mask
 from aero_rl.probes import (
     ProbeArray,
@@ -165,6 +173,12 @@ class CylinderAFCEnv(gym.Env[Any, NDArray[np.float32]]):
         render_field: RenderField = "vorticity",
         probe_layout: ProbeLayout = "wake",
         obs_noise_std: float = 0.0,
+        use_curved_boundary: bool = False,
+        collision: CollisionModel = CollisionModel.TRT,
+        gust_amp: float = 0.0,
+        gust_period_steps: int = 20,
+        gust_type: GustType = "sine",
+        enable_variable_inlet: bool = False,
     ) -> None:
         super().__init__()
         _validate_afc_args(
@@ -180,13 +194,27 @@ class CylinderAFCEnv(gym.Env[Any, NDArray[np.float32]]):
             w_lift=w_lift, w_act=w_act, render_mode=render_mode,
             probe_layout=probe_layout, obs_noise_std=obs_noise_std,
         )
+        validate_dr_gust_args(
+            reynolds_range=None,
+            gust_amp=gust_amp,
+            gust_period_steps=gust_period_steps,
+            gust_type=gust_type,
+            u_inlet=u_inlet,
+        )
         self._nx, self._ny = int(nx), int(ny)
         self._diameter = float(diameter)
         self._u_inlet = float(u_inlet)
+        self._current_u_inlet = float(u_inlet)
         self._rho0 = 1.0
         self._obs_mode: ObsMode = obs_mode
         self._probe_layout: ProbeLayout = probe_layout
         self._obs_noise_std = float(obs_noise_std)
+        self._use_curved_boundary = bool(use_curved_boundary)
+        self._gust_amp = float(gust_amp)
+        self._gust_period_steps = int(gust_period_steps)
+        self._gust_type: GustType = gust_type
+        self._gust_phase = 0.0
+        self._variable_inlet = bool(enable_variable_inlet) or (self._gust_amp > 0.0)
         self._include_prev_action = bool(include_prev_action)
         self._warmup_steps = int(warmup_steps)
         self._baseline_window = int(baseline_window)
@@ -205,6 +233,11 @@ class CylinderAFCEnv(gym.Env[Any, NDArray[np.float32]]):
         self._cx = 0.20 * self._nx
         self._cy = 0.5 * (self._ny - 1)
         self._mask = cylinder_mask(self._nx, self._ny, self._cx, self._cy, 0.5 * self._diameter)
+        self._curved_links = (
+            cylinder_curved_links(self._mask, self._cx, self._cy, 0.5 * self._diameter)
+            if self._use_curved_boundary
+            else None
+        )
         v_jet_max = float(max_jet_speed_ratio) * self._u_inlet
         self._jets = build_znmf_cylinder_jets(
             self._mask, self._cx, self._cy, float(jet_half_angle_deg), v_jet_max, jet_profile
@@ -232,12 +265,16 @@ class CylinderAFCEnv(gym.Env[Any, NDArray[np.float32]]):
         nu = (self._u_inlet * self._diameter) / float(reynolds)
         cfg = SolverConfig(
             nx=self._nx, ny=self._ny, nu=nu, u_inlet=self._u_inlet, rho0=self._rho0,
-            collision=CollisionModel.TRT, trt_magic=0.25,
+            collision=collision, trt_magic=0.25,
             boundary=BoundaryCondition.ChannelFreeSlip,
             smagorinsky_cs=float(smagorinsky_cs),
             sponge_width=int(sponge_width), sponge_strength=float(sponge_strength),
         )
-        self._solver = create_solver(backend, cfg)
+        self._solver: Any = (
+            SingleSlotBatchedAdapter(create_batched_solver(backend, cfg, 1))
+            if self._variable_inlet
+            else create_solver(backend, cfg)
+        )
         self._define_spaces()
 
         self._initialized = False
@@ -270,6 +307,15 @@ class CylinderAFCEnv(gym.Env[Any, NDArray[np.float32]]):
     @property
     def cl_rms_baseline(self) -> float:
         return self._cl_rms_baseline
+
+    def set_inlet_velocity(self, u_inlet: float) -> None:
+        """Dynamically update inlet velocity (requires gust_amp>0 or enable_variable_inlet)."""
+        if not self._variable_inlet:
+            raise RuntimeError(
+                "set_inlet_velocity requires gust_amp > 0 or enable_variable_inlet=True."
+            )
+        self._solver.set_inlet_velocity(float(u_inlet))
+        self._current_u_inlet = float(u_inlet)
 
     def _define_spaces(self) -> None:
         self.action_space = spaces.Box(low=-1.0, high=1.0, shape=(1,), dtype=np.float32)
@@ -315,8 +361,12 @@ class CylinderAFCEnv(gym.Env[Any, NDArray[np.float32]]):
         return round(float(cd), 11), round(float(cl), 11), round(float(cl_rms), 11), False
 
     def _cold_warmup(self) -> tuple[float, float, float, bool]:
+        if self._variable_inlet:
+            self.set_inlet_velocity(self._u_inlet)
         self._solver.reset()
         self._solver.set_obstacle_mask(self._mask)
+        if self._curved_links is not None and self._curved_links[0].shape[0] > 0:
+            self._solver.set_curved_boundary_links(*self._curved_links)
         if self._warmup_steps >= 20:
             pulse_steps = min(200, max(1, self._warmup_steps // 10))
             self._apply_jet_action(_SYMMETRY_BREAK_ACTION)
@@ -382,7 +432,9 @@ class CylinderAFCEnv(gym.Env[Any, NDArray[np.float32]]):
             self._solver.velocity_x_device(),
             self._solver.velocity_y_device(),
         )
-        tensor = torch.stack([torch.from_dlpack(v) for v in views], dim=0)
+        tensor = torch.stack(
+            [torch.from_dlpack(v).squeeze(0) for v in views], dim=0
+        )
         if device_id is not None:
             target = f"cuda:{int(device_id)}"
             if not tensor.is_cuda or tensor.device.index != int(device_id):
@@ -405,6 +457,7 @@ class CylinderAFCEnv(gym.Env[Any, NDArray[np.float32]]):
             "cl_rms_baseline": float(self._cl_rms_baseline),
             "drag_reduction_pct": float(drag_red_pct),
             "jet_action": float(self._prev_action),
+            "u_inlet": float(self._current_u_inlet),
             "diverged": bool(diverged),
             "step_count": int(self._solver.step_count()),
         }
@@ -421,9 +474,13 @@ class CylinderAFCEnv(gym.Env[Any, NDArray[np.float32]]):
 
         self._ep_step = 0
         self._prev_action = 0.0
+        self._current_u_inlet = self._u_inlet
+        self._gust_phase = float(opts.get("gust_phase", 0.0))
         if cold_reset or not self._use_snapshot or not self._solver.has_snapshot():
             cd_m, cl_m, cl_rms, diverged = self._cold_warmup()
         else:
+            if self._variable_inlet:
+                self.set_inlet_velocity(self._u_inlet)
             self._solver.restore_snapshot()
             self._solver.clear_wall_velocities()
             diverged = self._solver.is_diverged()
@@ -447,6 +504,14 @@ class CylinderAFCEnv(gym.Env[Any, NDArray[np.float32]]):
             if self._solver.is_diverged():
                 diverged = True
                 cd_m, cl_m, cl_rms = 0.0, 0.0, 0.0
+        if not diverged and self._gust_amp > 0.0:
+            u_init = float(
+                compute_gust_u_inlet(
+                    self._u_inlet, self._gust_amp, self._gust_period_steps,
+                    self._gust_type, 0.0, self._gust_phase,
+                )
+            )
+            self.set_inlet_velocity(u_init)
 
         self._initialized = True
         obs = self._build_observation(is_reset=True)
@@ -471,6 +536,19 @@ class CylinderAFCEnv(gym.Env[Any, NDArray[np.float32]]):
         for idx in range(self._ramp_chunks):
             chunk_steps = base_steps + (1 if idx < rem_steps else 0)
             alpha = (idx + 1) / self._ramp_chunks
+            if self._gust_amp > 0.0:
+                step_pos = (
+                    self._ep_step + alpha
+                    if (self._gust_type == "sine" or self._gust_period_steps > 12)
+                    else float(self._ep_step)
+                )
+                u_now = float(
+                    compute_gust_u_inlet(
+                        self._u_inlet, self._gust_amp, self._gust_period_steps,
+                        self._gust_type, step_pos, self._gust_phase,
+                    )
+                )
+                self.set_inlet_velocity(u_now)
             act_c = (1.0 - alpha) * prev_action + alpha * target_action
             self._apply_jet_action(act_c)
             last_applied = act_c

@@ -353,13 +353,13 @@ class PrivilegedStateObserver:
     def _pack_forces(
         self,
         cd_mean: NDArray[np.float64],
-        cd_baseline: float,
+        cd_baseline: float | NDArray[np.float64],
         cl_mean: NDArray[np.float64],
         cl_rms: NDArray[np.float64],
         diverged: NDArray[np.bool_],
     ) -> NDArray[np.float32]:
         forces = np.stack(
-            (cd_mean - float(cd_baseline), cl_mean, cl_rms), axis=1
+            (cd_mean - np.asarray(cd_baseline, dtype=np.float64), cl_mean, cl_rms), axis=1
         ).astype(np.float32)
         if np.any(diverged) or not np.all(np.isfinite(forces)):
             np.nan_to_num(forces, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
@@ -373,7 +373,7 @@ class PrivilegedStateObserver:
         prev_action: NDArray[np.float64],
         *,
         cd_mean: NDArray[np.float64],
-        cd_baseline: float,
+        cd_baseline: float | NDArray[np.float64],
         cl_mean: NDArray[np.float64],
         cl_rms: NDArray[np.float64],
         diverged: NDArray[np.bool_],
@@ -394,7 +394,7 @@ class PrivilegedStateObserver:
         prev_action: NDArray[np.float64],
         *,
         cd_mean: NDArray[np.float64],
-        cd_baseline: float,
+        cd_baseline: float | NDArray[np.float64],
         cl_mean: NDArray[np.float64],
         cl_rms: NDArray[np.float64],
         diverged: NDArray[np.bool_],

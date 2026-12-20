@@ -8,6 +8,7 @@ from gymnasium import spaces
 from numpy.typing import NDArray
 
 from aero_rl._core import BoundaryCondition, CollisionModel, SolverConfig, create_solver
+from aero_rl.curved_boundary import wing3d_curved_links
 from aero_rl.geometry_3d import (
     DEFAULT_WING_THICKNESS,
     MAX_TAPER_RATIO,
@@ -82,6 +83,7 @@ class Wing3DOptEnv(gym.Env[dict[str, NDArray[np.float32]], NDArray[np.float32]])
         reset_flow_on_step: bool = False,
         randomize_init: bool = True,
         render_mode: Literal["rgb_array"] | None = None,
+        use_curved_boundary: bool = False,
     ) -> None:
         super().__init__()
         _validate_wing3d_args(
@@ -114,6 +116,7 @@ class Wing3DOptEnv(gym.Env[dict[str, NDArray[np.float32]], NDArray[np.float32]])
         self._reset_flow_on_step = reset_flow_on_step
         self._randomize_init = randomize_init
         self.render_mode = render_mode
+        self._use_curved_boundary = bool(use_curved_boundary)
 
         self._x_pivot = 0.28 * nx
         self._y_pivot = 0.5 * (ny - 1)
@@ -180,6 +183,13 @@ class Wing3DOptEnv(gym.Env[dict[str, NDArray[np.float32]], NDArray[np.float32]])
             self._x_pivot, self._y_pivot, params=self._params, thickness=self._thickness,
         )
         self._solver.set_obstacle_mask(self._mask)
+        if self._use_curved_boundary:
+            coords, dirs, qs = wing3d_curved_links(
+                self._mask, self._mean_chord, self._span,
+                self._x_pivot, self._y_pivot, params=self._params, thickness=self._thickness,
+            )
+            if coords.shape[0] > 0:
+                self._solver.set_curved_boundary_links(coords, dirs, qs)
         if reset_solver:
             self._solver.reset()
 

@@ -16,10 +16,12 @@ void launch_batched_init_equilibrium(
     Scalar u_inlet,
     bool use_active_mask);
 
-void launch_batched_apply_mask_broadcast(const BatchedCudaBuffers& buf, Scalar rho0);
-void launch_batched_apply_masks_all(const BatchedCudaBuffers& buf, Scalar rho0);
+void launch_batched_apply_mask_broadcast(
+    const BatchedCudaBuffers& buf, BoundaryCondition boundary, Scalar rho0);
+void launch_batched_apply_masks_all(
+    const BatchedCudaBuffers& buf, BoundaryCondition boundary, Scalar rho0);
 void launch_batched_apply_mask_single_env(
-    const BatchedCudaBuffers& buf, std::size_t env_id, Scalar rho0);
+    const BatchedCudaBuffers& buf, std::size_t env_id, BoundaryCondition boundary, Scalar rho0);
 
 void launch_batched_restore_snapshot_masked(
     const BatchedCudaBuffers& buf, bool snap_has_wall);

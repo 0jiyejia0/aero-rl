@@ -18,6 +18,7 @@ from aero_rl._curved_mesh import (
 )
 from aero_rl._mesh_core import TriangleMesh
 from aero_rl.geometry import AirfoilParams, _naca4_camber_line, _naca4_half_thickness
+from aero_rl.geometry_3d import DEFAULT_WING_THICKNESS, WING_CAMBER_POS, Wing3DParams
 
 # Exact D2Q9 & D3Q19 discrete velocity tables matching src/core/validation.hpp.
 _CX2 = np.array([0, 1, 0, -1, 0, 1, -1, -1, 1], dtype=np.intp)
@@ -332,6 +333,99 @@ def naca4_curved_links(
     return coords, dirs, np.ascontiguousarray(q_out, dtype=np.float32)
 
 
+def _wing3d_inside(
+    x: NDArray[np.float64],
+    y: NDArray[np.float64],
+    z: NDArray[np.float64],
+    *,
+    mean_chord: float,
+    span: float,
+    x_pivot: float,
+    y_pivot: float,
+    z_center: float,
+    params: Wing3DParams,
+    thickness: float,
+    sweep_deg: float,
+) -> NDArray[np.bool_]:
+    """Exact 3D finite-span NACA4 wing interior predicate matching geometry_3d.wing3d_mask."""
+    half_span = 0.5 * span
+    abs_dz = np.abs(z - z_center)
+    in_span = abs_dz <= half_span
+    s = np.clip(abs_dz / half_span, 0.0, 1.0)
+    c_root = (2.0 * mean_chord) / (1.0 + params.taper_ratio)
+    chord_z = c_root * (1.0 - (1.0 - params.taper_ratio) * s)
+    x_qc_z = x_pivot + abs_dz * float(np.tan(np.deg2rad(sweep_deg)))
+    alpha_z = np.deg2rad(params.alpha_deg + params.twist_deg * s)
+    cos_a = np.cos(alpha_z)
+    sin_a = np.sin(alpha_z)
+    dx = x - x_qc_z
+    dy = y - y_pivot
+    x_bar = (0.25 * chord_z + dx * cos_a - dy * sin_a) / chord_z
+    y_bar = (dx * sin_a + dy * cos_a) / chord_z
+    return in_span & _naca4_inside(x_bar, y_bar, params.m, WING_CAMBER_POS, thickness)
+
+
+def wing3d_curved_links(
+    mask: NDArray[np.uint8],
+    mean_chord: float,
+    span: float,
+    x_pivot: float,
+    y_pivot: float,
+    params: Wing3DParams | None = None,
+    *,
+    z_center: float | None = None,
+    thickness: float = DEFAULT_WING_THICKNESS,
+    sweep_deg: float = 0.0,
+    q_min: float = 1e-3,
+    default_q: float = 0.5,
+    periodic: bool = False,
+) -> tuple[NDArray[np.intp], NDArray[np.uint8], NDArray[np.float32]]:
+    """Compute exact 3D Bouzidi sub-grid wall distances q for a finite-span wing via bisection."""
+    _validate_q_params(q_min, default_q)
+    if mask.ndim != 3:
+        raise ValueError(f"Expected 3D mask (nz, ny, nx), got shape {mask.shape}.")
+    if not (np.isfinite(mean_chord) and mean_chord > 0.0 and np.isfinite(span) and span > 0.0):
+        raise ValueError(f"mean_chord and span must be finite and > 0, got ({mean_chord}, {span}).")
+    zc = 0.5 * (mask.shape[0] - 1) if z_center is None else float(z_center)
+    if not (np.isfinite(x_pivot) and np.isfinite(y_pivot) and np.isfinite(zc)):
+        raise ValueError("Wing pivot coordinates must be finite.")
+    p = Wing3DParams() if params is None else params
+    p.validate()
+
+    coords, dirs = _find_fluid_to_solid_links_3d(mask, periodic=periodic)
+    if coords.shape[0] == 0:
+        return coords, dirs, np.empty(0, dtype=np.float32)
+
+    x0 = coords[:, 2].astype(np.float64)
+    y0 = coords[:, 1].astype(np.float64)
+    z0 = coords[:, 0].astype(np.float64)
+    dx = _CX3[dirs].astype(np.float64)
+    dy = _CY3[dirs].astype(np.float64)
+    dz = _CZ3[dirs].astype(np.float64)
+    kw = dict(
+        mean_chord=float(mean_chord), span=float(span), x_pivot=float(x_pivot),
+        y_pivot=float(y_pivot), z_center=zc, params=p,
+        thickness=float(thickness), sweep_deg=float(sweep_deg),
+    )
+    in0 = _wing3d_inside(x0, y0, z0, **kw)
+    in1 = _wing3d_inside(x0 + dx, y0 + dy, z0 + dz, **kw)
+    bracketed = (~in0) & in1
+
+    q_out = np.full(coords.shape[0], float(default_q), dtype=np.float64)
+    if np.any(bracketed):
+        bx, by, bz = x0[bracketed], y0[bracketed], z0[bracketed]
+        bdx, bdy, bdz = dx[bracketed], dy[bracketed], dz[bracketed]
+        lo = np.zeros(bx.shape, dtype=np.float64)
+        hi = np.ones(bx.shape, dtype=np.float64)
+        for _ in range(40):
+            mid = 0.5 * (lo + hi)
+            in_mid = _wing3d_inside(bx + mid * bdx, by + mid * bdy, bz + mid * bdz, **kw)
+            hi = np.where(in_mid, mid, hi)
+            lo = np.where(in_mid, lo, mid)
+        q_out[bracketed] = np.clip(0.5 * (lo + hi), q_min, 1.0)
+    return coords, dirs, np.ascontiguousarray(q_out, dtype=np.float32)
+
+
 def mesh_curved_links(
     mesh: TriangleMesh,
     mask: NDArray[np.uint8],
@@ -432,4 +526,5 @@ __all__ = [
     "mesh_curved_links",
     "naca4_curved_links",
     "sphere_curved_links",
+    "wing3d_curved_links",
 ]

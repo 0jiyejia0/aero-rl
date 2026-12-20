@@ -23,6 +23,7 @@ from aero_rl.curved_boundary import (
     mesh_curved_links,
     naca4_curved_links,
     sphere_curved_links,
+    wing3d_curved_links,
 )
 from aero_rl.cylinder_afc_env import CylinderAFCEnv
 from aero_rl.env import AirfoilOptEnv
@@ -144,5 +145,6 @@ __all__ = [
     "sphere_wake_probes",
     "voxelize_assembly",
     "voxelize_mesh",
+    "wing3d_curved_links",
     "wing3d_mask",
 ]

@@ -611,3 +611,43 @@ def test_benchmark_rl_v08a_smoke(tmp_path: Path) -> None:
     assert np.isfinite(summary["bench_b_re800"]["clean"]["asym_gru_aux"]["mean_return_mean"])
     assert np.isfinite(summary["bench_b_re800"]["physics_recon"]["r2_cd"])
     assert np.isfinite(summary["bench_c_stall"]["asym_gru_aux"]["mean_return_mean"])
+
+
+def test_benchmark_dr_v08b_smoke(tmp_path: Path) -> None:
+    pytest.importorskip("torch")
+    _ensure_examples_on_path()
+    import benchmark_dr_v08b
+
+    fig_path = tmp_path / "dr_v08b_smoke.png"
+    summary = benchmark_dr_v08b.run_benchmark_dr_v08b(
+        backend="cpu",
+        seeds=(0,),
+        num_envs=2,
+        grid=(64, 32, 8.0),
+        sponge=(6, 0.4),
+        test_reynolds=(80.0, 200.0, 500.0),
+        warmup_steps=16,
+        baseline_window=8,
+        n_substeps=8,
+        ramp_chunks=2,
+        max_steps=4,
+        rollout_steps=4,
+        max_phase_steps=4,
+        reset_phase_steps=2,
+        total_timesteps=8,
+        sac_timesteps=8,
+        val_phases=(0,),
+        test_phases=(2,),
+        out_dir=tmp_path / "dr_out",
+        fig_path=fig_path,
+        smoke=True,
+        verbose=0,
+    )
+    assert fig_path.exists() and fig_path.stat().st_size > 0
+    assert (tmp_path / "dr_out" / "dr_v08b_summary.json").exists()
+    assert np.isfinite(summary["re_sweep"]["methods"]["dr_gru_ppo"]["200"]["mean_return_mean"])
+    assert np.isfinite(summary["gust_eval"]["methods"]["dr_sac"]["mean_return_mean"])
+    assert summary["refill_bench"]["airfoil_2d"]["step0_zero_init_max_drho"] > 0.0
+    assert summary["refill_bench"]["wing_3d"]["step0_zero_init_max_drho"] > 0.0
+    assert np.isfinite(summary["refill_bench"]["airfoil_2d"]["spike_reduction_pct"])
+    assert np.isfinite(summary["refill_bench"]["wing_3d"]["rms_reduction_pct"])

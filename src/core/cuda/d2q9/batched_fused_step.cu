@@ -22,6 +22,7 @@ __global__ void batched_prologue_collide_kernel(
     const std::uint8_t* __restrict__ mask,
     const int* __restrict__ d_diverged,
     const std::uint8_t* __restrict__ d_active,
+    const SlotRelaxParams* __restrict__ d_slot_relax,
     std::size_t b_offset,
     int nx,
     std::size_t n,
@@ -34,6 +35,13 @@ __global__ void batched_prologue_collide_kernel(
     const std::size_t env_off = b * n;
     if (idx >= n || mask[env_off + idx] != 0) {
         return;
+    }
+    if (d_slot_relax != nullptr) {
+        const SlotRelaxParams sr = d_slot_relax[b];
+        params.tau0 = sr.tau0;
+        params.three_nu = sr.three_nu;
+        params.wp = sr.wp;
+        params.wm = sr.wm;
     }
 
     Scalar* f_b = f_curr + b * static_cast<std::size_t>(kQ) * n;
@@ -74,6 +82,8 @@ __global__ void batched_pull_bc_macro_collide_kernel(
     const Scalar* __restrict__ wall_uy,
     int* __restrict__ d_diverged,
     const std::uint8_t* __restrict__ d_active,
+    const Scalar* __restrict__ d_slot_u_inlet,
+    const SlotRelaxParams* __restrict__ d_slot_relax,
     std::size_t b_offset,
     int nx,
     int ny,
@@ -91,6 +101,14 @@ __global__ void batched_pull_bc_macro_collide_kernel(
     if (idx >= n || mask_b[idx] != 0) {
         return;
     }
+    const Scalar eff_u_inlet = (d_slot_u_inlet != nullptr) ? d_slot_u_inlet[b] : u_inlet;
+    if (d_slot_relax != nullptr) {
+        const SlotRelaxParams sr = d_slot_relax[b];
+        params.tau0 = sr.tau0;
+        params.three_nu = sr.three_nu;
+        params.wp = sr.wp;
+        params.wm = sr.wm;
+    }
 
     const std::size_t pop_off = b * static_cast<std::size_t>(kQ) * n;
     const Scalar* f_curr_b = f_curr + pop_off;
@@ -102,7 +120,7 @@ __global__ void batched_pull_bc_macro_collide_kernel(
     const int y = static_cast<int>(idx / static_cast<std::size_t>(nx));
     Scalar f0, f1, f2, f3, f4, f5, f6, f7, f8;
     pull_and_bc_2d<kBC, kMovingWall>(
-        f_curr_b, mask_b, wux_b, wuy_b, rho0, u_inlet, nx, ny, n, x, y, idx,
+        f_curr_b, mask_b, wux_b, wuy_b, rho0, eff_u_inlet, nx, ny, n, x, y, idx,
         f0, f1, f2, f3, f4, f5, f6, f7, f8);
 
     const Scalar rho = f0 + f1 + f2 + f3 + f4 + f5 + f6 + f7 + f8;
@@ -146,6 +164,7 @@ __global__ void batched_epilogue_pull_macro_kernel(
     const Scalar* __restrict__ wall_uy,
     int* __restrict__ d_diverged,
     const std::uint8_t* __restrict__ d_active,
+    const Scalar* __restrict__ d_slot_u_inlet,
     std::size_t b_offset,
     bool copy_inactive,
     int nx,
@@ -190,13 +209,14 @@ __global__ void batched_epilogue_pull_macro_kernel(
         return;
     }
 
+    const Scalar eff_u_inlet = (d_slot_u_inlet != nullptr) ? d_slot_u_inlet[b] : u_inlet;
     const Scalar* wux_b = kMovingWall ? (wall_ux + env_off) : nullptr;
     const Scalar* wuy_b = kMovingWall ? (wall_uy + env_off) : nullptr;
     const int x = static_cast<int>(idx % static_cast<std::size_t>(nx));
     const int y = static_cast<int>(idx / static_cast<std::size_t>(nx));
     Scalar f0, f1, f2, f3, f4, f5, f6, f7, f8;
     pull_and_bc_2d<kBC, kMovingWall>(
-        f_curr_b, mask_b, wux_b, wuy_b, rho0, u_inlet, nx, ny, n, x, y, idx,
+        f_curr_b, mask_b, wux_b, wuy_b, rho0, eff_u_inlet, nx, ny, n, x, y, idx,
         f0, f1, f2, f3, f4, f5, f6, f7, f8);
 
     f_next_b[idx] = f0;
@@ -247,36 +267,38 @@ void dispatch_batched_fused_bc(
     const Scalar* wux = kMovingWall ? buf.d_wall_ux : nullptr;
     const Scalar* wuy = kMovingWall ? buf.d_wall_uy : nullptr;
     const std::uint8_t* active = use_active_mask ? buf.d_active_mask : nullptr;
+    const Scalar* slot_u = buf.slot_u_inlet_active ? buf.d_slot_u_inlet : nullptr;
+    const SlotRelaxParams* slot_r = buf.slot_relax_active ? buf.d_slot_relax : nullptr;
     switch (bc) {
         case BoundaryCondition::ChannelFreeSlip:
             batched_pull_bc_macro_collide_kernel<kMode, BoundaryCondition::ChannelFreeSlip, kMovingWall>
                 <<<grid, kBlockSize, 0, buf.stream>>>(
-                    f_curr, f_next, buf.d_mask, wux, wuy,
-                    buf.d_diverged, active, b_offset, nx, ny, rho0, u_inlet, params);
+                    f_curr, f_next, buf.d_mask, wux, wuy, buf.d_diverged, active,
+                    slot_u, slot_r, b_offset, nx, ny, rho0, u_inlet, params);
             break;
         case BoundaryCondition::ChannelNoSlip:
             batched_pull_bc_macro_collide_kernel<kMode, BoundaryCondition::ChannelNoSlip, kMovingWall>
                 <<<grid, kBlockSize, 0, buf.stream>>>(
-                    f_curr, f_next, buf.d_mask, wux, wuy,
-                    buf.d_diverged, active, b_offset, nx, ny, rho0, u_inlet, params);
+                    f_curr, f_next, buf.d_mask, wux, wuy, buf.d_diverged, active,
+                    slot_u, slot_r, b_offset, nx, ny, rho0, u_inlet, params);
             break;
         case BoundaryCondition::Periodic:
             batched_pull_bc_macro_collide_kernel<kMode, BoundaryCondition::Periodic, kMovingWall>
                 <<<grid, kBlockSize, 0, buf.stream>>>(
-                    f_curr, f_next, buf.d_mask, wux, wuy,
-                    buf.d_diverged, active, b_offset, nx, ny, rho0, u_inlet, params);
+                    f_curr, f_next, buf.d_mask, wux, wuy, buf.d_diverged, active,
+                    slot_u, slot_r, b_offset, nx, ny, rho0, u_inlet, params);
             break;
         case BoundaryCondition::ClosedBox:
             batched_pull_bc_macro_collide_kernel<kMode, BoundaryCondition::ClosedBox, kMovingWall>
                 <<<grid, kBlockSize, 0, buf.stream>>>(
-                    f_curr, f_next, buf.d_mask, wux, wuy,
-                    buf.d_diverged, active, b_offset, nx, ny, rho0, u_inlet, params);
+                    f_curr, f_next, buf.d_mask, wux, wuy, buf.d_diverged, active,
+                    slot_u, slot_r, b_offset, nx, ny, rho0, u_inlet, params);
             break;
         case BoundaryCondition::ChannelMovingGround:
             batched_pull_bc_macro_collide_kernel<kMode, BoundaryCondition::ChannelMovingGround, kMovingWall>
                 <<<grid, kBlockSize, 0, buf.stream>>>(
-                    f_curr, f_next, buf.d_mask, wux, wuy,
-                    buf.d_diverged, active, b_offset, nx, ny, rho0, u_inlet, params);
+                    f_curr, f_next, buf.d_mask, wux, wuy, buf.d_diverged, active,
+                    slot_u, slot_r, b_offset, nx, ny, rho0, u_inlet, params);
             break;
     }
 }
@@ -300,40 +322,41 @@ void dispatch_batched_epilogue_bc(
     const Scalar* wux = kMovingWall ? buf.d_wall_ux : nullptr;
     const Scalar* wuy = kMovingWall ? buf.d_wall_uy : nullptr;
     const std::uint8_t* active = use_active_mask ? buf.d_active_mask : nullptr;
+    const Scalar* slot_u = buf.slot_u_inlet_active ? buf.d_slot_u_inlet : nullptr;
     switch (bc) {
         case BoundaryCondition::ChannelFreeSlip:
             batched_epilogue_pull_macro_kernel<BoundaryCondition::ChannelFreeSlip, kMovingWall>
                 <<<grid, kBlockSize, 0, buf.stream>>>(
                     f_curr, f_next, buf.d_rho, buf.d_ux, buf.d_uy,
-                    buf.d_mask, wux, wuy, buf.d_diverged, active, b_offset, copy_inactive,
+                    buf.d_mask, wux, wuy, buf.d_diverged, active, slot_u, b_offset, copy_inactive,
                     nx, ny, rho0, u_inlet);
             break;
         case BoundaryCondition::ChannelNoSlip:
             batched_epilogue_pull_macro_kernel<BoundaryCondition::ChannelNoSlip, kMovingWall>
                 <<<grid, kBlockSize, 0, buf.stream>>>(
                     f_curr, f_next, buf.d_rho, buf.d_ux, buf.d_uy,
-                    buf.d_mask, wux, wuy, buf.d_diverged, active, b_offset, copy_inactive,
+                    buf.d_mask, wux, wuy, buf.d_diverged, active, slot_u, b_offset, copy_inactive,
                     nx, ny, rho0, u_inlet);
             break;
         case BoundaryCondition::Periodic:
             batched_epilogue_pull_macro_kernel<BoundaryCondition::Periodic, kMovingWall>
                 <<<grid, kBlockSize, 0, buf.stream>>>(
                     f_curr, f_next, buf.d_rho, buf.d_ux, buf.d_uy,
-                    buf.d_mask, wux, wuy, buf.d_diverged, active, b_offset, copy_inactive,
+                    buf.d_mask, wux, wuy, buf.d_diverged, active, slot_u, b_offset, copy_inactive,
                     nx, ny, rho0, u_inlet);
             break;
         case BoundaryCondition::ClosedBox:
             batched_epilogue_pull_macro_kernel<BoundaryCondition::ClosedBox, kMovingWall>
                 <<<grid, kBlockSize, 0, buf.stream>>>(
                     f_curr, f_next, buf.d_rho, buf.d_ux, buf.d_uy,
-                    buf.d_mask, wux, wuy, buf.d_diverged, active, b_offset, copy_inactive,
+                    buf.d_mask, wux, wuy, buf.d_diverged, active, slot_u, b_offset, copy_inactive,
                     nx, ny, rho0, u_inlet);
             break;
         case BoundaryCondition::ChannelMovingGround:
             batched_epilogue_pull_macro_kernel<BoundaryCondition::ChannelMovingGround, kMovingWall>
                 <<<grid, kBlockSize, 0, buf.stream>>>(
                     f_curr, f_next, buf.d_rho, buf.d_ux, buf.d_uy,
-                    buf.d_mask, wux, wuy, buf.d_diverged, active, b_offset, copy_inactive,
+                    buf.d_mask, wux, wuy, buf.d_diverged, active, slot_u, b_offset, copy_inactive,
                     nx, ny, rho0, u_inlet);
             break;
     }
@@ -353,30 +376,31 @@ void launch_batched_prologue_collide(
                     static_cast<unsigned int>(b_count));
     const int nx = static_cast<int>(buf.nx);
     const std::uint8_t* active = use_active_mask ? buf.d_active_mask : nullptr;
+    const SlotRelaxParams* slot_r = buf.slot_relax_active ? buf.d_slot_relax : nullptr;
     switch (mode) {
         case CollisionMode::Laminar:
             batched_prologue_collide_kernel<CollisionMode::Laminar>
                 <<<grid, kBlockSize, 0, buf.stream>>>(
                     f_curr, buf.d_rho, buf.d_ux, buf.d_uy, buf.d_mask,
-                    buf.d_diverged, active, b_offset, nx, buf.num_cells, params);
+                    buf.d_diverged, active, slot_r, b_offset, nx, buf.num_cells, params);
             break;
         case CollisionMode::Sponge:
             batched_prologue_collide_kernel<CollisionMode::Sponge>
                 <<<grid, kBlockSize, 0, buf.stream>>>(
                     f_curr, buf.d_rho, buf.d_ux, buf.d_uy, buf.d_mask,
-                    buf.d_diverged, active, b_offset, nx, buf.num_cells, params);
+                    buf.d_diverged, active, slot_r, b_offset, nx, buf.num_cells, params);
             break;
         case CollisionMode::Les:
             batched_prologue_collide_kernel<CollisionMode::Les>
                 <<<grid, kBlockSize, 0, buf.stream>>>(
                     f_curr, buf.d_rho, buf.d_ux, buf.d_uy, buf.d_mask,
-                    buf.d_diverged, active, b_offset, nx, buf.num_cells, params);
+                    buf.d_diverged, active, slot_r, b_offset, nx, buf.num_cells, params);
             break;
         case CollisionMode::RR:
             batched_prologue_collide_kernel<CollisionMode::RR>
                 <<<grid, kBlockSize, 0, buf.stream>>>(
                     f_curr, buf.d_rho, buf.d_ux, buf.d_uy, buf.d_mask,
-                    buf.d_diverged, active, b_offset, nx, buf.num_cells, params);
+                    buf.d_diverged, active, slot_r, b_offset, nx, buf.num_cells, params);
             break;
     }
 }

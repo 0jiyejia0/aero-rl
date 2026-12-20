@@ -242,6 +242,36 @@ inline void validate_env_index(std::size_t env_id, std::size_t batch_size) {
     }
 }
 
+// Validate per-slot flow parameter overrides (nu_per_env, u_inlet_per_env) with strong exception
+// safety before mutating any solver state. Either pointer may be nullptr to indicate config default.
+inline void validate_slot_flow_params(
+    const Scalar* nu_per_env,
+    const Scalar* u_inlet_per_env,
+    std::size_t batch_size,
+    std::size_t expected_batch_size) {
+    if (batch_size != expected_batch_size) {
+        throw std::invalid_argument(
+            "Per-slot flow parameter batch_size must equal solver batch_size.");
+    }
+    if (nu_per_env != nullptr) {
+        for (std::size_t b = 0; b < batch_size; ++b) {
+            if (!std::isfinite(nu_per_env[b]) || nu_per_env[b] <= Scalar{0}) {
+                throw std::invalid_argument(
+                    "Per-slot kinematic viscosity nu must be finite and > 0.");
+            }
+        }
+    }
+    if (u_inlet_per_env != nullptr) {
+        for (std::size_t b = 0; b < batch_size; ++b) {
+            if (!std::isfinite(u_inlet_per_env[b]) ||
+                u_inlet_per_env[b] < Scalar{0} || u_inlet_per_env[b] >= Scalar{0.5f}) {
+                throw std::invalid_argument(
+                    "Per-slot inlet velocity u_inlet must be finite and in [0, 0.5).");
+            }
+        }
+    }
+}
+
 // Validate batched sparse moving-wall indices (shared across all B slots) and row-major (B, K)
 // velocity arrays against the contiguous [B][N] obstacle mask. Returns per-slot nonzero flags.
 [[nodiscard]] inline std::vector<std::uint8_t> validate_batched_wall_velocity_cells(

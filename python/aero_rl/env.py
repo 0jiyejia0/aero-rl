@@ -13,6 +13,7 @@ from aero_rl._core import (
     SolverConfig,
     create_solver,
 )
+from aero_rl.curved_boundary import naca4_curved_links
 from aero_rl.geometry import (
     MAX_ALPHA_DEG,
     MAX_CAMBER,
@@ -85,6 +86,7 @@ class AirfoilOptEnv(gym.Env[dict[str, NDArray[np.float32]], NDArray[np.float32]]
         randomize_init: bool = True,
         render_mode: Literal["rgb_array"] | None = None,
         render_field: RenderField = "vorticity",
+        use_curved_boundary: bool = False,
     ) -> None:
         super().__init__()
         _validate_env_args(
@@ -112,6 +114,7 @@ class AirfoilOptEnv(gym.Env[dict[str, NDArray[np.float32]], NDArray[np.float32]]
         self._randomize_init = randomize_init
         self.render_mode = render_mode
         self._render_field = render_field
+        self._use_curved_boundary = bool(use_curved_boundary)
 
         # Pivot at quarter-chord horizontally and exact vertical centerline for symmetry.
         self._x_pivot = 0.30 * nx
@@ -178,6 +181,12 @@ class AirfoilOptEnv(gym.Env[dict[str, NDArray[np.float32]], NDArray[np.float32]]
             self._nx, self._ny, self._chord, self._x_pivot, self._y_pivot, params=self._params
         )
         self._solver.set_obstacle_mask(self._mask)
+        if self._use_curved_boundary:
+            coords, dirs, qs = naca4_curved_links(
+                self._mask, self._chord, self._x_pivot, self._y_pivot, params=self._params
+            )
+            if coords.shape[0] > 0:
+                self._solver.set_curved_boundary_links(coords, dirs, qs)
         if reset_solver:
             self._solver.reset()
 

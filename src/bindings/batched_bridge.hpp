@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <sstream>
@@ -205,6 +206,48 @@ inline void validate_and_set_curved_links_all(
     }
 }
 
+inline py::array_t<Scalar, py::array::c_style | py::array::forcecast> extract_slot_param_1d(
+    const py::object& obj, std::size_t expected_batch, const char* name) {
+    py::array arr = py::array::ensure(obj);
+    if (!arr) {
+        throw py::type_error(std::string(name) + " must be a 1D numeric array/sequence or None.");
+    }
+    const char kind = arr.dtype().kind();
+    if (kind != 'f' && kind != 'i' && kind != 'u') {
+        throw py::type_error(std::string(name) + " must have floating-point or integer dtype.");
+    }
+    if (arr.ndim() != 1 || static_cast<std::size_t>(arr.shape(0)) != expected_batch) {
+        std::ostringstream oss;
+        oss << name << " shape mismatch: expected (" << expected_batch << ",), got ndim="
+            << arr.ndim() << ".";
+        throw py::value_error(oss.str());
+    }
+    return py::array_t<Scalar, py::array::c_style | py::array::forcecast>::ensure(arr);
+}
+
+inline void validate_and_set_slot_flow_params(
+    IBatchedSolver& solver, const py::object& nu_obj, const py::object& u_inlet_obj) {
+    const std::size_t batch = solver.batch_size();
+    py::array_t<Scalar, py::array::c_style | py::array::forcecast> nu_arr;
+    py::array_t<Scalar, py::array::c_style | py::array::forcecast> u_arr;
+    const Scalar* nu_ptr = nullptr;
+    const Scalar* u_ptr = nullptr;
+    if (!nu_obj.is_none()) {
+        nu_arr = extract_slot_param_1d(nu_obj, batch, "nu");
+        nu_ptr = nu_arr.data();
+    }
+    if (!u_inlet_obj.is_none()) {
+        u_arr = extract_slot_param_1d(u_inlet_obj, batch, "u_inlet");
+        u_ptr = u_arr.data();
+    }
+    try {
+        py::gil_scoped_release release;
+        solver.set_slot_flow_params(nu_ptr, u_ptr, batch);
+    } catch (const std::invalid_argument& e) {
+        throw py::value_error(e.what());
+    }
+}
+
 inline void bind_batched_solver(py::module_& m) {
     py::class_<IBatchedSolver> cls(m, "IBatchedSolver");
     cls.def("reset_all", &IBatchedSolver::reset_all, py::call_guard<py::gil_scoped_release>())
@@ -235,6 +278,20 @@ inline void bind_batched_solver(py::module_& m) {
         .def("set_curved_boundary_links_all", &validate_and_set_curved_links_all,
              py::arg("fluid_cells"), py::arg("dirs"), py::arg("q_values"))
         .def("clear_curved_boundaries", &IBatchedSolver::clear_curved_boundaries)
+        .def("set_slot_flow_params", &validate_and_set_slot_flow_params,
+             py::arg("nu") = py::none(), py::arg("u_inlet") = py::none())
+        .def("slot_nu", [](const IBatchedSolver& s) {
+            const auto vals = s.slot_nu();
+            py::array_t<Scalar> out(static_cast<py::ssize_t>(vals.size()));
+            std::copy(vals.begin(), vals.end(), out.mutable_data());
+            return out;
+        })
+        .def("slot_u_inlet", [](const IBatchedSolver& s) {
+            const auto vals = s.slot_u_inlet();
+            py::array_t<Scalar> out(static_cast<py::ssize_t>(vals.size()));
+            std::copy(vals.begin(), vals.end(), out.mutable_data());
+            return out;
+        })
         .def("save_snapshot_from_env", &IBatchedSolver::save_snapshot_from_env,
              py::arg("src_env") = 0, py::call_guard<py::gil_scoped_release>())
         .def(

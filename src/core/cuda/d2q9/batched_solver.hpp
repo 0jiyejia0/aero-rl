@@ -40,6 +40,13 @@ public:
         std::size_t count) override;
     void clear_curved_boundaries() override;
 
+    void set_slot_flow_params(
+        const Scalar* nu_per_env,
+        const Scalar* u_inlet_per_env,
+        std::size_t batch_size) override;
+    [[nodiscard]] std::vector<Scalar> slot_nu() const override { return slot_nu_; }
+    [[nodiscard]] std::vector<Scalar> slot_u_inlet() const override { return slot_u_inlet_; }
+
     void save_snapshot_from_env(std::size_t src_env = 0) override;
     void restore_snapshot_masked(
         const std::uint8_t* env_mask, std::size_t batch_size) override;
@@ -90,6 +97,10 @@ private:
     BatchedCudaBuffers buffers_;
     CollisionMode collision_mode_ = CollisionMode::Laminar;
     CollideParams collide_params_{};
+
+    // Host mirrors of active per-slot flow parameters (defaulted to config_.nu / config_.u_inlet).
+    std::vector<Scalar> slot_nu_;
+    std::vector<Scalar> slot_u_inlet_;
 
     // Host mirror of [B][N] obstacle masks enables zero-GPU-sync validation of wall cells.
     std::vector<std::uint8_t> h_mask_;

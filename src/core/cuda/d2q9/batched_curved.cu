@@ -31,6 +31,8 @@ __global__ void batched_curved_step_overwrite_kernel(
     std::size_t n_curved,
     int* __restrict__ d_diverged,
     const std::uint8_t* __restrict__ d_active,
+    const Scalar* __restrict__ d_slot_u_inlet,
+    const SlotRelaxParams* __restrict__ d_slot_relax,
     std::size_t b_offset,
     int nx,
     int ny,
@@ -44,6 +46,14 @@ __global__ void batched_curved_step_overwrite_kernel(
     const std::size_t m = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (m >= n_curved) {
         return;
+    }
+    const Scalar eff_u_inlet = (d_slot_u_inlet != nullptr) ? d_slot_u_inlet[b] : u_inlet;
+    if (d_slot_relax != nullptr) {
+        const SlotRelaxParams sr = d_slot_relax[b];
+        params.tau0 = sr.tau0;
+        params.three_nu = sr.three_nu;
+        params.wp = sr.wp;
+        params.wm = sr.wm;
     }
 
     const std::size_t n = static_cast<std::size_t>(nx) * static_cast<std::size_t>(ny);
@@ -62,7 +72,7 @@ __global__ void batched_curved_step_overwrite_kernel(
 
     Scalar f0, f1, f2, f3, f4, f5, f6, f7, f8;
     pull_and_bc_curved_2d<kBC, kMovingWall>(
-        f_curr_b, mask_b, wux_b, wuy_b, q_row, rho0, u_inlet, nx, ny, n, x, y, idx,
+        f_curr_b, mask_b, wux_b, wuy_b, q_row, rho0, eff_u_inlet, nx, ny, n, x, y, idx,
         f0, f1, f2, f3, f4, f5, f6, f7, f8);
 
     const Scalar rho = f0 + f1 + f2 + f3 + f4 + f5 + f6 + f7 + f8;
@@ -107,6 +117,7 @@ __global__ void batched_curved_epilogue_overwrite_kernel(
     std::size_t n_curved,
     int* __restrict__ d_diverged,
     const std::uint8_t* __restrict__ d_active,
+    const Scalar* __restrict__ d_slot_u_inlet,
     std::size_t b_offset,
     int nx,
     int ny,
@@ -153,9 +164,10 @@ __global__ void batched_curved_epilogue_overwrite_kernel(
         d_curved_f_star_valid[b] = 1;
     }
 
+    const Scalar eff_u_inlet = (d_slot_u_inlet != nullptr) ? d_slot_u_inlet[b] : u_inlet;
     Scalar f0, f1, f2, f3, f4, f5, f6, f7, f8;
     pull_and_bc_curved_2d<kBC, kMovingWall>(
-        f_curr_b, mask_b, wux_b, wuy_b, q_row, rho0, u_inlet, nx, ny, n, x, y, idx,
+        f_curr_b, mask_b, wux_b, wuy_b, q_row, rho0, eff_u_inlet, nx, ny, n, x, y, idx,
         f0, f1, f2, f3, f4, f5, f6, f7, f8);
 
     f_next_b[idx] = f0;
@@ -351,41 +363,43 @@ void dispatch_batched_curved_fused_bc(
     const Scalar* wux = kMovingWall ? buf.d_wall_ux : nullptr;
     const Scalar* wuy = kMovingWall ? buf.d_wall_uy : nullptr;
     const std::uint8_t* active = use_active_mask ? buf.d_active_mask : nullptr;
+    const Scalar* slot_u = buf.slot_u_inlet_active ? buf.d_slot_u_inlet : nullptr;
+    const SlotRelaxParams* slot_r = buf.slot_relax_active ? buf.d_slot_relax : nullptr;
     switch (bc) {
         case BoundaryCondition::ChannelFreeSlip:
             batched_curved_step_overwrite_kernel<kMode, BoundaryCondition::ChannelFreeSlip, kMovingWall>
                 <<<grid, kCurvedBlockSize, 0, buf.stream>>>(
                     f_curr, f_next, buf.d_mask, wux, wuy,
                     buf.d_curved_cells, buf.d_curved_q, buf.curved_cell_count,
-                    buf.d_diverged, active, b_offset, nx, ny, rho0, u_inlet, params);
+                    buf.d_diverged, active, slot_u, slot_r, b_offset, nx, ny, rho0, u_inlet, params);
             break;
         case BoundaryCondition::ChannelNoSlip:
             batched_curved_step_overwrite_kernel<kMode, BoundaryCondition::ChannelNoSlip, kMovingWall>
                 <<<grid, kCurvedBlockSize, 0, buf.stream>>>(
                     f_curr, f_next, buf.d_mask, wux, wuy,
                     buf.d_curved_cells, buf.d_curved_q, buf.curved_cell_count,
-                    buf.d_diverged, active, b_offset, nx, ny, rho0, u_inlet, params);
+                    buf.d_diverged, active, slot_u, slot_r, b_offset, nx, ny, rho0, u_inlet, params);
             break;
         case BoundaryCondition::Periodic:
             batched_curved_step_overwrite_kernel<kMode, BoundaryCondition::Periodic, kMovingWall>
                 <<<grid, kCurvedBlockSize, 0, buf.stream>>>(
                     f_curr, f_next, buf.d_mask, wux, wuy,
                     buf.d_curved_cells, buf.d_curved_q, buf.curved_cell_count,
-                    buf.d_diverged, active, b_offset, nx, ny, rho0, u_inlet, params);
+                    buf.d_diverged, active, slot_u, slot_r, b_offset, nx, ny, rho0, u_inlet, params);
             break;
         case BoundaryCondition::ClosedBox:
             batched_curved_step_overwrite_kernel<kMode, BoundaryCondition::ClosedBox, kMovingWall>
                 <<<grid, kCurvedBlockSize, 0, buf.stream>>>(
                     f_curr, f_next, buf.d_mask, wux, wuy,
                     buf.d_curved_cells, buf.d_curved_q, buf.curved_cell_count,
-                    buf.d_diverged, active, b_offset, nx, ny, rho0, u_inlet, params);
+                    buf.d_diverged, active, slot_u, slot_r, b_offset, nx, ny, rho0, u_inlet, params);
             break;
         case BoundaryCondition::ChannelMovingGround:
             batched_curved_step_overwrite_kernel<kMode, BoundaryCondition::ChannelMovingGround, kMovingWall>
                 <<<grid, kCurvedBlockSize, 0, buf.stream>>>(
                     f_curr, f_next, buf.d_mask, wux, wuy,
                     buf.d_curved_cells, buf.d_curved_q, buf.curved_cell_count,
-                    buf.d_diverged, active, b_offset, nx, ny, rho0, u_inlet, params);
+                    buf.d_diverged, active, slot_u, slot_r, b_offset, nx, ny, rho0, u_inlet, params);
             break;
     }
 }
@@ -408,6 +422,7 @@ void dispatch_batched_curved_epilogue_bc(
     const Scalar* wux = kMovingWall ? buf.d_wall_ux : nullptr;
     const Scalar* wuy = kMovingWall ? buf.d_wall_uy : nullptr;
     const std::uint8_t* active = use_active_mask ? buf.d_active_mask : nullptr;
+    const Scalar* slot_u = buf.slot_u_inlet_active ? buf.d_slot_u_inlet : nullptr;
     switch (bc) {
         case BoundaryCondition::ChannelFreeSlip:
             batched_curved_epilogue_overwrite_kernel<BoundaryCondition::ChannelFreeSlip, kMovingWall>
@@ -415,7 +430,7 @@ void dispatch_batched_curved_epilogue_bc(
                     f_curr, f_next, buf.d_rho, buf.d_ux, buf.d_uy, buf.d_mask, wux, wuy,
                     buf.d_curved_cells, buf.d_curved_q, buf.d_curved_f_star_out,
                     buf.d_curved_f_star_valid, buf.curved_cell_count,
-                    buf.d_diverged, active, b_offset, nx, ny, rho0, u_inlet);
+                    buf.d_diverged, active, slot_u, b_offset, nx, ny, rho0, u_inlet);
             break;
         case BoundaryCondition::ChannelNoSlip:
             batched_curved_epilogue_overwrite_kernel<BoundaryCondition::ChannelNoSlip, kMovingWall>
@@ -423,7 +438,7 @@ void dispatch_batched_curved_epilogue_bc(
                     f_curr, f_next, buf.d_rho, buf.d_ux, buf.d_uy, buf.d_mask, wux, wuy,
                     buf.d_curved_cells, buf.d_curved_q, buf.d_curved_f_star_out,
                     buf.d_curved_f_star_valid, buf.curved_cell_count,
-                    buf.d_diverged, active, b_offset, nx, ny, rho0, u_inlet);
+                    buf.d_diverged, active, slot_u, b_offset, nx, ny, rho0, u_inlet);
             break;
         case BoundaryCondition::Periodic:
             batched_curved_epilogue_overwrite_kernel<BoundaryCondition::Periodic, kMovingWall>
@@ -431,7 +446,7 @@ void dispatch_batched_curved_epilogue_bc(
                     f_curr, f_next, buf.d_rho, buf.d_ux, buf.d_uy, buf.d_mask, wux, wuy,
                     buf.d_curved_cells, buf.d_curved_q, buf.d_curved_f_star_out,
                     buf.d_curved_f_star_valid, buf.curved_cell_count,
-                    buf.d_diverged, active, b_offset, nx, ny, rho0, u_inlet);
+                    buf.d_diverged, active, slot_u, b_offset, nx, ny, rho0, u_inlet);
             break;
         case BoundaryCondition::ClosedBox:
             batched_curved_epilogue_overwrite_kernel<BoundaryCondition::ClosedBox, kMovingWall>
@@ -439,7 +454,7 @@ void dispatch_batched_curved_epilogue_bc(
                     f_curr, f_next, buf.d_rho, buf.d_ux, buf.d_uy, buf.d_mask, wux, wuy,
                     buf.d_curved_cells, buf.d_curved_q, buf.d_curved_f_star_out,
                     buf.d_curved_f_star_valid, buf.curved_cell_count,
-                    buf.d_diverged, active, b_offset, nx, ny, rho0, u_inlet);
+                    buf.d_diverged, active, slot_u, b_offset, nx, ny, rho0, u_inlet);
             break;
         case BoundaryCondition::ChannelMovingGround:
             batched_curved_epilogue_overwrite_kernel<BoundaryCondition::ChannelMovingGround, kMovingWall>
@@ -447,7 +462,7 @@ void dispatch_batched_curved_epilogue_bc(
                     f_curr, f_next, buf.d_rho, buf.d_ux, buf.d_uy, buf.d_mask, wux, wuy,
                     buf.d_curved_cells, buf.d_curved_q, buf.d_curved_f_star_out,
                     buf.d_curved_f_star_valid, buf.curved_cell_count,
-                    buf.d_diverged, active, b_offset, nx, ny, rho0, u_inlet);
+                    buf.d_diverged, active, slot_u, b_offset, nx, ny, rho0, u_inlet);
             break;
     }
 }

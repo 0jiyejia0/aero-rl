@@ -50,6 +50,8 @@ BatchedCudaSolver::BatchedCudaSolver(const SolverConfig& config, std::size_t bat
     step_counts_.assign(batch_size_, std::size_t{0});
     env_has_wall_.assign(batch_size_, std::uint8_t{0});
     curved_f_star_valid_.assign(batch_size_, std::uint8_t{0});
+    slot_nu_.assign(batch_size_, config_.nu);
+    slot_u_inlet_.assign(batch_size_, config_.u_inlet);
     diverged_.assign(batch_size_, std::uint8_t{0});
 
     reset_all();
@@ -148,7 +150,7 @@ void BatchedCudaSolver::set_obstacle_mask_all(const std::uint8_t* mask, std::siz
     AERO_CUDA_CHECK(cudaMemcpyAsync(
         buffers_.d_mask_staging, mask, cell_count * sizeof(std::uint8_t),
         cudaMemcpyHostToDevice, buffers_.stream));
-    launch_batched_apply_mask_broadcast(buffers_, config_.rho0);
+    launch_batched_apply_mask_broadcast(buffers_, config_.boundary, config_.rho0);
     AERO_CUDA_CHECK(cudaGetLastError());
     AERO_CUDA_CHECK(cudaStreamSynchronize(buffers_.stream));
 
@@ -174,7 +176,7 @@ void BatchedCudaSolver::set_obstacle_masks(const std::uint8_t* masks, std::size_
     AERO_CUDA_CHECK(cudaMemcpyAsync(
         buffers_.d_mask_staging, masks, total_size * sizeof(std::uint8_t),
         cudaMemcpyHostToDevice, buffers_.stream));
-    launch_batched_apply_masks_all(buffers_, config_.rho0);
+    launch_batched_apply_masks_all(buffers_, config_.boundary, config_.rho0);
     AERO_CUDA_CHECK(cudaGetLastError());
     AERO_CUDA_CHECK(cudaStreamSynchronize(buffers_.stream));
 
@@ -194,7 +196,7 @@ void BatchedCudaSolver::set_obstacle_mask_env(
     AERO_CUDA_CHECK(cudaMemcpyAsync(
         buffers_.d_mask_staging, mask, cell_count * sizeof(std::uint8_t),
         cudaMemcpyHostToDevice, buffers_.stream));
-    launch_batched_apply_mask_single_env(buffers_, env_id, config_.rho0);
+    launch_batched_apply_mask_single_env(buffers_, env_id, config_.boundary, config_.rho0);
     AERO_CUDA_CHECK(cudaGetLastError());
     AERO_CUDA_CHECK(cudaStreamSynchronize(buffers_.stream));
 
@@ -348,6 +350,68 @@ void BatchedCudaSolver::set_curved_boundary_links_all(
         buffers_.d_curved_f_star_valid, 0, batch_size_ * sizeof(std::uint8_t),
         buffers_.stream));
     std::fill(curved_f_star_valid_.begin(), curved_f_star_valid_.end(), std::uint8_t{0});
+}
+
+void BatchedCudaSolver::set_slot_flow_params(
+    const Scalar* nu_per_env,
+    const Scalar* u_inlet_per_env,
+    std::size_t batch_size) {
+    detail::validate_slot_flow_params(nu_per_env, u_inlet_per_env, batch_size, batch_size_);
+
+    bool need_sync = false;
+    bool relax_active = false;
+    std::vector<Scalar> new_nu(batch_size_, config_.nu);
+    std::vector<SlotRelaxParams> h_relax;
+    if (nu_per_env != nullptr) {
+        for (std::size_t b = 0; b < batch_size_; ++b) {
+            new_nu[b] = nu_per_env[b];
+            if (nu_per_env[b] != config_.nu) {
+                relax_active = true;
+            }
+        }
+        if (relax_active) {
+            h_relax.resize(batch_size_);
+            for (std::size_t b = 0; b < batch_size_; ++b) {
+                SolverConfig cfg_b = config_;
+                cfg_b.nu = new_nu[b];
+                const auto rp_b = detail::compute_relaxation_params(cfg_b);
+                h_relax[b] = SlotRelaxParams{
+                    rp_b.tau0, rp_b.three_nu, rp_b.omega_plus, rp_b.omega_minus};
+            }
+            buffers_.ensure_slot_relax_allocated();
+            AERO_CUDA_CHECK(cudaMemcpyAsync(
+                buffers_.d_slot_relax, h_relax.data(), batch_size_ * sizeof(SlotRelaxParams),
+                cudaMemcpyHostToDevice, buffers_.stream));
+            need_sync = true;
+        }
+    }
+
+    bool u_active = false;
+    std::vector<Scalar> new_u(batch_size_, config_.u_inlet);
+    if (u_inlet_per_env != nullptr) {
+        for (std::size_t b = 0; b < batch_size_; ++b) {
+            new_u[b] = u_inlet_per_env[b];
+            if (u_inlet_per_env[b] != config_.u_inlet) {
+                u_active = true;
+            }
+        }
+        if (u_active) {
+            buffers_.ensure_slot_u_inlet_allocated();
+            AERO_CUDA_CHECK(cudaMemcpyAsync(
+                buffers_.d_slot_u_inlet, new_u.data(), batch_size_ * sizeof(Scalar),
+                cudaMemcpyHostToDevice, buffers_.stream));
+            need_sync = true;
+        }
+    }
+
+    if (need_sync) {
+        // Sync before returning because host staging vectors (h_relax / new_u) are pageable locals.
+        AERO_CUDA_CHECK(cudaStreamSynchronize(buffers_.stream));
+    }
+    slot_nu_ = std::move(new_nu);
+    slot_u_inlet_ = std::move(new_u);
+    buffers_.slot_relax_active = relax_active;
+    buffers_.slot_u_inlet_active = u_active;
 }
 
 void BatchedCudaSolver::save_snapshot_from_env(std::size_t src_env) {
