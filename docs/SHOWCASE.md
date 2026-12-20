@@ -115,7 +115,7 @@ export_vtp("surface.vtp", placed.mesh, cell_scalars={"Cp": cp})
 
 ![2D/3D Sparse Bouzidi Spatial Convergence and Sub-Grid Drag Smoothness](assets/bouzidi_convergence.png)
 
-`ISolver::set_curved_boundary_links()` implements **two-stage sparse Bouzidi (2001) overwrite kernels** with exact Mei-Yu-Shyy (2002) momentum exchange and true wall-intersection lever arms ($\mathbf{x}_w = \mathbf{x}_f + q_i \mathbf{c}_i$), keeping bulk single-pass fused kernels **100% untouched** (0-byte CUDA local spill across all 116 new sparse curved kernels, 0% regression when inactive). Pure-NumPy extractors (`cylinder_curved_links`, `sphere_curved_links`, `box_channel_curved_links`, and spatial-hash Möller–Trumbore `mesh_curved_links`) supply sub-grid $q_i \in (0, 1]$ (`examples/demo_bouzidi_accuracy.py`, RTX 4070 Ti SUPER CUDA):
+`ISolver::set_curved_boundary_links()` and `IBatchedSolver::set_curved_boundary_links_all()` implement **two-stage sparse Bouzidi (2001) overwrite kernels** with exact Mei-Yu-Shyy (2002) momentum exchange and true wall-intersection lever arms ($\mathbf{x}_w = \mathbf{x}_f + q_i \mathbf{c}_i$), keeping bulk single-pass fused kernels **100% untouched** (0-byte CUDA local spill across all sparse curved kernels, 0% regression when inactive). Pure-NumPy extractors (`cylinder_curved_links`, `sphere_curved_links`, `box_channel_curved_links`, `naca4_curved_links`, `wing3d_curved_links`, and spatial-hash Möller–Trumbore `mesh_curved_links`) supply sub-grid $q_i \in (0, 1]$ across **all 9/9 Gymnasium environments** via `use_curved_boundary` (`examples/demo_bouzidi_accuracy.py`, RTX 4070 Ti SUPER CUDA):
 
 | Benchmark | Half-Way Staircase | Sparse Bouzidi (2001) | Improvement / Overhead |
 |---|---:|---:|---:|

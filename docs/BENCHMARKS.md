@@ -12,6 +12,7 @@ All measurements below were collected on WSL2 (Ubuntu 24.04) with an **Intel Cor
   - [3.3 Wall-Mounted Surface Pressure POMDP (GRU-PPO vs. MLP-PPO)](#33-wall-mounted-surface-pressure-pomdp-gru-ppo-vs-mlp-ppo)
   - [3.4 High-AoA Stalled Airfoil Active Reattachment (Bouzidi DSJA, `v0.7.0`)](#34-high-aoa-stalled-airfoil-active-reattachment-bouzidi-dsja-v070)
   - [3.5 GPU-Native RL Core (`v0.8a`) vs. Pure-NumPy ERA/OKID-LQG (Held-Out Phases)](#35-gpu-native-rl-core-v08a-vs-pure-numpy-eraokid-lqg-held-out-phases)
+  - [3.6 Cross-Re & Unsteady-Gust GPU-Native DR + Hot-Start Refill (`v0.8b`)](#36-cross-re--unsteady-gust-gpu-native-dr--hot-start-refill-v08b)
 
 ---
 
@@ -233,3 +234,45 @@ Uncontrolled baseline: `Ret = -24.23`, $C_d = 2.190$, $C_{l,\text{rms}} = 1.025$
 | Open-Loop Optimal DSJA ($F^+ = 0.65$) | `+63.09` | `1.23` (`+31.8%`) | **`0.41`** (**`+23.3%`**) | `2.99` (`+71.8%`) | `—` |
 | **Asym. Tanh GRU-PPO + Aux** (3 seeds) | **`+67.01 ± 2.69`** | `1.26 ± 0.12` (`+35.4%`) | `0.42 ± 0.03` (`+22.0%`) | `3.01 ± 0.07` (`+73.2%`) | **`56.1 ± 0.6 s`** (`1,369 sps`) |
 | **Asym. Batched SAC** (3 seeds) | **`+86.09 ± 1.73`** | **`1.56 ± 0.02`** (**`+67.3%`**) | `0.52 ± 0.01` (`+3.5%`) | **`3.02 ± 0.02`** (**`+73.4%`**) | `134.1 ± 0.4 s` (`286 sps`) |
+
+### 3.6 Cross-Re & Unsteady-Gust GPU-Native DR + Hot-Start Refill (`v0.8b`)
+
+![v0.8b Cross-Re and Unsteady-Gust GPU-Native DR Generalization and Hot-Start Refill Benchmark](assets/dr_generalization_v08b.png)
+
+Using `IBatchedSolver::set_slot_flow_params(nu_b, u_inlet_b)` (`0`-byte CUDA local spill, lazy `O(B)` uniform L1 tables), `VectorizedCylinderAFCEnv` evolves **`B = 16` heterogeneous Reynolds numbers ($Re_b \in [100, 600]$) plus unsteady sinusoidal gusts ($A_g = \pm 12\%$, $T_g = 40$ steps) inside a single GPU launch** (`320 × 128`, `D = 20`, `RR + Smagorinsky LES Cs = 0.14 + East Sponge (32, 0.5) + Bouzidi 2nd-order curved cylinder`, **12 wall-mounted surface $C_p$ taps `h = 1`, completely blind to $Re_b$ and gust phase**, RTX 4070 Ti SUPER CUDA, 3 seeds `0, 1, 2`, Val phases `(100, 350, 600, 850)`, **Held-Out Unseen Test phases `(175, 425, 675, 925)`**, `examples/benchmark_dr_v08b.py`):
+
+- **GPU-Native Batched DR Training Throughput (`B = 16`):**
+  - Fixed-`Re=200` Specialist (`Asym. Equiv. Tanh GRU-PPO + Aux`, `64k` steps): **`1,123.4 ± 17.0 env steps/s`** (`57.0 s`/seed)
+  - **GPU-Native DR `Asym. Equiv. Tanh GRU-PPO + Aux`** (`Re ∈ [100, 600]` + `±12%` gust, `64k` steps): **`1,102.0 ± 5.2 env steps/s`** (`58.1 s`/seed — only **`1.9%`** overhead for full per-slot heterogeneous physics!)
+  - **GPU-Native DR `Asym. Equiv. Batched SAC`** (`38.4k` steps): **`229.0 ± 7.7 env steps/s`** (`167.9 s`/seed)
+
+**Held-Out 7-Re Generalization Sweep (Surface `12p Cp, h=1`, Zero $Re$ Input, 3 seeds mean ± std):**
+
+| Test $Re$ (Regime) | Unc. $C_d$ / $C_{l,\text{rms}}$ | Specialist (`Re=200`) Ret / $\Delta C_d$ / $\Delta C_{l,\text{rms}}$ | **DR GRU-PPO + Aux** Ret / $\Delta C_d$ / $\Delta C_{l,\text{rms}}$ | DR Batched SAC Ret / $\Delta C_d$ / $\Delta C_{l,\text{rms}}$ |
+|---|---:|---|---|---|
+| **`80`** *(OOD low)* | `1.776` / `0.258` | `+0.87 ± 0.04` / `+4.5%` / `+54.0%` | **`+0.25 ± 0.49`** / `+4.0%` / `+47.2%` | `-1.80 ± 2.78` / `+4.0%` / `+54.4%` |
+| **`100`** *(in-dist)* | `1.716` / `0.315` | `+3.34 ± 0.08` / `+6.7%` / `+66.0%` | **`+2.22 ± 0.36`** / `+5.9%` / `+55.8%` | `-0.51 ± 2.35` / `+5.3%` / `+49.2%` |
+| **`150`** *(in-dist)* | `1.657` / `0.449` | `+7.23 ± 0.23` / `+9.8%` / `+59.8%` | `+5.08 ± 0.24` / `+8.8%` / `+47.1%` | `+4.40 ± 0.20` / `+8.2%` / `+43.6%` |
+| **`200`** *(Spec. train)* | `1.660` / `0.559` | **`+11.35 ± 0.39`** / **`+15.8%`** / `+45.8%` | `+7.06 ± 1.63` / `+12.8%` / `+38.6%` | `+7.69 ± 0.81` / `+13.1%` / `+31.7%` |
+| **`300`** *(in-dist)* | `1.677` / `0.707` | `+14.38 ± 0.47` / `+18.2%` / `+11.6%` | **`+14.00 ± 0.94`** / **`+18.8%`** / **`+29.2%`** | `+13.03 ± 0.27` / `+17.8%` / `+20.5%` |
+| **`500`** *(in-dist)* | `1.702` / `0.849` | `+12.56 ± 0.99` / `+23.9%` / `-0.5%` | `+10.14 ± 0.98` / `+20.4%` / **`+1.9%`** | `+9.65 ± 1.66` / `+19.6%` / **`+3.0%`** |
+| **`800`** *(OOD LES)* | `1.738` / `0.900` | `+3.84 ± 2.99` / `+19.0 ± 3.1%` / **`-15.7%`** | **`+3.43 ± 1.74`** / **`+16.4 ± 0.8%`** / **`+3.8%`** | `+2.30 ± 2.92` / `+17.3 ± 1.9%` / `-8.7%` |
+
+- **Key Takeaways:** Without observing $Re_b$, **DR GRU-PPO + Aux** smoothly self-scales its effort across a **10× Reynolds span** (`|a| = 0.13 → 0.58`), beats the Specialist on lift suppression at `Re = 300` (**`+29.2%`** vs. `+11.6%`, `2.5×`) and OOD turbulent `Re = 800` (**`+3.8%`** — the only method still suppressing lift, while Specialist blows up to `-15.7%` with **`3.8×`** wider drag variance), and avoids the low-$Re$ over-actuation of memoryless `DR Batched SAC` (`Ret +0.25 / +2.22` vs. `-1.80 / -0.51` at `Re = 80 / 100`). Meanwhile, exact odd-reflection equivariance + Aux physics already endows the `Re = 200` Specialist with strong local drag transfer near `Re = 200`, highlighting the complementary benefit of equivariant inductive bias and multi-$Re$ DR stability.
+
+**Held-Out Unseen Bipolar `±25%` Gust Impulse (`Re = 200`, smooth cosine ramps, 4 Held-Out phases, 0 divergences):**
+
+| Policy (Surface `12p Cp, h=1`, 3 seeds) | Held-Out Return | Drag Reduction (%) | Lift RMS Suppression (%) | Effort $\|a\|_{\text{rms}}$ |
+|---|---:|---:|---:|---:|
+| Uncontrolled (`±25%` gust, $+56\%/-44\%$ $q_\infty$) | `-16.31` | `0.00` | `0.00` | `0.00` |
+| Specialist (`Re=200`, Equiv. GRU-PPO + Aux) | **`-5.96 ± 0.46`** | `+6.75 ± 0.20` | **`+5.12 ± 2.41`** | **`0.30 ± 0.01`** |
+| **DR GRU-PPO + Aux** (`Re∈[100,600]` + `±12%` sine) | `-8.33 ± 0.76` | `+6.19 ± 0.15` | `+3.20 ± 0.56` | `0.34 ± 0.02` |
+| **DR Batched SAC** (`Re∈[100,600]` + `±12%` sine) | `-8.16 ± 3.23` | **`+8.66 ± 2.03`** | `-33.9 ± 16.0` | `0.57 ± 0.05` |
+
+**Hot-Start Race-Free Neighborhood Refill (`v0.8b`) vs. Legacy Zero-Init (`v0.7`) Pressure-Spike Suppression (`ChannelNoSlip`, `AoA 4° → 8°` morph):**
+
+| Case (Newly Exposed Fluid Cells) | `v0.7` Zero-Init (`×10⁻³`) | `v0.8b` Neighbor Refill (`×10⁻³`) | Spike Reduction |
+|---|---:|---:|---:|
+| **2D NACA 0014 (`160×64`, `Re=100`, 20 cells)** — `t=0` / Peak `t=0..15` | `14.52` / `14.52` | **`0.00`** / **`7.61`** | **`-100%`** (`t=0`) / **`-47.6%`** peak |
+| **3D Finite-Span Wing (`96×48×48`, `Re=100`, 130 cells)** — Peak max $|\Delta\rho|$ | `20.73` (`t=0`) | **`18.07`** (`t=1`, `0.00` at `t=0`) | **`-12.8%`** peak |
+| **3D Finite-Span Wing (`96×48×48`, `Re=100`, 130 cells)** — Peak RMS $|\Delta\rho|$ | `18.98` (`t=0`) | **`9.16`** (`t=1`, `0.00` at `t=0`) | **`-51.7%`** RMS |

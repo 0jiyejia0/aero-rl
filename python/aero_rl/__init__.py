@@ -75,7 +75,7 @@ from aero_rl.vec_cylinder_afc_env import VectorizedCylinderAFCEnv
 from aero_rl.wake_env import WakeControlEnv
 from aero_rl.wing3d_env import Wing3DOptEnv
 
-__version__ = "0.7.0"
+__version__ = "0.8.0"
 
 __all__ = [
     "AirfoilOptEnv",

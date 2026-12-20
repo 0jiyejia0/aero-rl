@@ -4,8 +4,8 @@
 
 ## 1. Current Phase
 
-- **阶段：** **v0.8a 完成（GPU-Native RL 算法核心全面升级 + 零拷贝特权状态接口 + 纯 NumPy ERA/OKID-LQG 降阶控制基线）**——全程零改动 `src/core/` 与 `src/bindings/` 源码，版本号暂保持 **`0.7.0`**（待 `v0.8b` Per-Slot 物理参数 + DR 收官后统一升至 `0.8.0`），`import aero_rl` 经子进程守卫继续零重依赖，`_rl_core/era_lqg.py` 经子进程屏蔽 `torch`/`scipy` 验证纯 NumPy 运行。在 RTX 4070 Ti SUPER CUDA 上以严格**训练/验证/未见 Held-Out 相位三隔离**完成三大 3 种子科研基准：① **`Re=100` 圆柱 Held-Out `(162,487,812,1137)`**：Equivariant Batched SAC 达 **`Ret +12.15±0.01`**（`Cd -10.26%`, `Cl_rms -79.75%`, `|a|=0.07`）正面击败 13D 手写 CEM（`+11.74, |a|=0.12`）与 ERA-LQG（Wake `+5.01` / Surf `+0.37`）；② **`Re=800` LES 12 贴壁 $C_p$ POMDP（`h=1`, Held-Out `(130,390,650,910)`）**：洁净下 Asym. Batched SAC 达 **`+11.57±2.25`**（达到 Wake Oracle `+15.94` 的 **`72.6%`**，差距由 `3.2×` 缩至 **`1.38×`**），Asym. Equiv. Tanh GRU-PPO + Aux 达 **`+10.00±0.21`**（`Cl_rms -24.0%`，纯壁面重建 **$R^2(C_l)=0.838, R^2(C_d)=0.518$**）并在含噪 $\sigma_{C_p}=0.50$ 下以 **`+4.33±1.77`** 夺冠（超越 SAC `+2.74±4.96` 与 v0.6b GRU `-0.43±2.76`）；③ **`AoA=20°` 失速翼型 Bouzidi DSJA（14 贴壁 $C_p$, Held-Out `(125,375,625,875)`）**：Asym. Batched SAC 达 **`+86.09±1.73`**（`Cl=1.56 / +67.3%`, `L/D=3.02`）、Asym. Tanh GRU-PPO + Aux 达 **`+67.01±2.69`**（`L/D=3.01`），双双超越开环最优 $F^+=0.65$（`+63.09`）并以 `3.7×` 领先线性 ERA-LQG（`+23.13`）；导出并亲自目检 4 联汇总图 `docs/assets/rl_v08a_benchmark.png` 并新增 `ADR-032`。
-- **当前目标：** `v0.8a` 全路验收全绿，准备进入 **`v0.8b`**（Per-Slot 物理参数 + 域随机化 DR 跨雷诺数/跨攻角零样本泛化，收官后统一升至 `0.8.0`）。
+- **阶段：** **`v0.8.0` 正式封版（v0.8a + v0.8b 全部完成）**——统一升版至 **`0.8.0`**（`CMakeLists.txt`、`pyproject.toml`、`__init__.py`、`test_bindings.py`），完成 `IBatchedSolver` 轻量每槽物理参数（`nu[b]` / `u_inlet[b]`，0 新增模板、`nvcc --ptxas-options=-v` 实测全核 **0 字节 stack frame / 0 字节 local spill**）、全 4 套后端（2D/3D CPU & CUDA 单实例 + 2D 批量）两阶段无数据竞争热启动邻域流体外推 Refill、全 **9/9 环境**可选 Bouzidi 二阶曲边界补齐（含纯 NumPy `wing3d_curved_links`）、以及 RTX 4070 Ti SUPER CUDA 3 种子跨雷诺数/非定常阵风 GPU-Native DR 泛化与热启冲击抑制基准：单次 GPU 发射并行演化 `B=16` 槽 $Re_b \in [100, 600]$ + $\pm 12\%$ 阵风吞吐 **`1,102.0 env steps/s`**（相对固定 $Re=200$ `1,123.4 sps` 仅 **1.9%** 开销），12 贴壁 $C_p$ 盲视策略跨 `Re ∈ [80, 800]` 10× 区间在 OOD `Re=800` 实现唯一正升力抑制（`+3.8%` vs. Specialist 恶化 `-15.7%`，阻力方差降 `3.8×`）并稳过未见 $\pm 25\%$ 突发阵风（零发散）；热启动邻域 Refill 将 2D 翼型变形峰值压降压低 **`-47.6%`**、3D 机翼变形峰值压降 **`-12.8%`** 与 RMS 压降 **`-51.7%`**；导出并目检 `docs/assets/dr_generalization_v08b.png` 并新增 `ADR-033`。
+- **当前目标：** `v0.8.0` 正式封版，四路验收全绿，等待下一阶段里程碑规划。
 
 ## 2. Completed
 
@@ -126,12 +126,17 @@
   - **模块化 GPU-Native RL 核心（`examples/_rl_core/`，每文件 ≤ 400 行、纯 PyTorch 零 SB3）**：`distributions.py`（数值稳定 pre-tanh `TanhNormal`、`ScaledBeta`、`RunningReturnNormalizer`、精确对合 $\mathcal{P}^2=I$ `ReflectionOp`）、`models.py` + `ppo_v2.py` + `_ppo_rollout.py`（Asymmetric Tanh MLP/GRU-PPO、单次 `2B` 融合奇对称等变 `< 1e-6`、气动力加权 GRU 物理重建辅助头与全回合 BPTT）、`replay_buffer.py` + `sac_batched.py`（全显存环形缓冲、`SAME_STEP` `final_*_gpu` 替换与 `terminated`-only 掩码、Twin-Q + Polyak + 自动 `log_alpha` + 可选等变 Actor）。
   - **纯 NumPy ERA/OKID-LQG 基线（`examples/_rl_core/era_lqg.py` + `_era_sysid.py`）**：零 `torch`/零 `scipy`，实现 SDA `solve_dare_numpy`（残差 `< 1e-12`）、跨回合安全 POD-OKID/ERA 辨识（合成特征值误差 `< 1e-4`、`rho(A)<1`）与稳态 Kalman-LQR 闭环控制器。
   - **三大严格 Held-Out GPU 科研基准、4 联图与验收（`examples/benchmark_rl_v08a.py` + `_rl_v08a_{eval,viz}.py` + `tests/python/test_rl_v08a.py` + `ADR-032`）**：RTX 4070 Ti SUPER CUDA 3 种子实测 `Re=100` Equiv. Batched SAC **`+12.15±0.01`** 击败 13D CEM（`+11.74`）；`Re=800` LES 12 贴壁 $C_p$ 洁净下 Asym. SAC **`+11.57±2.25`** / Asym. GRU+Aux **`+10.00±0.21`**（$R^2(C_l)=0.838, R^2(C_d)=0.518$）、含噪 $\sigma=0.50$ 下 Asym. GRU+Aux **`+4.33±1.77`** 夺冠；`AoA=20°` 失速翼型 Asym. SAC **`+86.09±1.73`**（`Cl +67.3%, L/D=3.02`）与 Asym. GRU+Aux **`+67.01±2.69`**（`L/D=3.01`）双双超越开环 $F^+=0.65$（`+63.09`）与 ERA-LQG（`+23.13`）；导出并目检 `docs/assets/rl_v08a_benchmark.png`。
-- **当前代码与测试状态：** `build/` 纯 CPU CTest（13/13）、`build-cuda/` CUDA CTest（15/15）、`ruff check python/ tests/ examples/` 与 `pytest tests/python/`（247/247）全部零告警全绿。
+- [x] **v0.8b（`v0.8.0` 正式封版：`IBatchedSolver` 每槽 `nu`/`u_inlet` + 跨 $Re$/阵风 GPU-Native DR + 无竞争邻域 Refill + 全 9 环境 Bouzidi 补齐）**：
+  - **每槽物理参数（`batched_solver_interface.hpp` + `validation.hpp` + 2D CPU/CUDA 批量后端 + `batched_bridge.hpp`）**：最小新增 `set_slot_flow_params(nu_per_env, u_inlet_per_env, batch_size)`、`slot_nu()` 与 `slot_u_inlet()`（任一指针为 `nullptr` 回退 `config_` 默认，强异常安全校验）；CUDA 端懒分配 `O(B)` 16B 对齐 `SlotRelaxParams` 与 `d_slot_u_inlet`（`B=32` 仅 `640 B` 均匀读取、零新增模板），覆盖 `init_equilibrium` / `prologue` / `fused_step` / `epilogue` / `batched_curved` 全核，`restore_snapshot_masked` 保留当前每槽参数，`nvcc --ptxas-options=-v` 实测全部修改 `.cu` **0 字节 stack frame / 0 字节 local spill**。
+  - **两阶段无数据竞争热启动邻域 Refill（2D/3D CPU & CUDA 单实例 + 2D 批量）**：Pass 1 仅扫描持久流体 8/18 邻域（`old_mask[nb]==0 && new_mask[nb]==0`，绝对只读零竞态）取有限均值 `(rho_avg, u_avg)`（安全限幅 `|u_avg| < 0.35`）填充新暴露格，Pass 2 拷贝覆盖 `old_mask`；CPU vs. CUDA 逐场对齐 `< 5e-6`，`ChannelNoSlip` 变形实测 2D 翼型峰值 $|\Delta\rho|$ 降 **`-47.6%`**（`t=0` 降 `-100%`）、3D 机翼峰值降 **`-12.8%`**、RMS 降 **`-51.7%`**。
+  - **全 9/9 环境可选 Bouzidi 二阶曲边界补齐**：在 `curved_boundary.py` 新增并导出纯 NumPy 40 轮向量化二分 `wing3d_curved_links`，为剩余 6 个环境（`AirfoilOptEnv`、`CylinderAFCEnv`、`VectorizedCylinderAFCEnv`、`WakeControlEnv` 仅圆柱不误交直板、`Sphere3DAFCEnv`、`Wing3DOptEnv`）补齐向后兼容 `use_curved_boundary: bool = False`。
+  - **跨 $Re$ + 非定常阵风 GPU-Native DR 基准、测试与封版（`_afc_dr.py` + `benchmark_dr_v08b.py` + `_dr_viz.py` + `_refill_bench.py` + `test_per_slot_and_refill.cpp` + `test_v08b_dr_and_curved.py` + `ADR-033`）**：RTX 4070 Ti SUPER CUDA 3 种子实测 `B=16` 跨 `Re∈[100,600]` + `±12%` 阵风 DR 吞吐 **`1,102.0±5.2 env steps/s`**（仅 `1.9%` 开销）；Held-Out 7-$Re$ 扫频（`80..800`）中 DR GRU-PPO+Aux 盲视跨 10× 雷诺数自适应出力（`|a|=0.13→0.58`），在 `Re=300`（`Cl_rms -29.2%` vs `-11.6%`）与 OOD `Re=800`（唯一正抑升 `+3.8%` vs Specialist 恶化 `-15.7%`、阻力 std 缩 `3.8×`）胜出并稳过未见 `±25%` 突发阵风；导出并目检 `docs/assets/dr_generalization_v08b.png`，全仓版本同步至 **`0.8.0`**。
+- **当前代码与测试状态：** `build/` 纯 CPU CTest（14/14）、`-DENABLE_CUDA=OFF -DENABLE_OPENMP=OFF` 零告警 CTest（14/14）、`build-cuda/` CUDA CTest（16/16）、`ruff check python/ tests/ examples/` 与 `pytest tests/python/`（257/257）全部零告警全绿。
 
 ## 3. Next Up
 
-1. **v0.8b（规划中）**：2D 批量求解器 Per-Slot 物理参数与域随机化（DR）跨雷诺数/跨攻角零样本泛化训练，收官后统一升级版本号至 `0.8.0`。
+1. **`v0.9`（待规划）**：等待用户指定下一里程碑（如 3D 批量/多工况域随机化、可微/伴随梯度扩展或新工程气动应用）。
 
 ## 4. Open Questions / Blockers
 
-- 无阻塞；`v0.8a` 全链路开发、三大严格 Held-Out RTX 4070 Ti SUPER CUDA 基准与全量验收已完成。
+- 无阻塞；`v0.8.0`（`v0.8a` + `v0.8b`）全链路代码、RTX 4070 Ti SUPER CUDA 实测基准、可视化资产、文档与四路验收均已收官。

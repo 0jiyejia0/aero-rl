@@ -90,6 +90,33 @@ python examples/benchmark_rl_v08a.py --backend auto --seeds 0 1 2 --only c
 python examples/benchmark_rl_v08a.py --backend auto --only merge
 ```
 
+### Cross-Re & Unsteady-Gust GPU-Native Domain Randomization (`v0.8b`) + All-9-Env Bouzidi
+
+`IBatchedSolver.set_slot_flow_params(nu=..., u_inlet=...)` assigns independent per-slot viscosity and inlet speed in a single GPU launch (zero extra CUDA kernels, 0-byte local spill), exposed in `VectorizedCylinderAFCEnv` via `reynolds_range`, `gust_amp`, and `gust_period_steps`. Every Gymnasium environment in `aero_rl` (all 9/9) also supports optional 2nd-order Bouzidi curved boundaries via `use_curved_boundary=True` (default `False` on legacy envs for 100% backward compatibility):
+
+```python
+import numpy as np
+from aero_rl import VectorizedCylinderAFCEnv, Wing3DOptEnv
+
+# 16 parallel slots spanning Re in [100, 600] + +/-12% unsteady sinusoidal gusts + 2nd-order Bouzidi
+env = VectorizedCylinderAFCEnv(
+    num_envs=16, backend="cuda", probe_layout="surface", history_len=1,
+    collision="rr", smagorinsky_cs=0.14, use_curved_boundary=True,
+    return_privileged_state=True, reynolds_range=(100.0, 600.0),
+    gust_amp=0.12, gust_period_steps=40,
+)
+# Per-slot solver override directly via IBatchedSolver:
+# solver.set_slot_flow_params(nu=np.linspace(0.002, 0.016, 16, dtype=np.float32), u_inlet=None)
+
+# 3D finite-span wing with exact analytical wing3d_curved_links Bouzidi boundaries
+wing_env = Wing3DOptEnv(backend="auto", use_curved_boundary=True)
+```
+
+```bash
+# Full 3-seed Cross-Re [80..800] & +/-25% Gust DR Generalization + Hot-Start Refill Benchmark
+python examples/benchmark_dr_v08b.py --backend auto --seeds 0 1 2
+```
+
 ### High-AoA Stalled Airfoil Bouzidi DSJA Reattachment (Pure PyTorch, Zero SB3)
 
 ```bash
