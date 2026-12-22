@@ -53,6 +53,9 @@ python examples/wind_tunnel_stl.py --stl path/to/aston_martin_amr23.stl \
 # 2D/3D Sparse Bouzidi 2nd-order convergence & sub-grid drag smoothness verification
 python examples/demo_bouzidi_accuracy.py --backend auto
 
+# 2D/3D Non-reflecting NSCBC/Convective outlets, Vreman SGS & HRR collision benchmark
+python examples/benchmark_numerics_v09a.py --backend auto
+
 # 3D Ahmed Body multi-part slant-angle sweep (15/25/30/35 deg)
 python examples/demo_ahmed_body.py --backend auto --out-dir outputs/ahmed_body
 
@@ -110,6 +113,33 @@ env = VectorizedCylinderAFCEnv(
 
 # 3D finite-span wing with exact analytical wing3d_curved_links Bouzidi boundaries
 wing_env = Wing3DOptEnv(backend="auto", use_curved_boundary=True)
+```
+
+### Non-Reflecting Outlets (`NSCBC` / `Convective`), Vreman SGS & HRR Collision (`v0.9a`)
+
+All 2D/3D single-instance solvers (`create_solver`), 2D batched solvers (`create_batched_solver`), and `STLShapeOptEnv` expose backward-compatible CFD numerics options in `SolverConfig` (defaults remain `OutletModel.ZouHePressure`, `SubgridModel.Smagorinsky`, `CollisionModel.TRT`):
+
+```python
+from aero_rl import (
+    BoundaryCondition, CollisionModel, OutletModel,
+    STLShapeOptEnv, SolverConfig, SubgridModel, create_solver,
+)
+
+# 3D high-Re turbulent channel with zero near-wall spurious viscosity & non-reflecting east outlet
+cfg = SolverConfig(
+    nx=192, ny=64, nz=72, nu=0.0038, u_inlet=0.06,
+    collision=CollisionModel.HRR, hrr_sigma=0.98,
+    smagorinsky_cs=0.16, subgrid=SubgridModel.Vreman,
+    boundary=BoundaryCondition.ChannelMovingGround,
+    outlet=OutletModel.NSCBC, outlet_sigma=0.25,
+)
+solver = create_solver("cuda", cfg)
+
+# Directly enable NSCBC + Vreman + HRR inside STLShapeOptEnv (eliminates 1,330-step acoustic ringing)
+env = STLShapeOptEnv(
+    backend="cuda", collision=CollisionModel.HRR, subgrid=SubgridModel.Vreman,
+    outlet=OutletModel.NSCBC, outlet_sigma=0.25, sponge_width=0, sponge_strength=0.0,
+)
 ```
 
 ```bash

@@ -9,6 +9,7 @@
 #include "core/cpu/d3q19/boundaries.hpp"
 #include "core/cpu/d3q19/curved.hpp"
 #include "core/cpu/d3q19/forces.hpp"
+#include "core/cpu/d3q19/outlet.hpp"
 #include "core/cpu/omp_utils.hpp"
 
 namespace aero_rl::cpu::d3q19 {
@@ -392,6 +393,8 @@ ForceStats run_fused_driver_3d(
     CpuGrid3D& grid,
     Scalar rho0,
     Scalar u_inlet,
+    OutletModel outlet,
+    Scalar outlet_sigma,
     const CollideParams3D& params,
     std::size_t total_steps,
     std::size_t sample_window,
@@ -406,6 +409,11 @@ ForceStats run_fused_driver_3d(
     const bool periodic = (kBC == BoundaryCondition::Periodic);
     const std::size_t n_curved = grid.curved_cells.size();
     const bool has_curved = (n_curved > 0);
+    constexpr bool kIsChannel =
+        (kBC == BoundaryCondition::ChannelFreeSlip ||
+         kBC == BoundaryCondition::ChannelNoSlip ||
+         kBC == BoundaryCondition::ChannelMovingGround);
+    const bool has_custom_outlet = kIsChannel && (outlet != OutletModel::ZouHePressure);
     [[maybe_unused]] const int n_threads =
         choose_omp_threads(grid.num_cells, n_rows, /*is_3d=*/true);
 
@@ -538,6 +546,19 @@ ForceStats run_fused_driver_3d(
                         src_f, dst_f, grid, m, rho0, u_inlet, params, local_div);
                 }
             }
+            if (has_custom_outlet) {
+#ifdef _OPENMP
+#pragma omp barrier
+#pragma omp for schedule(static) nowait
+#endif
+                for (std::size_t r = 0; r < n_rows; ++r) {
+                    const auto z = static_cast<std::ptrdiff_t>(r / ny);
+                    const auto y = static_cast<std::ptrdiff_t>(r - static_cast<std::size_t>(z) * ny);
+                    east_outlet_fused_cell_3d<kMode, kBC, kMovingWall>(
+                        src_f, dst_f, grid, z, y, rho0, u_inlet, outlet, outlet_sigma, params,
+                        local_div);
+                }
+            }
             if (local_div != 0) {
                 step_diverged.store(1, std::memory_order_relaxed);
             }
@@ -578,6 +599,18 @@ ForceStats run_fused_driver_3d(
                 for (std::size_t m = 0; m < n_curved; ++m) {
                     curved_epilogue_cell_3d<kBC, kMovingWall>(
                         src_f, dst_f, grid, m, rho0, u_inlet, local_div);
+                }
+            }
+            if (has_custom_outlet) {
+#ifdef _OPENMP
+#pragma omp barrier
+#pragma omp for schedule(static) nowait
+#endif
+                for (std::size_t r = 0; r < n_rows; ++r) {
+                    const auto z = static_cast<std::ptrdiff_t>(r / ny);
+                    const auto y = static_cast<std::ptrdiff_t>(r - static_cast<std::size_t>(z) * ny);
+                    east_outlet_epilogue_cell_3d<kBC, kMovingWall>(
+                        src_f, dst_f, grid, z, y, rho0, u_inlet, outlet, outlet_sigma, local_div);
                 }
             }
             if (local_div != 0) {
@@ -668,24 +701,25 @@ ForceStats run_fused_driver_3d(
 template <bool kSampleForces, CollisionMode kMode, bool kMovingWall>
 ForceStats dispatch_bc_3d(
     CpuGrid3D& grid, BoundaryCondition bc, Scalar rho0, Scalar u_inlet,
+    OutletModel outlet, Scalar outlet_sigma,
     const CollideParams3D& params, std::size_t total_steps, std::size_t sample_window,
     std::size_t sample_stride, std::size_t& step_count, bool& diverged) noexcept {
     switch (bc) {
         case BoundaryCondition::ChannelFreeSlip:
             return run_fused_driver_3d<kSampleForces, kMode, BoundaryCondition::ChannelFreeSlip, kMovingWall>(
-                grid, rho0, u_inlet, params, total_steps, sample_window, sample_stride, step_count, diverged);
+                grid, rho0, u_inlet, outlet, outlet_sigma, params, total_steps, sample_window, sample_stride, step_count, diverged);
         case BoundaryCondition::ChannelNoSlip:
             return run_fused_driver_3d<kSampleForces, kMode, BoundaryCondition::ChannelNoSlip, kMovingWall>(
-                grid, rho0, u_inlet, params, total_steps, sample_window, sample_stride, step_count, diverged);
+                grid, rho0, u_inlet, outlet, outlet_sigma, params, total_steps, sample_window, sample_stride, step_count, diverged);
         case BoundaryCondition::Periodic:
             return run_fused_driver_3d<kSampleForces, kMode, BoundaryCondition::Periodic, kMovingWall>(
-                grid, rho0, u_inlet, params, total_steps, sample_window, sample_stride, step_count, diverged);
+                grid, rho0, u_inlet, outlet, outlet_sigma, params, total_steps, sample_window, sample_stride, step_count, diverged);
         case BoundaryCondition::ClosedBox:
             return run_fused_driver_3d<kSampleForces, kMode, BoundaryCondition::ClosedBox, kMovingWall>(
-                grid, rho0, u_inlet, params, total_steps, sample_window, sample_stride, step_count, diverged);
+                grid, rho0, u_inlet, outlet, outlet_sigma, params, total_steps, sample_window, sample_stride, step_count, diverged);
         case BoundaryCondition::ChannelMovingGround:
             return run_fused_driver_3d<kSampleForces, kMode, BoundaryCondition::ChannelMovingGround, kMovingWall>(
-                grid, rho0, u_inlet, params, total_steps, sample_window, sample_stride, step_count, diverged);
+                grid, rho0, u_inlet, outlet, outlet_sigma, params, total_steps, sample_window, sample_stride, step_count, diverged);
     }
     return ForceStats{0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, true};
 }
@@ -693,38 +727,39 @@ ForceStats dispatch_bc_3d(
 template <bool kSampleForces>
 ForceStats dispatch_all_3d(
     CpuGrid3D& grid, CollisionMode mode, BoundaryCondition bc, bool has_wall_velocity,
-    Scalar rho0, Scalar u_inlet, const CollideParams3D& params, std::size_t total_steps,
+    Scalar rho0, Scalar u_inlet, OutletModel outlet, Scalar outlet_sigma,
+    const CollideParams3D& params, std::size_t total_steps,
     std::size_t sample_window, std::size_t sample_stride,
     std::size_t& step_count, bool& diverged) noexcept {
     if (has_wall_velocity) {
         switch (mode) {
             case CollisionMode::Laminar:
                 return dispatch_bc_3d<kSampleForces, CollisionMode::Laminar, true>(
-                    grid, bc, rho0, u_inlet, params, total_steps, sample_window, sample_stride, step_count, diverged);
+                    grid, bc, rho0, u_inlet, outlet, outlet_sigma, params, total_steps, sample_window, sample_stride, step_count, diverged);
             case CollisionMode::Sponge:
                 return dispatch_bc_3d<kSampleForces, CollisionMode::Sponge, true>(
-                    grid, bc, rho0, u_inlet, params, total_steps, sample_window, sample_stride, step_count, diverged);
+                    grid, bc, rho0, u_inlet, outlet, outlet_sigma, params, total_steps, sample_window, sample_stride, step_count, diverged);
             case CollisionMode::Les:
                 return dispatch_bc_3d<kSampleForces, CollisionMode::Les, true>(
-                    grid, bc, rho0, u_inlet, params, total_steps, sample_window, sample_stride, step_count, diverged);
+                    grid, bc, rho0, u_inlet, outlet, outlet_sigma, params, total_steps, sample_window, sample_stride, step_count, diverged);
             case CollisionMode::RR:
                 return dispatch_bc_3d<kSampleForces, CollisionMode::RR, true>(
-                    grid, bc, rho0, u_inlet, params, total_steps, sample_window, sample_stride, step_count, diverged);
+                    grid, bc, rho0, u_inlet, outlet, outlet_sigma, params, total_steps, sample_window, sample_stride, step_count, diverged);
         }
     } else {
         switch (mode) {
             case CollisionMode::Laminar:
                 return dispatch_bc_3d<kSampleForces, CollisionMode::Laminar, false>(
-                    grid, bc, rho0, u_inlet, params, total_steps, sample_window, sample_stride, step_count, diverged);
+                    grid, bc, rho0, u_inlet, outlet, outlet_sigma, params, total_steps, sample_window, sample_stride, step_count, diverged);
             case CollisionMode::Sponge:
                 return dispatch_bc_3d<kSampleForces, CollisionMode::Sponge, false>(
-                    grid, bc, rho0, u_inlet, params, total_steps, sample_window, sample_stride, step_count, diverged);
+                    grid, bc, rho0, u_inlet, outlet, outlet_sigma, params, total_steps, sample_window, sample_stride, step_count, diverged);
             case CollisionMode::Les:
                 return dispatch_bc_3d<kSampleForces, CollisionMode::Les, false>(
-                    grid, bc, rho0, u_inlet, params, total_steps, sample_window, sample_stride, step_count, diverged);
+                    grid, bc, rho0, u_inlet, outlet, outlet_sigma, params, total_steps, sample_window, sample_stride, step_count, diverged);
             case CollisionMode::RR:
                 return dispatch_bc_3d<kSampleForces, CollisionMode::RR, false>(
-                    grid, bc, rho0, u_inlet, params, total_steps, sample_window, sample_stride, step_count, diverged);
+                    grid, bc, rho0, u_inlet, outlet, outlet_sigma, params, total_steps, sample_window, sample_stride, step_count, diverged);
         }
     }
     return ForceStats{0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, true};
@@ -734,21 +769,23 @@ ForceStats dispatch_all_3d(
 
 void run_fused_steps_3d(
     CpuGrid3D& grid, CollisionMode mode, BoundaryCondition boundary, bool has_wall_velocity,
-    Scalar rho0, Scalar u_inlet, const CollideParams3D& params, std::size_t n_steps,
+    Scalar rho0, Scalar u_inlet, OutletModel outlet, Scalar outlet_sigma,
+    const CollideParams3D& params, std::size_t n_steps,
     std::size_t& step_count, bool& diverged) noexcept {
     (void)dispatch_all_3d<false>(
-        grid, mode, boundary, has_wall_velocity, rho0, u_inlet, params, n_steps, 0, 1,
-        step_count, diverged);
+        grid, mode, boundary, has_wall_velocity, rho0, u_inlet, outlet, outlet_sigma,
+        params, n_steps, 0, 1, step_count, diverged);
 }
 
 ForceStats run_fused_step_and_sample_3d(
     CpuGrid3D& grid, CollisionMode mode, BoundaryCondition boundary, bool has_wall_velocity,
-    Scalar rho0, Scalar u_inlet, const CollideParams3D& params, std::size_t total_steps,
+    Scalar rho0, Scalar u_inlet, OutletModel outlet, Scalar outlet_sigma,
+    const CollideParams3D& params, std::size_t total_steps,
     std::size_t sample_window, std::size_t sample_stride,
     std::size_t& step_count, bool& diverged) noexcept {
     return dispatch_all_3d<true>(
-        grid, mode, boundary, has_wall_velocity, rho0, u_inlet, params,
-        total_steps, sample_window, sample_stride, step_count, diverged);
+        grid, mode, boundary, has_wall_velocity, rho0, u_inlet, outlet, outlet_sigma,
+        params, total_steps, sample_window, sample_stride, step_count, diverged);
 }
 
 } // namespace aero_rl::cpu::d3q19

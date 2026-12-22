@@ -1,0 +1,223 @@
+#pragma once
+
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+
+#include <cuda_runtime.h>
+
+#include "core/cuda/d2q9/device_ops.cuh"
+#include "core/solver_interface.hpp"
+
+namespace aero_rl::cuda {
+
+enum class GradMode2D : std::uint8_t {
+    TrtBgkVreman,
+    RrVreman,
+    Hrr,
+};
+
+template <bool kPeriodic>
+__device__ inline void compute_vel_grad_2d_dev(
+    const Scalar* __restrict__ ux,
+    const Scalar* __restrict__ uy,
+    const std::uint8_t* __restrict__ mask,
+    int nx,
+    int ny,
+    int x,
+    int y,
+    std::size_t idx,
+    Scalar& a11, Scalar& a12,
+    Scalar& a21, Scalar& a22) {
+    const Scalar ux_c = ux[idx];
+    const Scalar uy_c = uy[idx];
+    const std::size_t row = static_cast<std::size_t>(y) * static_cast<std::size_t>(nx);
+
+    const int xm = (x > 0) ? (x - 1) : (kPeriodic ? (nx - 1) : -1);
+    const int xp = (x + 1 < nx) ? (x + 1) : (kPeriodic ? 0 : -1);
+    const std::size_t im_x = (xm >= 0) ? (row + static_cast<std::size_t>(xm)) : 0;
+    const std::size_t ip_x = (xp >= 0) ? (row + static_cast<std::size_t>(xp)) : 0;
+    const bool has_xm = (xm >= 0) && (mask[im_x] == 0);
+    const bool has_xp = (xp >= 0) && (mask[ip_x] == 0);
+    if (has_xm && has_xp) {
+        a11 = 0.5f * (ux[ip_x] - ux[im_x]);
+        a12 = 0.5f * (uy[ip_x] - uy[im_x]);
+    } else if (has_xp) {
+        a11 = ux[ip_x] - ux_c;
+        a12 = uy[ip_x] - uy_c;
+    } else if (has_xm) {
+        a11 = ux_c - ux[im_x];
+        a12 = uy_c - uy[im_x];
+    } else {
+        a11 = 0.0f;
+        a12 = 0.0f;
+    }
+
+    const int ym = (y > 0) ? (y - 1) : (kPeriodic ? (ny - 1) : -1);
+    const int yp = (y + 1 < ny) ? (y + 1) : (kPeriodic ? 0 : -1);
+    const std::size_t im_y =
+        (ym >= 0) ? (static_cast<std::size_t>(ym) * static_cast<std::size_t>(nx) + static_cast<std::size_t>(x)) : 0;
+    const std::size_t ip_y =
+        (yp >= 0) ? (static_cast<std::size_t>(yp) * static_cast<std::size_t>(nx) + static_cast<std::size_t>(x)) : 0;
+    const bool has_ym = (ym >= 0) && (mask[im_y] == 0);
+    const bool has_yp = (yp >= 0) && (mask[ip_y] == 0);
+    if (has_ym && has_yp) {
+        a21 = 0.5f * (ux[ip_y] - ux[im_y]);
+        a22 = 0.5f * (uy[ip_y] - uy[im_y]);
+    } else if (has_yp) {
+        a21 = ux[ip_y] - ux_c;
+        a22 = uy[ip_y] - uy_c;
+    } else if (has_ym) {
+        a21 = ux_c - ux[im_y];
+        a22 = uy_c - uy[im_y];
+    } else {
+        a21 = 0.0f;
+        a22 = 0.0f;
+    }
+}
+
+// Shared 2D in-place velocity-gradient collision (Vreman SGS and/or HRR) for single & batched CUDA.
+template <bool kPeriodic, GradMode2D kMode>
+__device__ inline void grad_collide_cell_2d_dev(
+    Scalar* __restrict__ f_curr,
+    const Scalar* __restrict__ rho_arr,
+    const Scalar* __restrict__ ux_arr,
+    const Scalar* __restrict__ uy_arr,
+    const std::uint8_t* __restrict__ mask,
+    int nx,
+    int ny,
+    std::size_t n,
+    int x,
+    int y,
+    std::size_t idx,
+    const GradCollideParams& p) {
+    Scalar a11, a12, a21, a22;
+    compute_vel_grad_2d_dev<kPeriodic>(ux_arr, uy_arr, mask, nx, ny, x, y, idx, a11, a12, a21, a22);
+
+    Scalar delta_tau = 0.0f;
+    if (p.use_vreman) {
+        const Scalar alpha_sq = a11 * a11 + a12 * a12 + a21 * a21 + a22 * a22;
+        const Scalar det = a11 * a22 - a12 * a21;
+        const Scalar b_beta = det * det;
+        if (alpha_sq > 1e-20f && b_beta > 0.0f) {
+            delta_tau = 3.0f * p.vreman_cv * sqrtf(b_beta / alpha_sq);
+        }
+    }
+
+    const Scalar rho = rho_arr[idx];
+    const Scalar ux = ux_arr[idx];
+    const Scalar uy = uy_arr[idx];
+    const Scalar u_sq_term = 1.0f - 1.5f * (ux * ux + uy * uy);
+
+    Scalar f0 = f_curr[idx];
+    Scalar f1 = f_curr[1 * n + idx];
+    Scalar f2 = f_curr[2 * n + idx];
+    Scalar f3 = f_curr[3 * n + idx];
+    Scalar f4 = f_curr[4 * n + idx];
+    Scalar f5 = f_curr[5 * n + idx];
+    Scalar f6 = f_curr[6 * n + idx];
+    Scalar f7 = f_curr[7 * n + idx];
+    Scalar f8 = f_curr[8 * n + idx];
+
+    if constexpr (kMode == GradMode2D::RrVreman || kMode == GradMode2D::Hrr) {
+        const Scalar w1_rho = kW[1] * rho;
+        const Scalar w5_rho = kW[5] * rho;
+        const Scalar cu5 = ux + uy;
+        const Scalar cu6 = -ux + uy;
+
+        const Scalar fp0 = 0.5f * (f1 + f3) - w1_rho * (u_sq_term + 4.5f * ux * ux);
+        const Scalar fp1 = 0.5f * (f2 + f4) - w1_rho * (u_sq_term + 4.5f * uy * uy);
+        const Scalar fp2 = 0.5f * (f5 + f7) - w5_rho * (u_sq_term + 4.5f * cu5 * cu5);
+        const Scalar fp3 = 0.5f * (f6 + f8) - w5_rho * (u_sq_term + 4.5f * cu6 * cu6);
+
+        Scalar pi_xx = 2.0f * (fp0 + fp2 + fp3);
+        Scalar pi_yy = 2.0f * (fp1 + fp2 + fp3);
+        Scalar pi_xy = 2.0f * (fp2 - fp3);
+
+        if constexpr (kMode == GradMode2D::Hrr) {
+            if (!p.use_vreman && p.smag_coeff > 0.0f) {
+                const Scalar q_neq = sqrtf(pi_xx * pi_xx + pi_yy * pi_yy + 2.0f * pi_xy * pi_xy);
+                const Scalar inv_rho = (rho > 0.0f) ? (1.0f / rho) : 0.0f;
+                const Scalar smag_term = p.smag_coeff * q_neq * inv_rho;
+                const Scalar root = sqrtf(p.tau0 * p.tau0 + smag_term);
+                delta_tau = smag_term / (2.0f * (p.tau0 + root));
+            }
+        }
+        if (p.sponge_strength > 0.0f && x >= p.sponge_x0) {
+            const Scalar s = static_cast<Scalar>(x - p.sponge_x0) * p.sponge_inv_w;
+            delta_tau += p.sponge_strength * s * s;
+        }
+        const Scalar tau_eff = p.tau0 + delta_tau;
+        const Scalar omega_eff = (delta_tau > 0.0f) ? (1.0f / tau_eff) : p.wp;
+        const Scalar one_m_w = 1.0f - omega_eff;
+
+        if constexpr (kMode == GradMode2D::Hrr) {
+            const Scalar fd_scale = -(2.0f / 3.0f) * rho * tau_eff;
+            const Scalar s_xy = 0.5f * (a12 + a21);
+            const Scalar sig = p.hrr_sigma;
+            const Scalar one_m_sig = 1.0f - sig;
+            pi_xx = sig * pi_xx + one_m_sig * (fd_scale * a11);
+            pi_yy = sig * pi_yy + one_m_sig * (fd_scale * a22);
+            pi_xy = sig * pi_xy + one_m_sig * (fd_scale * s_xy);
+        }
+
+        const Scalar a_xx = rho * ux * ux + one_m_w * pi_xx;
+        const Scalar a_yy = rho * uy * uy + one_m_w * pi_yy;
+        const Scalar a_xy = rho * ux * uy + one_m_w * pi_xy;
+        const Scalar b_xxy = rho * ux * ux * uy + one_m_w * (2.0f * ux * pi_xy + uy * pi_xx);
+        const Scalar b_xyy = rho * ux * uy * uy + one_m_w * (2.0f * uy * pi_xy + ux * pi_yy);
+
+        const Scalar a_sum = a_xx + a_yy;
+        const Scalar base = rho - 1.5f * a_sum;
+        f0 = kW[0] * base;
+
+        const Scalar e1 = kW[1] * (base + 4.5f * a_xx);
+        const Scalar o1 = (3.0f * kW[1]) * rho * ux - 0.5f * b_xyy;
+        f1 = e1 + o1;
+        f3 = e1 - o1;
+
+        const Scalar e2 = kW[2] * (base + 4.5f * a_yy);
+        const Scalar o2 = (3.0f * kW[2]) * rho * uy - 0.5f * b_xxy;
+        f2 = e2 + o2;
+        f4 = e2 - o2;
+
+        const Scalar e5 = kW[5] * (base + 4.5f * a_sum + 9.0f * a_xy);
+        const Scalar o5 = (3.0f * kW[5]) * rho * cu5 + 0.25f * (b_xyy + b_xxy);
+        f5 = e5 + o5;
+        f7 = e5 - o5;
+
+        const Scalar e6 = kW[6] * (base + 4.5f * a_sum - 9.0f * a_xy);
+        const Scalar o6 = (3.0f * kW[6]) * rho * cu6 + 0.25f * (-b_xyy + b_xxy);
+        f6 = e6 + o6;
+        f8 = e6 - o6;
+    } else {
+        if (p.sponge_strength > 0.0f && x >= p.sponge_x0) {
+            const Scalar s = static_cast<Scalar>(x - p.sponge_x0) * p.sponge_inv_w;
+            delta_tau += p.sponge_strength * s * s;
+        }
+        const Scalar wp_eff = (delta_tau > 0.0f) ? (1.0f / (p.tau0 + delta_tau)) : p.wp;
+        const Scalar wm_eff = p.is_trt
+            ? ((delta_tau > 0.0f)
+                   ? (1.0f / (p.trt_magic / (p.three_nu + delta_tau) + 0.5f))
+                   : p.wm)
+            : wp_eff;
+
+        f0 = f0 - wp_eff * (f0 - kW[0] * rho * u_sq_term);
+        relax_pair_2d<1>(f1, f3, rho, ux, uy, u_sq_term, wp_eff, wm_eff);
+        relax_pair_2d<2>(f2, f4, rho, ux, uy, u_sq_term, wp_eff, wm_eff);
+        relax_pair_2d<5>(f5, f7, rho, ux, uy, u_sq_term, wp_eff, wm_eff);
+        relax_pair_2d<6>(f6, f8, rho, ux, uy, u_sq_term, wp_eff, wm_eff);
+    }
+
+    f_curr[idx] = f0;
+    f_curr[1 * n + idx] = f1;
+    f_curr[2 * n + idx] = f2;
+    f_curr[3 * n + idx] = f3;
+    f_curr[4 * n + idx] = f4;
+    f_curr[5 * n + idx] = f5;
+    f_curr[6 * n + idx] = f6;
+    f_curr[7 * n + idx] = f7;
+    f_curr[8 * n + idx] = f8;
+}
+
+} // namespace aero_rl::cuda

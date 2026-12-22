@@ -97,6 +97,9 @@ private:
     BatchedCudaBuffers buffers_;
     CollisionMode collision_mode_ = CollisionMode::Laminar;
     CollideParams collide_params_{};
+    GradCollideParams grad_params_{};
+    bool use_custom_outlet_ = false;
+    bool use_grad_step_ = false;
 
     // Host mirrors of active per-slot flow parameters (defaulted to config_.nu / config_.u_inlet).
     std::vector<Scalar> slot_nu_;

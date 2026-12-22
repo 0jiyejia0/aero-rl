@@ -28,6 +28,23 @@ struct CollideParams3D {
     bool is_trt = true;
 };
 
+struct GradCollideParams3D {
+    Scalar tau0 = 1.0f;
+    Scalar three_nu = 0.0f;
+    Scalar wp = 1.0f;
+    Scalar wm = 1.0f;
+    Scalar smag_coeff = 0.0f;
+    Scalar vreman_cv = 0.0f;
+    Scalar hrr_sigma = 0.98f;
+    Scalar trt_magic = 0.25f;
+    int sponge_x0 = 0;
+    Scalar sponge_inv_w = 0.0f;
+    Scalar sponge_strength = 0.0f;
+    CollisionModel collision = CollisionModel::TRT;
+    bool is_trt = true;
+    bool use_vreman = false;
+};
+
 // Pure C++-callable launchers defined in kernels.cu, fused_step.cu, boundaries.cu, reductions.cu.
 void launch_init_equilibrium_3d(const CudaBuffers3D& buf, Scalar rho0, Scalar u_inlet);
 void launch_apply_mask_3d(const CudaBuffers3D& buf, BoundaryCondition boundary, Scalar rho0);
@@ -120,5 +137,31 @@ void launch_curved_body_wrenches_delta_3d(
     double ref_x,
     double ref_y,
     double ref_z);
+
+// Sparse 3D east-outlet overwrite launchers (x = nx - 1: NSCBC & Convective).
+void launch_east_outlet_fused_3d(
+    const CudaBuffers3D& buf,
+    CollisionMode mode,
+    BoundaryCondition boundary,
+    bool has_wall_velocity,
+    Scalar rho0,
+    Scalar u_inlet,
+    OutletModel outlet,
+    Scalar outlet_sigma,
+    const CollideParams3D& params);
+void launch_east_outlet_epilogue_3d(
+    const CudaBuffers3D& buf,
+    BoundaryCondition boundary,
+    bool has_wall_velocity,
+    Scalar rho0,
+    Scalar u_inlet,
+    OutletModel outlet,
+    Scalar outlet_sigma);
+
+// Two-stage 3D velocity-gradient collision launcher (Vreman SGS and/or HRR, 0 local spill).
+void launch_grad_collide_3d(
+    const CudaBuffers3D& buf,
+    BoundaryCondition boundary,
+    const GradCollideParams3D& params);
 
 } // namespace aero_rl::cuda::d3q19

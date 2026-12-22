@@ -4,8 +4,8 @@
 
 ## 1. Current Phase
 
-- **阶段：** **`v0.8.0` 正式封版（v0.8a + v0.8b 全部完成）**——统一升版至 **`0.8.0`**（`CMakeLists.txt`、`pyproject.toml`、`__init__.py`、`test_bindings.py`），完成 `IBatchedSolver` 轻量每槽物理参数（`nu[b]` / `u_inlet[b]`，0 新增模板、`nvcc --ptxas-options=-v` 实测全核 **0 字节 stack frame / 0 字节 local spill**）、全 4 套后端（2D/3D CPU & CUDA 单实例 + 2D 批量）两阶段无数据竞争热启动邻域流体外推 Refill、全 **9/9 环境**可选 Bouzidi 二阶曲边界补齐（含纯 NumPy `wing3d_curved_links`）、以及 RTX 4070 Ti SUPER CUDA 3 种子跨雷诺数/非定常阵风 GPU-Native DR 泛化与热启冲击抑制基准：单次 GPU 发射并行演化 `B=16` 槽 $Re_b \in [100, 600]$ + $\pm 12\%$ 阵风吞吐 **`1,102.0 env steps/s`**（相对固定 $Re=200$ `1,123.4 sps` 仅 **1.9%** 开销），12 贴壁 $C_p$ 盲视策略跨 `Re ∈ [80, 800]` 10× 区间在 OOD `Re=800` 实现唯一正升力抑制（`+3.8%` vs. Specialist 恶化 `-15.7%`，阻力方差降 `3.8×`）并稳过未见 $\pm 25\%$ 突发阵风（零发散）；热启动邻域 Refill 将 2D 翼型变形峰值压降压低 **`-47.6%`**、3D 机翼变形峰值压降 **`-12.8%`** 与 RMS 压降 **`-51.7%`**；导出并目检 `docs/assets/dr_generalization_v08b.png` 并新增 `ADR-033`。
-- **当前目标：** `v0.8.0` 正式封版，四路验收全绿，等待下一阶段里程碑规划。
+- **阶段：** **`v0.9a` 完成（CFD 数值算法强化：2D/3D 无反射特征东出口 NSCBC / Convective + 零近壁伪粘 Vreman 亚格子与混合递归正则化 HRR；版本号暂保持 `0.8.0`，待 `v0.9b` 收官后统一升至 `0.9.0`）**——保持既有全部 154 个单 Pass 融合 CUDA 热核零改动（0% 寄存器/MLUPS 回退）、全部 108 个新增 CUDA 核与 154 个既有热核经 `nvcc --ptxas-options=-v` 实测 **0 字节 stack frame / 0 字节 local spill** 且零额外全网格全局缓冲。RTX 4070 Ti SUPER CUDA 实测：`NSCBC` 在 2D/3D 声波脉冲中将东出口反射能量压低 **`164.9×` / `131.2×`**（幅值 `7.04% / 7.83%`），在 `192×64×72` 3D Fastback（`sponge=0`）中彻底消除 `1,330` 步纵波驻波并将尾窗 $C_d$ 标准差压低 **`5.9×`**（$\pm 5\%$ 收敛由 `> 4,400` 缩至 **`1,680` 步**）；`Vreman`（$C_s=0.18$）在 2D/3D 层流 Couette/Poiseuille 中保持精确零近壁伪粘（解析误差 `0.055%`, $\nu_{\text{app}}/\nu=0.997$ vs. 静态 Smagorinsky `0.699%` / `+8.2%` 伪摩阻）；`HRR + Vreman` 在 `2D Re=5,000` / `3D Re=2,000` 下稳健运行（`3D 128×64×64` `RR+Smag+NSCBC` **`2,982 MLUPS`**、`HRR+Vreman+NSCBC` **`1,573 MLUPS`**，2D 批量 `B=16` `HRR+Vreman+NSCBC` **`5,497 MLUPS`**），CPU vs. CUDA 逐场误差 **`6.0e-7 – 1.3e-6`**；导出并目检 `docs/assets/cfd_numerics_v09a.png` 并新增 `ADR-034`。
+- **当前目标：** `v0.9a` 五路验收全绿，准备进入 **`v0.9b`（B-Spline / CST 参数化 + CMA-ES 等优化收官并升版 `0.9.0`）**。
 
 ## 2. Completed
 
@@ -131,12 +131,17 @@
   - **两阶段无数据竞争热启动邻域 Refill（2D/3D CPU & CUDA 单实例 + 2D 批量）**：Pass 1 仅扫描持久流体 8/18 邻域（`old_mask[nb]==0 && new_mask[nb]==0`，绝对只读零竞态）取有限均值 `(rho_avg, u_avg)`（安全限幅 `|u_avg| < 0.35`）填充新暴露格，Pass 2 拷贝覆盖 `old_mask`；CPU vs. CUDA 逐场对齐 `< 5e-6`，`ChannelNoSlip` 变形实测 2D 翼型峰值 $|\Delta\rho|$ 降 **`-47.6%`**（`t=0` 降 `-100%`）、3D 机翼峰值降 **`-12.8%`**、RMS 降 **`-51.7%`**。
   - **全 9/9 环境可选 Bouzidi 二阶曲边界补齐**：在 `curved_boundary.py` 新增并导出纯 NumPy 40 轮向量化二分 `wing3d_curved_links`，为剩余 6 个环境（`AirfoilOptEnv`、`CylinderAFCEnv`、`VectorizedCylinderAFCEnv`、`WakeControlEnv` 仅圆柱不误交直板、`Sphere3DAFCEnv`、`Wing3DOptEnv`）补齐向后兼容 `use_curved_boundary: bool = False`。
   - **跨 $Re$ + 非定常阵风 GPU-Native DR 基准、测试与封版（`_afc_dr.py` + `benchmark_dr_v08b.py` + `_dr_viz.py` + `_refill_bench.py` + `test_per_slot_and_refill.cpp` + `test_v08b_dr_and_curved.py` + `ADR-033`）**：RTX 4070 Ti SUPER CUDA 3 种子实测 `B=16` 跨 `Re∈[100,600]` + `±12%` 阵风 DR 吞吐 **`1,102.0±5.2 env steps/s`**（仅 `1.9%` 开销）；Held-Out 7-$Re$ 扫频（`80..800`）中 DR GRU-PPO+Aux 盲视跨 10× 雷诺数自适应出力（`|a|=0.13→0.58`），在 `Re=300`（`Cl_rms -29.2%` vs `-11.6%`）与 OOD `Re=800`（唯一正抑升 `+3.8%` vs Specialist 恶化 `-15.7%`、阻力 std 缩 `3.8×`）胜出并稳过未见 `±25%` 突发阵风；导出并目检 `docs/assets/dr_generalization_v08b.png`，全仓版本同步至 **`0.8.0`**。
-- **当前代码与测试状态：** `build/` 纯 CPU CTest（14/14）、`-DENABLE_CUDA=OFF -DENABLE_OPENMP=OFF` 零告警 CTest（14/14）、`build-cuda/` CUDA CTest（16/16）、`ruff check python/ tests/ examples/` 与 `pytest tests/python/`（257/257）全部零告警全绿。
+- [x] **v0.9a（CFD 数值算法强化：2D/3D 无反射特征东出口 NSCBC & Convective + 零近壁伪粘 Vreman 亚格子与 HRR 碰撞核）**：
+  - **最小接口与绑定扩展（`solver_interface.hpp` + `validation.hpp` + `module.cpp` + `__init__.py` + `stl_opt_env.py`）**：新增 `OutletModel { ZouHePressure, NSCBC, Convective }`、`SubgridModel { Smagorinsky, Vreman }` 与 `CollisionModel::HRR`，在 `SolverConfig` 末尾追加 `outlet`、`outlet_sigma = 0.25f`、`subgrid`、`hrr_sigma = 0.98f` 并严格校验范围；版本号暂保持 `0.8.0`；`STLShapeOptEnv` 新增向后兼容参数。
+  - **2D/3D（单实例 + 2D 批量）稀疏东边界无反射出口（`cpu/{d2q9,d3q19}/outlet.hpp` + `cuda/{d2q9,d3q19}/outlet.cu` + `cuda/d2q9/{outlet_ops.cuh,batched_outlet.cu}`）**：仅作用于 `x = nx - 1` 一列/一面、零额外全局显存、既有单 Pass 体融合核零改动；实现 Poinsot & Lele / Wissocq 1D LODI `NSCBC` + 守恒非平衡外推重构与 Lou et al. `Convective` 显式对流 + 微弱压力锚定，中间步/末步统一只读 `f_curr` 保障 `step(1)×N == step(N)` 位级一致且兼容 Bouzidi / 快照 / `step_masked` / L2 批分块 / 每槽 `u_inlet[b]`。
+  - **2D/3D（单实例 + 2D 批量）两阶段零额外缓冲 Vreman SGS & HRR 碰撞（`cpu/{d2q9,d3q19}/step_grad.*` + `cuda/{d2q9,d3q19}/grad_collide.cu` + `cuda/d2q9/{grad_ops.cuh,batched_grad_collide.cu}`）**：仅在启用 `Vreman`（$C_s > 0$）或 `HRR` 时路由至独立两阶段步进（阶段 1 流体单边/中心差分速度梯度 $\alpha_{ij}$ 就地计算 Vreman $\nu_t$ 与 HRR $\Pi^{\text{HRR}}$ 并写回 `f_curr`；阶段 2 复用既有 `epilogue_pull_macro` + 稀疏 Bouzidi + 稀疏东出口），同步将 `cuda/d2q9/batched_solver.cpp` 状态方法整洁拆出至 `batched_solver_state.cpp`；`nvcc --ptxas-options=-v` 实测全部 108 个新增 CUDA 核与 154 个既有热核 **0 字节 stack frame / 0 字节 local spill**。
+  - **物理校验、GPU 基准与文档（`test_numerics_v09a.cpp` + `test_numerics_v09a.py` + `benchmark_numerics_v09a.py` + `ADR-034`）**：RTX 4070 Ti SUPER CUDA 实测 `NSCBC` 将 2D/3D 声波反射能量压低 **`164.9×` / `131.2×`**（幅值 `7.04% / 7.83%`），`192×64×72` 3D Fastback（`sponge=0`）尾窗 $C_d$ 标准差压低 **`5.9×`**、$\pm 5\%$ 收敛缩至 **`1,680` 步**（vs. `Zou-He > 4,400`）；`Vreman` 在 2D/3D Couette/Poiseuille（$C_s=0.18$）精确零近壁伪粘（`0.055%` 误差 vs. `Smagorinsky 0.699%` 与 `+8.2%` 伪摩阻）；`3D 128×64×64` `RR+Smag+NSCBC` **`2,982 MLUPS`**、`HRR+Vreman+NSCBC` **`1,573 MLUPS`**，CPU/CUDA 逐场误差 `< 1.3e-6`；导出并目检 `docs/assets/cfd_numerics_v09a.png`。
+- **当前代码与测试状态：** `build/` 纯 CPU CTest（15/15）、`-DENABLE_CUDA=OFF -DENABLE_OPENMP=OFF` 零告警 CTest（15/15）、`build-cuda/` CUDA CTest（17/17）、`ruff check python/ tests/ examples/` 与 `pytest tests/python/`（273/273）全部零告警全绿。
 
 ## 3. Next Up
 
-1. **`v0.9`（待规划）**：等待用户指定下一里程碑（如 3D 批量/多工况域随机化、可微/伴随梯度扩展或新工程气动应用）。
+1. **`v0.9b`（待启动）**：B-Spline / CST 参数化 + CMA-ES 等优化收官并统一升版至 `0.9.0`。
 
 ## 4. Open Questions / Blockers
 
-- 无阻塞；`v0.8.0`（`v0.8a` + `v0.8b`）全链路代码、RTX 4070 Ti SUPER CUDA 实测基准、可视化资产、文档与四路验收均已收官。
+- 无阻塞；`v0.9a` 全链路 C++/CUDA/Python 实现、0-spill 核验证、RTX 4070 Ti SUPER 实测基准、可视化资产、文档与五路验收均已收官。

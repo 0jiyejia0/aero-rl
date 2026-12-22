@@ -18,9 +18,11 @@ add_library(aero_rl_core STATIC
     src/core/cpu/d2q9/forces.cpp
     src/core/cpu/d2q9/solver.cpp
     src/core/cpu/d2q9/step_fused.cpp
+    src/core/cpu/d2q9/step_grad.cpp
     src/core/cpu/d3q19/forces.cpp
     src/core/cpu/d3q19/solver.cpp
     src/core/cpu/d3q19/step_fused.cpp
+    src/core/cpu/d3q19/step_grad.cpp
 )
 
 target_compile_features(aero_rl_core PUBLIC cxx_std_23)
@@ -60,19 +62,26 @@ if(ENABLE_CUDA)
     target_sources(aero_rl_core PRIVATE
         src/core/cuda/d2q9/batched_curved.cu
         src/core/cuda/d2q9/batched_fused_step.cu
+        src/core/cuda/d2q9/batched_grad_collide.cu
         src/core/cuda/d2q9/batched_kernels.cu
+        src/core/cuda/d2q9/batched_outlet.cu
         src/core/cuda/d2q9/batched_reductions.cu
         src/core/cuda/d2q9/batched_solver.cpp
+        src/core/cuda/d2q9/batched_solver_state.cpp
         src/core/cuda/d2q9/boundaries.cu
         src/core/cuda/d2q9/curved.cu
         src/core/cuda/d2q9/fused_step.cu
+        src/core/cuda/d2q9/grad_collide.cu
         src/core/cuda/d2q9/kernels.cu
+        src/core/cuda/d2q9/outlet.cu
         src/core/cuda/d2q9/reductions.cu
         src/core/cuda/d2q9/solver.cpp
         src/core/cuda/d3q19/boundaries.cu
         src/core/cuda/d3q19/curved.cu
         src/core/cuda/d3q19/fused_step.cu
+        src/core/cuda/d3q19/grad_collide.cu
         src/core/cuda/d3q19/kernels.cu
+        src/core/cuda/d3q19/outlet.cu
         src/core/cuda/d3q19/reductions.cu
         src/core/cuda/d3q19/solver.cpp
     )

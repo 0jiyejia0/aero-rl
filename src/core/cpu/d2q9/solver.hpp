@@ -8,6 +8,7 @@
 
 #include "core/cpu/d2q9/collide.hpp"
 #include "core/cpu/d2q9/grid.hpp"
+#include "core/cpu/d2q9/step_grad.hpp"
 #include "core/solver_interface.hpp"
 
 namespace aero_rl::cpu {
@@ -77,6 +78,8 @@ private:
     CpuGrid grid_;
     CollisionMode collision_mode_ = CollisionMode::Laminar;
     CollideParams collide_params_{};
+    GradCollideParams2D grad_params_{};
+    bool use_grad_step_ = false;
     std::size_t step_count_ = 0;
     bool diverged_ = false;
     bool has_wall_velocity_ = false;

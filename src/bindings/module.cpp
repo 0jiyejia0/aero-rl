@@ -28,8 +28,10 @@ using aero_rl::FieldView;
 using aero_rl::ForceResult;
 using aero_rl::ForceStats;
 using aero_rl::ISolver;
+using aero_rl::OutletModel;
 using aero_rl::Scalar;
 using aero_rl::SolverConfig;
+using aero_rl::SubgridModel;
 using aero_rl::WrenchResult;
 
 py::array_t<Scalar> make_readonly_view(const FieldView& view, py::handle owner) {
@@ -112,7 +114,17 @@ void bind_enums(py::module_& m) {
     py::enum_<CollisionModel>(m, "CollisionModel")
         .value("BGK", CollisionModel::BGK)
         .value("TRT", CollisionModel::TRT)
-        .value("RR", CollisionModel::RR);
+        .value("RR", CollisionModel::RR)
+        .value("HRR", CollisionModel::HRR);
+
+    py::enum_<OutletModel>(m, "OutletModel")
+        .value("ZouHePressure", OutletModel::ZouHePressure)
+        .value("NSCBC", OutletModel::NSCBC)
+        .value("Convective", OutletModel::Convective);
+
+    py::enum_<SubgridModel>(m, "SubgridModel")
+        .value("Smagorinsky", SubgridModel::Smagorinsky)
+        .value("Vreman", SubgridModel::Vreman);
 
     py::enum_<BoundaryCondition>(m, "BoundaryCondition")
         .value("ChannelFreeSlip", BoundaryCondition::ChannelFreeSlip)
@@ -129,10 +141,13 @@ void bind_structs(py::module_& m) {
             py::init([](std::size_t nx, std::size_t ny, Scalar nu, Scalar u_inlet, Scalar rho0,
                         CollisionModel collision, Scalar trt_magic, BoundaryCondition boundary,
                         std::size_t nz, Scalar smagorinsky_cs,
-                        std::size_t sponge_width, Scalar sponge_strength) {
+                        std::size_t sponge_width, Scalar sponge_strength,
+                        OutletModel outlet, Scalar outlet_sigma,
+                        SubgridModel subgrid, Scalar hrr_sigma) {
                 return SolverConfig{
                     nx, ny, nu, u_inlet, rho0, collision, trt_magic, boundary,
-                    nz, smagorinsky_cs, sponge_width, sponge_strength};
+                    nz, smagorinsky_cs, sponge_width, sponge_strength,
+                    outlet, outlet_sigma, subgrid, hrr_sigma};
             }),
             py::arg("nx") = defaults.nx,
             py::arg("ny") = defaults.ny,
@@ -145,7 +160,11 @@ void bind_structs(py::module_& m) {
             py::arg("nz") = defaults.nz,
             py::arg("smagorinsky_cs") = defaults.smagorinsky_cs,
             py::arg("sponge_width") = defaults.sponge_width,
-            py::arg("sponge_strength") = defaults.sponge_strength)
+            py::arg("sponge_strength") = defaults.sponge_strength,
+            py::arg("outlet") = defaults.outlet,
+            py::arg("outlet_sigma") = defaults.outlet_sigma,
+            py::arg("subgrid") = defaults.subgrid,
+            py::arg("hrr_sigma") = defaults.hrr_sigma)
         .def_readwrite("nx", &SolverConfig::nx)
         .def_readwrite("ny", &SolverConfig::ny)
         .def_readwrite("nz", &SolverConfig::nz)
@@ -158,13 +177,19 @@ void bind_structs(py::module_& m) {
         .def_readwrite("smagorinsky_cs", &SolverConfig::smagorinsky_cs)
         .def_readwrite("sponge_width", &SolverConfig::sponge_width)
         .def_readwrite("sponge_strength", &SolverConfig::sponge_strength)
+        .def_readwrite("outlet", &SolverConfig::outlet)
+        .def_readwrite("outlet_sigma", &SolverConfig::outlet_sigma)
+        .def_readwrite("subgrid", &SolverConfig::subgrid)
+        .def_readwrite("hrr_sigma", &SolverConfig::hrr_sigma)
         .def("__repr__", [](const SolverConfig& cfg) {
             std::ostringstream oss;
             oss << "SolverConfig(nx=" << cfg.nx << ", ny=" << cfg.ny << ", nz=" << cfg.nz
                 << ", nu=" << cfg.nu << ", u_inlet=" << cfg.u_inlet << ", rho0=" << cfg.rho0
                 << ", smagorinsky_cs=" << cfg.smagorinsky_cs
                 << ", sponge_width=" << cfg.sponge_width
-                << ", sponge_strength=" << cfg.sponge_strength << ")";
+                << ", sponge_strength=" << cfg.sponge_strength
+                << ", outlet_sigma=" << cfg.outlet_sigma
+                << ", hrr_sigma=" << cfg.hrr_sigma << ")";
             return oss.str();
         });
 

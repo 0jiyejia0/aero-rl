@@ -128,4 +128,44 @@ void launch_batched_restore_curved_snapshot_masked(
 
 void launch_batched_clear_curved_valid_masked(const BatchedCudaBuffers& buf);
 
+// Batched sparse east-outlet overwrite (NSCBC / Convective) and velocity-gradient Vreman/HRR launchers.
+void launch_batched_east_outlet_fused(
+    const BatchedCudaBuffers& buf,
+    const Scalar* f_curr,
+    Scalar* f_next,
+    CollisionMode mode,
+    BoundaryCondition boundary,
+    bool has_wall_velocity,
+    Scalar rho0,
+    Scalar u_inlet,
+    OutletModel outlet,
+    Scalar outlet_sigma,
+    const CollideParams& params,
+    bool use_active_mask,
+    std::size_t b_offset,
+    std::size_t b_count);
+
+void launch_batched_east_outlet_epilogue(
+    const BatchedCudaBuffers& buf,
+    const Scalar* f_curr,
+    Scalar* f_next,
+    BoundaryCondition boundary,
+    bool has_wall_velocity,
+    Scalar rho0,
+    Scalar u_inlet,
+    OutletModel outlet,
+    Scalar outlet_sigma,
+    bool use_active_mask,
+    std::size_t b_offset,
+    std::size_t b_count);
+
+void launch_batched_grad_collide(
+    const BatchedCudaBuffers& buf,
+    Scalar* f_curr,
+    BoundaryCondition boundary,
+    const GradCollideParams& params,
+    bool use_active_mask,
+    std::size_t b_offset,
+    std::size_t b_count);
+
 } // namespace aero_rl::cuda

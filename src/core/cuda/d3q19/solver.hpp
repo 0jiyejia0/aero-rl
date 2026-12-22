@@ -84,6 +84,9 @@ private:
     CudaBuffers3D buffers_;
     CollisionMode collision_mode_ = CollisionMode::Laminar;
     CollideParams3D collide_params_{};
+    GradCollideParams3D grad_params_{};
+    bool use_custom_outlet_ = false;
+    bool use_grad_step_ = false;
     std::size_t step_count_ = 0;
     // Host mirror of obstacle mask (1 B/cell) enables synchronous solid-cell validation without GPU sync.
     std::vector<std::uint8_t> h_mask_;

@@ -651,3 +651,36 @@ def test_benchmark_dr_v08b_smoke(tmp_path: Path) -> None:
     assert summary["refill_bench"]["wing_3d"]["step0_zero_init_max_drho"] > 0.0
     assert np.isfinite(summary["refill_bench"]["airfoil_2d"]["spike_reduction_pct"])
     assert np.isfinite(summary["refill_bench"]["wing_3d"]["rms_reduction_pct"])
+
+
+def test_benchmark_numerics_v09a_smoke(tmp_path: Path) -> None:
+    _ensure_examples_on_path()
+    import benchmark_numerics_v09a
+
+    fig_path = tmp_path / "cfd_numerics_v09a_smoke.png"
+    summary, saved = benchmark_numerics_v09a.run_benchmark(
+        backend="cpu",
+        bluff_grid=(48, 20, 22),
+        bluff_length=18.0,
+        bluff_stilt_diameter=0.10,
+        bluff_reynolds=80.0,
+        bluff_steps=40,
+        bluff_stride=10,
+        pois_nx=64,
+        pois_ny=10,
+        pois_steps=120,
+        perf_grid_2d=(32, 16),
+        perf_grid_3d=(16, 10, 10),
+        perf_grid_batched=(32, 16, 2),
+        perf_warmup=4,
+        perf_timed=8,
+        stab_steps_2d=20,
+        stab_steps_3d=12,
+        out_dir=tmp_path / "v09a_out",
+        fig_path=fig_path,
+    )
+    assert saved.exists() and saved.stat().st_size > 0
+    assert (tmp_path / "v09a_out" / "summary.json").exists()
+    assert summary["acoustic_2d"]["nscbc_energy_ratio"] > 15.0
+    assert summary["acoustic_3d"]["nscbc_energy_ratio"] > 15.0
+    assert summary["perf"]["mlups_3d"]["HRR + Vreman + NSCBC"] > 0.0

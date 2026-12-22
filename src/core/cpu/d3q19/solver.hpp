@@ -8,6 +8,7 @@
 
 #include "core/cpu/d3q19/collide.hpp"
 #include "core/cpu/d3q19/grid.hpp"
+#include "core/cpu/d3q19/step_grad.hpp"
 #include "core/solver_interface.hpp"
 
 namespace aero_rl::cpu::d3q19 {
@@ -73,6 +74,8 @@ private:
     CpuGrid3D grid_;
     CollisionMode collision_mode_ = CollisionMode::Laminar;
     CollideParams3D collide_params_{};
+    GradCollideParams3D grad_params_{};
+    bool use_grad_step_ = false;
     std::size_t step_count_ = 0;
     bool diverged_ = false;
     bool has_wall_velocity_ = false;

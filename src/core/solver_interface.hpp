@@ -21,6 +21,18 @@ enum class CollisionModel : std::uint8_t {
     BGK, // Single-relaxation-time (omega_minus == omega_plus)
     TRT, // Two-relaxation-time with tunable magic parameter Lambda
     RR,  // Local 3rd-order Recursive Regularized collision (compatible with LES & sponge)
+    HRR, // Hybrid Recursive Regularized (Jacob et al. 2018): sigma*Pi_LBM + (1-sigma)*Pi_FD
+};
+
+enum class OutletModel : std::uint8_t {
+    ZouHePressure, // Default constant-pressure Zou-He / Hecht-Harting east outlet
+    NSCBC,         // 1D LODI non-reflecting characteristic east outlet (Poinsot & Lele 1992)
+    Convective,    // Explicit convective outflow east outlet (Lou et al. 2013)
+};
+
+enum class SubgridModel : std::uint8_t {
+    Smagorinsky, // Static local strain-rate Smagorinsky eddy viscosity (default)
+    Vreman,      // Vreman (2004) velocity-gradient eddy viscosity (exact zero in laminar shear)
 };
 
 enum class BoundaryCondition : std::uint8_t {
@@ -53,9 +65,13 @@ struct SolverConfig {
     Scalar trt_magic = 0.25f; // Magic parameter Lambda = (tau_plus - 0.5) * (tau_minus - 0.5)
     BoundaryCondition boundary = BoundaryCondition::ChannelFreeSlip;
     std::size_t nz = 1;       // Grid depth: nz == 1 selects 2D D2Q9; nz >= 4 selects 3D D3Q19
-    Scalar smagorinsky_cs = 0.0f; // Smagorinsky LES constant C_s (0.0 disables subgrid model)
+    Scalar smagorinsky_cs = 0.0f; // Subgrid LES constant C_s (0.0 disables subgrid model)
     std::size_t sponge_width = 0; // East outlet sponge zone width in cells (0 disables)
     Scalar sponge_strength = 0.0f; // Peak quadratic viscosity boost Delta_tau at east outlet
+    OutletModel outlet = OutletModel::ZouHePressure; // East outlet model (active on Channel* BCs)
+    Scalar outlet_sigma = 0.25f; // Pressure anchor relaxation sigma >= 0 (NSCBC & Convective)
+    SubgridModel subgrid = SubgridModel::Smagorinsky; // Subgrid model when smagorinsky_cs > 0
+    Scalar hrr_sigma = 0.98f; // HRR blending weight sigma in [0, 1] (used when collision == HRR)
 };
 
 // Raw hydrodynamic force acting on solid obstacle cells (mask != 0) in lattice units.

@@ -17,19 +17,34 @@ inline constexpr Scalar kSmagPrefactor = Scalar{25.45584412271571f};
 // Maximum allowed moving-wall speed magnitude squared (|u_w| < 0.5, Ma < 0.866).
 inline constexpr Scalar kMaxWallSpeedSq = Scalar{0.25f};
 
-// Derived relaxation, Smagorinsky LES, and east-outlet sponge parameters shared by all backends.
+[[nodiscard]] inline constexpr bool is_channel_boundary(BoundaryCondition bc) noexcept {
+    return bc == BoundaryCondition::ChannelFreeSlip ||
+           bc == BoundaryCondition::ChannelNoSlip ||
+           bc == BoundaryCondition::ChannelMovingGround;
+}
+
+[[nodiscard]] inline constexpr bool uses_custom_east_outlet(const SolverConfig& cfg) noexcept {
+    return is_channel_boundary(cfg.boundary) && cfg.outlet != OutletModel::ZouHePressure;
+}
+
+// Derived relaxation, LES (Smagorinsky / Vreman), HRR, and east-outlet sponge parameters.
 struct RelaxationParams {
     Scalar tau0 = Scalar{1};
     Scalar three_nu = Scalar{0};
     Scalar omega_plus = Scalar{1};
     Scalar omega_minus = Scalar{1};
     Scalar smag_coeff = Scalar{0};
+    Scalar vreman_cv = Scalar{0};
+    Scalar hrr_sigma = Scalar{0.98f};
     std::size_t sponge_x0 = 0;
     Scalar sponge_inv_w = Scalar{0};
     Scalar sponge_strength = Scalar{0};
     bool is_trt = true;
     bool is_rr = false;
+    bool is_hrr = false;
     bool use_les = false;
+    bool use_vreman = false;
+    bool use_grad_step = false;
     bool use_sponge = false;
 };
 
@@ -40,6 +55,7 @@ struct RelaxationParams {
     p.omega_plus = Scalar{1} / p.tau0;
     p.is_trt = (cfg.collision == CollisionModel::TRT);
     p.is_rr = (cfg.collision == CollisionModel::RR);
+    p.is_hrr = (cfg.collision == CollisionModel::HRR);
     if (p.is_trt) {
         const Scalar tau_minus = cfg.trt_magic / p.three_nu + Scalar{0.5f};
         p.omega_minus = Scalar{1} / tau_minus;
@@ -47,7 +63,11 @@ struct RelaxationParams {
         p.omega_minus = p.omega_plus;
     }
     p.smag_coeff = kSmagPrefactor * cfg.smagorinsky_cs * cfg.smagorinsky_cs;
+    p.vreman_cv = Scalar{2.5f} * cfg.smagorinsky_cs * cfg.smagorinsky_cs;
+    p.hrr_sigma = cfg.hrr_sigma;
     p.use_les = (p.smag_coeff > Scalar{0});
+    p.use_vreman = (cfg.subgrid == SubgridModel::Vreman && cfg.smagorinsky_cs > Scalar{0});
+    p.use_grad_step = (p.is_hrr || p.use_vreman);
     if (cfg.sponge_width > 0 && cfg.sponge_strength > Scalar{0}) {
         p.sponge_x0 = cfg.nx - cfg.sponge_width;
         p.sponge_inv_w = Scalar{1} / static_cast<Scalar>(cfg.sponge_width);
@@ -93,6 +113,14 @@ inline void validate_solver_config(const SolverConfig& cfg, bool is_3d) {
     }
     if (!std::isfinite(cfg.sponge_strength) || cfg.sponge_strength < Scalar{0}) {
         throw std::invalid_argument("Sponge strength sponge_strength must be finite and >= 0.");
+    }
+    if (!std::isfinite(cfg.outlet_sigma) || cfg.outlet_sigma < Scalar{0}) {
+        throw std::invalid_argument(
+            "Outlet pressure anchor outlet_sigma must be finite and >= 0.");
+    }
+    if (!std::isfinite(cfg.hrr_sigma) || cfg.hrr_sigma < Scalar{0} || cfg.hrr_sigma > Scalar{1}) {
+        throw std::invalid_argument(
+            "HRR blending factor hrr_sigma must be finite and in [0, 1].");
     }
 }
 

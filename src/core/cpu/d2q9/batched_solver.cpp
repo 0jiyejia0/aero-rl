@@ -29,6 +29,21 @@ BatchedCpuSolver::BatchedCpuSolver(const SolverConfig& config, std::size_t batch
     collide_params_.sponge_strength = rp.sponge_strength;
     collide_params_.is_trt = rp.is_trt;
 
+    grad_params_.tau0 = rp.tau0;
+    grad_params_.three_nu = rp.three_nu;
+    grad_params_.wp = rp.omega_plus;
+    grad_params_.wm = rp.omega_minus;
+    grad_params_.smag_coeff = rp.smag_coeff;
+    grad_params_.vreman_cv = rp.vreman_cv;
+    grad_params_.hrr_sigma = rp.hrr_sigma;
+    grad_params_.trt_magic = config_.trt_magic;
+    grad_params_.sponge_x0 = rp.sponge_x0;
+    grad_params_.sponge_inv_w = rp.sponge_inv_w;
+    grad_params_.sponge_strength = rp.sponge_strength;
+    grad_params_.collision = config_.collision;
+    grad_params_.use_vreman = rp.use_vreman;
+    use_grad_step_ = rp.use_grad_step;
+
     if (rp.is_rr) {
         collision_mode_ = CollisionMode::RR;
     } else if (rp.use_les) {
@@ -62,6 +77,7 @@ BatchedCpuSolver::BatchedCpuSolver(const SolverConfig& config, std::size_t batch
     slot_nu_.assign(batch_size_, config_.nu);
     slot_u_inlet_.assign(batch_size_, config_.u_inlet);
     slot_collide_params_.assign(batch_size_, collide_params_);
+    slot_grad_params_.assign(batch_size_, grad_params_);
     step_counts_.assign(batch_size_, std::size_t{0});
     diverged_.assign(batch_size_, std::uint8_t{0});
 
@@ -288,6 +304,12 @@ void BatchedCpuSolver::set_slot_flow_params(
         cp.wp = rp_b.omega_plus;
         cp.wm = rp_b.omega_minus;
         slot_collide_params_[b] = cp;
+        GradCollideParams2D gp = grad_params_;
+        gp.tau0 = rp_b.tau0;
+        gp.three_nu = rp_b.three_nu;
+        gp.wp = rp_b.omega_plus;
+        gp.wm = rp_b.omega_minus;
+        slot_grad_params_[b] = gp;
         slot_u_inlet_[b] = (u_inlet_per_env != nullptr) ? u_inlet_per_env[b] : config_.u_inlet;
     }
 }
@@ -434,11 +456,19 @@ void BatchedCpuSolver::step_impl(
 
     if (active_count == 1) {
         bool slot_div = false;
-        run_fused_steps_2d(
-            slice_env(single_env), collision_mode_, config_.boundary,
-            env_has_wall_[single_env] != 0, config_.rho0, slot_u_inlet_[single_env],
-            slot_collide_params_[single_env], n_steps, step_counts_[single_env], slot_div,
-            /*use_omp=*/true);
+        if (use_grad_step_) {
+            run_grad_steps_2d(
+                slice_env(single_env), config_.boundary, env_has_wall_[single_env] != 0,
+                config_.rho0, slot_u_inlet_[single_env], config_.outlet, config_.outlet_sigma,
+                slot_grad_params_[single_env], n_steps, step_counts_[single_env], slot_div,
+                /*use_omp=*/true);
+        } else {
+            run_fused_steps_2d(
+                slice_env(single_env), collision_mode_, config_.boundary,
+                env_has_wall_[single_env] != 0, config_.rho0, slot_u_inlet_[single_env],
+                config_.outlet, config_.outlet_sigma, slot_collide_params_[single_env],
+                n_steps, step_counts_[single_env], slot_div, /*use_omp=*/true);
+        }
         if (slot_div) {
             diverged_[single_env] = 1;
             any_diverged_ = true;
@@ -461,10 +491,18 @@ void BatchedCpuSolver::step_impl(
             continue;
         }
         bool slot_div = false;
-        run_fused_steps_2d(
-            slice_env(b), collision_mode_, config_.boundary,
-            env_has_wall_[b] != 0, config_.rho0, slot_u_inlet_[b],
-            slot_collide_params_[b], n_steps, step_counts_[b], slot_div, /*use_omp=*/false);
+        if (use_grad_step_) {
+            run_grad_steps_2d(
+                slice_env(b), config_.boundary, env_has_wall_[b] != 0,
+                config_.rho0, slot_u_inlet_[b], config_.outlet, config_.outlet_sigma,
+                slot_grad_params_[b], n_steps, step_counts_[b], slot_div, /*use_omp=*/false);
+        } else {
+            run_fused_steps_2d(
+                slice_env(b), collision_mode_, config_.boundary,
+                env_has_wall_[b] != 0, config_.rho0, slot_u_inlet_[b],
+                config_.outlet, config_.outlet_sigma, slot_collide_params_[b],
+                n_steps, step_counts_[b], slot_div, /*use_omp=*/false);
+        }
         if (slot_div) {
             diverged_[b] = 1;
         } else if (has_curved) {
@@ -544,11 +582,18 @@ std::vector<ForceStats> BatchedCpuSolver::step_and_sample_forces(
 
     if (healthy_count == 1) {
         bool slot_div = false;
-        results[single_env] = run_fused_step_and_sample_2d(
-            slice_env(single_env), collision_mode_, config_.boundary,
-            env_has_wall_[single_env] != 0, config_.rho0, slot_u_inlet_[single_env],
-            slot_collide_params_[single_env], total_steps, sample_window, sample_stride,
-            step_counts_[single_env], slot_div, /*use_omp=*/true);
+        results[single_env] = use_grad_step_
+            ? run_grad_step_and_sample_2d(
+                  slice_env(single_env), config_.boundary, env_has_wall_[single_env] != 0,
+                  config_.rho0, slot_u_inlet_[single_env], config_.outlet, config_.outlet_sigma,
+                  slot_grad_params_[single_env], total_steps, sample_window, sample_stride,
+                  step_counts_[single_env], slot_div, /*use_omp=*/true)
+            : run_fused_step_and_sample_2d(
+                  slice_env(single_env), collision_mode_, config_.boundary,
+                  env_has_wall_[single_env] != 0, config_.rho0, slot_u_inlet_[single_env],
+                  config_.outlet, config_.outlet_sigma, slot_collide_params_[single_env],
+                  total_steps, sample_window, sample_stride,
+                  step_counts_[single_env], slot_div, /*use_omp=*/true);
         if (slot_div) {
             diverged_[single_env] = 1;
             any_diverged_ = true;
@@ -570,11 +615,18 @@ std::vector<ForceStats> BatchedCpuSolver::step_and_sample_forces(
             continue;
         }
         bool slot_div = false;
-        results[b] = run_fused_step_and_sample_2d(
-            slice_env(b), collision_mode_, config_.boundary,
-            env_has_wall_[b] != 0, config_.rho0, slot_u_inlet_[b],
-            slot_collide_params_[b], total_steps, sample_window, sample_stride,
-            step_counts_[b], slot_div, /*use_omp=*/false);
+        results[b] = use_grad_step_
+            ? run_grad_step_and_sample_2d(
+                  slice_env(b), config_.boundary, env_has_wall_[b] != 0,
+                  config_.rho0, slot_u_inlet_[b], config_.outlet, config_.outlet_sigma,
+                  slot_grad_params_[b], total_steps, sample_window, sample_stride,
+                  step_counts_[b], slot_div, /*use_omp=*/false)
+            : run_fused_step_and_sample_2d(
+                  slice_env(b), collision_mode_, config_.boundary,
+                  env_has_wall_[b] != 0, config_.rho0, slot_u_inlet_[b],
+                  config_.outlet, config_.outlet_sigma, slot_collide_params_[b],
+                  total_steps, sample_window, sample_stride,
+                  step_counts_[b], slot_div, /*use_omp=*/false);
         if (slot_div) {
             diverged_[b] = 1;
         } else if (has_curved) {

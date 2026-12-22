@@ -11,7 +11,14 @@ import numpy as np
 from gymnasium import spaces
 from numpy.typing import NDArray
 
-from aero_rl._core import BoundaryCondition, CollisionModel, SolverConfig, create_solver
+from aero_rl._core import (
+    BoundaryCondition,
+    CollisionModel,
+    OutletModel,
+    SolverConfig,
+    SubgridModel,
+    create_solver,
+)
 from aero_rl._stl_opt_utils import (
     build_stl_info,
     export_stl_opt_vtk,
@@ -54,6 +61,10 @@ class STLShapeOptEnv(gym.Env[dict[str, NDArray[np.float32]], NDArray[np.float32]
         sponge_strength: float = 0.6,
         collision: CollisionModel = CollisionModel.RR,
         boundary: BoundaryCondition | None = None,
+        outlet: OutletModel = OutletModel.ZouHePressure,
+        outlet_sigma: float = 0.25,
+        subgrid: SubgridModel = SubgridModel.Smagorinsky,
+        hrr_sigma: float = 0.98,
         base_mesh: TriangleMesh | None = None,
         fixed_parts: Sequence[tuple[TriangleMesh, int]] | None = None,
         ffd: FFDParameterization | None = None,
@@ -162,6 +173,10 @@ class STLShapeOptEnv(gym.Env[dict[str, NDArray[np.float32]], NDArray[np.float32]
             smagorinsky_cs=float(smagorinsky_cs),
             sponge_width=int(sponge_width),
             sponge_strength=float(sponge_strength),
+            outlet=outlet,
+            outlet_sigma=float(outlet_sigma),
+            subgrid=subgrid,
+            hrr_sigma=float(hrr_sigma),
         )
         self._solver = create_solver(self._backend, cfg)
         self._base_mask, self._base_links = self._build_mask_and_links(self._geom.base_mesh)

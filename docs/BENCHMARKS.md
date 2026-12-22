@@ -13,6 +13,7 @@ All measurements below were collected on WSL2 (Ubuntu 24.04) with an **Intel Cor
   - [3.4 High-AoA Stalled Airfoil Active Reattachment (Bouzidi DSJA, `v0.7.0`)](#34-high-aoa-stalled-airfoil-active-reattachment-bouzidi-dsja-v070)
   - [3.5 GPU-Native RL Core (`v0.8a`) vs. Pure-NumPy ERA/OKID-LQG (Held-Out Phases)](#35-gpu-native-rl-core-v08a-vs-pure-numpy-eraokid-lqg-held-out-phases)
   - [3.6 Cross-Re & Unsteady-Gust GPU-Native DR + Hot-Start Refill (`v0.8b`)](#36-cross-re--unsteady-gust-gpu-native-dr--hot-start-refill-v08b)
+- [4. CFD Numerics Strengthening: NSCBC/Convective Outlets, Vreman SGS & HRR (`v0.9a`)](#4-cfd-numerics-strengthening-nscbcconvective-outlets-vreman-sgs--hrr-v09a)
 
 ---
 
@@ -276,3 +277,40 @@ Using `IBatchedSolver::set_slot_flow_params(nu_b, u_inlet_b)` (`0`-byte CUDA loc
 | **2D NACA 0014 (`160×64`, `Re=100`, 20 cells)** — `t=0` / Peak `t=0..15` | `14.52` / `14.52` | **`0.00`** / **`7.61`** | **`-100%`** (`t=0`) / **`-47.6%`** peak |
 | **3D Finite-Span Wing (`96×48×48`, `Re=100`, 130 cells)** — Peak max $|\Delta\rho|$ | `20.73` (`t=0`) | **`18.07`** (`t=1`, `0.00` at `t=0`) | **`-12.8%`** peak |
 | **3D Finite-Span Wing (`96×48×48`, `Re=100`, 130 cells)** — Peak RMS $|\Delta\rho|$ | `18.98` (`t=0`) | **`9.16`** (`t=1`, `0.00` at `t=0`) | **`-51.7%`** RMS |
+
+---
+
+## 4. CFD Numerics Strengthening: NSCBC/Convective Outlets, Vreman SGS & HRR (`v0.9a`)
+
+![v0.9a Non-Reflecting Outlets, Vreman SGS and HRR Collision Benchmark](assets/cfd_numerics_v09a.png)
+
+Measured on RTX 4070 Ti SUPER CUDA (`examples/benchmark_numerics_v09a.py --backend cuda`, `sm_89`). All **108 new CUDA kernels** (`d2q9/{outlet,batched_outlet,grad_collide,batched_grad_collide}.cu`, `d3q19/{outlet,grad_collide}.cu`) and all **154 existing single-pass fused bulk kernels** (`d2q9/{fused_step,batched_fused_step}.cu`, `d3q19/fused_step.cu`) compile with **0 bytes stack frame / 0 bytes local memory spill** (`nvcc --ptxas-options=-v`), and CPU vs. CUDA parity across all 2D/3D combinations (with Bouzidi + `ChannelMovingGround` + `HRR` + `Vreman` + `NSCBC`/`Convective`) stays within **`5.96e-7 – 1.27e-6`** (`force_diff <= 5.0e-7`).
+
+### 4.1 Acoustic Pulse Reflection & 3D Fastback Bluff-Body Convergence (`sponge=0`)
+
+| Benchmark | `ZouHePressure` (default) | `Convective` (Lou et al. 2013) | `NSCBC` (LODI, $\sigma=0.25$) | `NSCBC` vs. `ZouHe` Gain |
+|---|---:|---:|---:|---:|
+| **2D Acoustic Pulse** — Reflected Energy $E_r / E_i$ (Amp.) | `81.79%` (`90.44%`) | `6.19%` (`24.88%`, `13.2×`) | **`0.496%`** (**`7.04%`**) | **`164.9×` lower energy** |
+| **3D Acoustic Pulse** — Reflected Energy $E_r / E_i$ (Amp.) | `80.38%` (`89.66%`) | `6.12%` (`24.74%`, `13.1×`) | **`0.613%`** (**`7.83%`**) | **`131.2×` lower energy** |
+| **3D Fastback (`192×64×72`, `Re=1000`, Bouzidi)** — Tail $\sigma(C_d)$ (220-step env.) | `0.1438` | **`0.0205`** (`7.0×`) | **`0.0245`** | **`5.9×` lower std** (`4.7×` ptp) |
+| **3D Fastback (`192×64×72`, $T_{\text{ac}}=1{,}330$)** — $\pm 5\%$ Settling Step | `> 4,400` | `1,700` | **`1,680`** | **`> 2.6×` faster settling** |
+
+### 4.2 Zero Near-Wall Spurious Viscosity (`Vreman` vs. `Smagorinsky`) & High-$Re$ CUDA Throughput
+
+2D developed Poiseuille (`140×12`, `ChannelNoSlip`, $Re=80$, $C_s=0.18$, `TRT` $\Lambda=3/16$):
+
+| Model | Max Velocity Error $|u - u_{\text{exact}}| / u_{\max}$ | Relative $L_2$ Error | Apparent Viscosity $\nu_{\text{app}} / \nu$ | 2D / 3D Couette Diff vs. $C_s=0$ |
+|---|---:|---:|---:|---:|
+| **Laminar ($C_s = 0.00$)** | `0.053%` | `0.047%` | `0.9978` | `0.0` (reference) |
+| **Vreman ($C_s = 0.18$)** | **`0.055%`** | **`0.049%`** | **`0.9970`** | **`0.0`** (exact $\nu_t \equiv 0$) |
+| **Static Smagorinsky ($C_s = 0.18$)** | `0.699%` (`12.7×` worse) | `0.586%` (`12.1×` worse) | `1.0784` (`+8.2%` friction) | `2.34e-4 / 1.85e-4` (transient) |
+
+RTX 4070 Ti SUPER CUDA sustained throughput (MLUPS, median of 3 runs) & high-$Re$ stability (`2D 192×96 Re=5,000` / `3D 80×40×40 Re=2,000`, `NSCBC`, `Cs=0.16`):
+
+| Configuration | 3D `128×64×64` (MLUPS) | 2D `512×256` (MLUPS) | 2D Batched `320×128, B=16` (MLUPS) | High-$Re$ `2D 5k / 3D 2k` | CUDA Regs & Spill (`ptxas -v`) |
+|---|---:|---:|---:|---|---|
+| **`TRT` (default, single-pass)** | `2,385.4` | `9,123.6` | `—` | Diverges at step 192 | `36–78` regs · **0 B spill** |
+| **`RR + Smag` (single-pass)** | **`3,149.4`** | **`10,510.2`** | **`13,813.8`** | Stable (`1,200 / 500`) | `36–78` regs · **0 B spill** |
+| **`RR + Smag + NSCBC` (sparse east)** | **`2,982.2`** (`5.3%` oh) | `5,424.3` | **`10,348.8`** | Stable (`1,200 / 500`) | `+47–102` regs · **0 B spill** |
+| **`RR + Vreman + NSCBC` (2-stage grad)** | **`1,550.8`** | `3,722.5` | `5,391.1` | Stable (`1,200 / 500`) | `37–70` regs · **0 B spill** |
+| **`HRR + Vreman + NSCBC` ($\sigma=0.98$)** | **`1,573.2`** | `3,569.1` | **`5,496.5`** | Stable (`1,200 / 500`) | `37–70` regs · **0 B spill** |

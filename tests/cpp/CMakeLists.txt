@@ -23,6 +23,7 @@ add_aero_rl_cpp_test(test_engineering_physics test_engineering_physics.cpp)
 add_aero_rl_cpp_test(test_bouzidi_curved_boundary test_bouzidi_curved_boundary.cpp)
 add_aero_rl_cpp_test(test_batched_bouzidi test_batched_bouzidi.cpp)
 add_aero_rl_cpp_test(test_per_slot_and_refill test_per_slot_and_refill.cpp)
+add_aero_rl_cpp_test(test_numerics_v09a test_numerics_v09a.cpp)
 
 if(ENABLE_CUDA)
     add_aero_rl_cpp_test(test_cpu_cuda_parity test_cpu_cuda_parity.cpp)

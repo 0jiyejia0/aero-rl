@@ -8,6 +8,7 @@
 #include "core/batched_solver_interface.hpp"
 #include "core/cpu/d2q9/collide.hpp"
 #include "core/cpu/d2q9/grid.hpp"
+#include "core/cpu/d2q9/step_grad.hpp"
 
 namespace aero_rl::cpu {
 
@@ -101,11 +102,14 @@ private:
 
     CollisionMode collision_mode_ = CollisionMode::Laminar;
     CollideParams collide_params_{};
+    GradCollideParams2D grad_params_{};
+    bool use_grad_step_ = false;
 
     // Per-slot physical flow parameter overrides (defaulted to config_.nu / config_.u_inlet).
     std::vector<Scalar> slot_nu_;
     std::vector<Scalar> slot_u_inlet_;
     std::vector<CollideParams> slot_collide_params_;
+    std::vector<GradCollideParams2D> slot_grad_params_;
 
     // Per-slot population arrays (enables O(1) independent buffer swaps in step_masked and L2 locality).
     std::vector<PopArrays2D> f_curr_;

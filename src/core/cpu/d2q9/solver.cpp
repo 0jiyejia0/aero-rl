@@ -25,6 +25,21 @@ CpuSolver::CpuSolver(const SolverConfig& config) : config_(config) {
     collide_params_.sponge_strength = rp.sponge_strength;
     collide_params_.is_trt = rp.is_trt;
 
+    grad_params_.tau0 = rp.tau0;
+    grad_params_.three_nu = rp.three_nu;
+    grad_params_.wp = rp.omega_plus;
+    grad_params_.wm = rp.omega_minus;
+    grad_params_.smag_coeff = rp.smag_coeff;
+    grad_params_.vreman_cv = rp.vreman_cv;
+    grad_params_.hrr_sigma = rp.hrr_sigma;
+    grad_params_.trt_magic = config_.trt_magic;
+    grad_params_.sponge_x0 = rp.sponge_x0;
+    grad_params_.sponge_inv_w = rp.sponge_inv_w;
+    grad_params_.sponge_strength = rp.sponge_strength;
+    grad_params_.collision = config_.collision;
+    grad_params_.use_vreman = rp.use_vreman;
+    use_grad_step_ = rp.use_grad_step;
+
     if (rp.is_rr) {
         collision_mode_ = CollisionMode::RR;
     } else if (rp.use_les) {
@@ -189,9 +204,17 @@ void CpuSolver::step(std::size_t n_steps) {
     if (diverged_ || n_steps == 0) {
         return;
     }
-    run_fused_steps_2d(
-        grid_.slice(), collision_mode_, config_.boundary, has_wall_velocity_,
-        config_.rho0, config_.u_inlet, collide_params_, n_steps, step_count_, diverged_);
+    if (use_grad_step_) {
+        run_grad_steps_2d(
+            grid_.slice(), config_.boundary, has_wall_velocity_,
+            config_.rho0, config_.u_inlet, config_.outlet, config_.outlet_sigma,
+            grad_params_, n_steps, step_count_, diverged_);
+    } else {
+        run_fused_steps_2d(
+            grid_.slice(), collision_mode_, config_.boundary, has_wall_velocity_,
+            config_.rho0, config_.u_inlet, config_.outlet, config_.outlet_sigma,
+            collide_params_, n_steps, step_count_, diverged_);
+    }
     if (!diverged_ && !grid_.curved_cells.empty()) {
         curved_f_star_valid_ = true;
     }
@@ -268,10 +291,15 @@ ForceStats CpuSolver::step_and_sample_forces(
     if (diverged_) {
         return ForceStats{0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, true};
     }
-    const ForceStats stats = run_fused_step_and_sample_2d(
-        grid_.slice(), collision_mode_, config_.boundary, has_wall_velocity_,
-        config_.rho0, config_.u_inlet, collide_params_,
-        total_steps, sample_window, sample_stride, step_count_, diverged_);
+    const ForceStats stats = use_grad_step_
+        ? run_grad_step_and_sample_2d(
+              grid_.slice(), config_.boundary, has_wall_velocity_,
+              config_.rho0, config_.u_inlet, config_.outlet, config_.outlet_sigma,
+              grad_params_, total_steps, sample_window, sample_stride, step_count_, diverged_)
+        : run_fused_step_and_sample_2d(
+              grid_.slice(), collision_mode_, config_.boundary, has_wall_velocity_,
+              config_.rho0, config_.u_inlet, config_.outlet, config_.outlet_sigma,
+              collide_params_, total_steps, sample_window, sample_stride, step_count_, diverged_);
     if (!diverged_ && !grid_.curved_cells.empty()) {
         curved_f_star_valid_ = true;
     }
