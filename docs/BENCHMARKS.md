@@ -14,6 +14,7 @@ All measurements below were collected on WSL2 (Ubuntu 24.04) with an **Intel Cor
   - [3.5 GPU-Native RL Core (`v0.8a`) vs. Pure-NumPy ERA/OKID-LQG (Held-Out Phases)](#35-gpu-native-rl-core-v08a-vs-pure-numpy-eraokid-lqg-held-out-phases)
   - [3.6 Cross-Re & Unsteady-Gust GPU-Native DR + Hot-Start Refill (`v0.8b`)](#36-cross-re--unsteady-gust-gpu-native-dr--hot-start-refill-v08b)
 - [4. CFD Numerics Strengthening: NSCBC/Convective Outlets, Vreman SGS & HRR (`v0.9a`)](#4-cfd-numerics-strengthening-nscbcconvective-outlets-vreman-sgs--hrr-v09a)
+- [5. Black-Box Shape Optimization: 2D CST & 3D Local B-Spline FFD (`v0.9b`)](#5-black-box-shape-optimization-2d-cst--3d-local-b-spline-ffd-v09b)
 
 ---
 
@@ -314,3 +315,36 @@ RTX 4070 Ti SUPER CUDA sustained throughput (MLUPS, median of 3 runs) & high-$Re
 | **`RR + Smag + NSCBC` (sparse east)** | **`2,982.2`** (`5.3%` oh) | `5,424.3` | **`10,348.8`** | Stable (`1,200 / 500`) | `+47–102` regs · **0 B spill** |
 | **`RR + Vreman + NSCBC` (2-stage grad)** | **`1,550.8`** | `3,722.5` | `5,391.1` | Stable (`1,200 / 500`) | `37–70` regs · **0 B spill** |
 | **`HRR + Vreman + NSCBC` ($\sigma=0.98$)** | **`1,573.2`** | `3,569.1` | **`5,496.5`** | Stable (`1,200 / 500`) | `37–70` regs · **0 B spill** |
+
+---
+
+## 5. Black-Box Shape Optimization: 2D CST & 3D Local B-Spline FFD (`v0.9b`)
+
+![v0.9b 2D CST and 3D Local B-Spline Shape Optimization Benchmark](assets/shape_opt_v09b.png)
+
+All runs below use zero-`scipy`/zero-`torch` pure-NumPy optimizers (`examples/_opt_core/`: `DiagonalCEM`, Hansen 2016 full-covariance `CMAES`, Matérn-5/2 `GPBayesianOptimizer`), equal CFD evaluation budgets, and independent cold-start verification (`examples/benchmark_shape_opt_v09b.py --backend cuda`, RTX 4070 Ti SUPER).
+
+### 5.1 Benchmark A — 2D CST vs. NACA4 Airfoil (`256×112`, `c=48`, `Re=300`, `Bouzidi + NSCBC`, $t_{\max} \ge 12\%$)
+
+Equal budget = `120` hot-start CFD evaluations (`24.0 s` total across all 5 runs); independent cold-start verification = `2,400` warmup + `1,000` averaging steps (locked chord, `|alpha| <= 15°`, `t_max >= 0.12`):
+
+| Method (Independent Cold-Start Verification) | $C_d$ | $C_l$ | $C_l / C_d$ (vs. NACA4) | Max Thickness $t_{\max}$ | $\alpha$ |
+|---|---:|---:|---:|---:|---:|
+| **Baseline NACA 0012** | `0.2569` | `0.0000` | `0.000` (`—`) | `12.0%` | `0.0°` |
+| **4D NACA4 CMA-ES** ($t \ge 12\%$) | `0.3891` | `+0.8312` | `2.136` (`—`) | `13.6%` | `+15.0°` |
+| **9D CST Diagonal CEM** | `0.4220` | `+1.0309` | **`2.443` (`+14.4%`)** | `12.1%` | `+14.7°` |
+| **9D CST Full-Cov CMA-ES** | **`0.4147`** | `+1.0003` | **`2.412` (`+12.9%`)** | `13.5%` | `+15.0°` |
+| **9D CST Matérn-5/2 GP-BO** *(best hot-start `2.79` at eval 40)* | `0.5130` | **`+1.1187`** | **`2.181` (`+2.1%`)** | `14.7%` | `+14.4°` |
+
+### 5.2 Benchmark B — 3D Local B-Spline FFD Fastback (`192×64×72`, `Re_L=1,000`, `Bouzidi + NSCBC`)
+
+- **NSCBC Per-Evaluation Speedup:** Eliminating the 1,330-step Zou-He longitudinal standing wave reduces evaluation steps from `1,560` (`ZouHe + Sponge`) to `640` (`NSCBC`, zero sponge), delivering a **`1.84×` real-hardware speedup** (`0.79 s → 0.43 s/eval`, full 4-method × 96-eval sweep in `198.2 s`).
+- Equal budget = `96` evaluations (`V/V_0 >= 90%`, `>= 2`-cell ground clearance, locked $A_{\text{ref},0}$ / $L_0$); independent cold-start 6-DoF verification = `2,400` warmup + `1,200` Ladd-paired averaging steps:
+
+| Method (Independent Cold-Start 6-DoF, `NSCBC`) | $C_d$ (Change) | $C_l$ | Pitch $C_{mz}$ | Volume $V / V_0$ |
+|---|---:|---:|---:|---:|
+| **Baseline (25° Fastback + 4 Stilts)** | `1.6573` (`+0.0%`) | `+0.8761` | `-0.2973` | `100.0%` |
+| **Global Bernstein 8D Diagonal CEM** | `1.5615` (`-5.8%`) | **`+0.7467`** | `-0.3417` | `90.0%` |
+| **Local B-Spline 16D Diagonal CEM** | `1.5791` (`-4.7%`) | `+0.8003` | **`-0.2956`** | `90.8%` |
+| **Local B-Spline 16D Full-Cov CMA-ES** | **`1.5430` (`-6.9%`)** | `+0.8046` | `-0.3490` | **`91.4%`** |
+| **Local B-Spline 16D Matérn-5/2 GP-BO** | `1.5958` (`-3.7%`) | `+0.7792` | `-0.3199` | `90.2%` |

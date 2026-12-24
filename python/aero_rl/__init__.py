@@ -19,6 +19,14 @@ from aero_rl._core import (
     create_solver,
 )
 from aero_rl.airfoil_stall_afc_env import AirfoilStallAFCEnv
+from aero_rl.cst import (
+    CSTAirfoilParams,
+    CSTSurface,
+    cst_airfoil_mask,
+    cst_curved_links,
+    cst_surface_coords,
+    fit_naca4_to_cst,
+)
 from aero_rl.curved_boundary import (
     box_channel_curved_links,
     cylinder_curved_links,
@@ -77,7 +85,7 @@ from aero_rl.vec_cylinder_afc_env import VectorizedCylinderAFCEnv
 from aero_rl.wake_env import WakeControlEnv
 from aero_rl.wing3d_env import Wing3DOptEnv
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 
 __all__ = [
     "AirfoilOptEnv",
@@ -85,6 +93,8 @@ __all__ = [
     "AirfoilStallAFCEnv",
     "BodyWrenchResult",
     "BoundaryCondition",
+    "CSTAirfoilParams",
+    "CSTSurface",
     "CollisionModel",
     "CylinderAFCEnv",
     "DeviceFieldView",
@@ -123,6 +133,9 @@ __all__ = [
     "compute_vorticity",
     "create_batched_solver",
     "create_solver",
+    "cst_airfoil_mask",
+    "cst_curved_links",
+    "cst_surface_coords",
     "cylinder_curved_links",
     "cylinder_mask",
     "cylinder_splitter_mask",
@@ -131,6 +144,7 @@ __all__ = [
     "export_solver_vti",
     "export_vti",
     "export_vtp",
+    "fit_naca4_to_cst",
     "load_stl",
     "make_fastback_body_meshes",
     "mesh_curved_links",

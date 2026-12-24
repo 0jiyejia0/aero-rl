@@ -4,8 +4,8 @@
 
 ## 1. Current Phase
 
-- **阶段：** **`v0.9a` 完成（CFD 数值算法强化：2D/3D 无反射特征东出口 NSCBC / Convective + 零近壁伪粘 Vreman 亚格子与混合递归正则化 HRR；版本号暂保持 `0.8.0`，待 `v0.9b` 收官后统一升至 `0.9.0`）**——保持既有全部 154 个单 Pass 融合 CUDA 热核零改动（0% 寄存器/MLUPS 回退）、全部 108 个新增 CUDA 核与 154 个既有热核经 `nvcc --ptxas-options=-v` 实测 **0 字节 stack frame / 0 字节 local spill** 且零额外全网格全局缓冲。RTX 4070 Ti SUPER CUDA 实测：`NSCBC` 在 2D/3D 声波脉冲中将东出口反射能量压低 **`164.9×` / `131.2×`**（幅值 `7.04% / 7.83%`），在 `192×64×72` 3D Fastback（`sponge=0`）中彻底消除 `1,330` 步纵波驻波并将尾窗 $C_d$ 标准差压低 **`5.9×`**（$\pm 5\%$ 收敛由 `> 4,400` 缩至 **`1,680` 步**）；`Vreman`（$C_s=0.18$）在 2D/3D 层流 Couette/Poiseuille 中保持精确零近壁伪粘（解析误差 `0.055%`, $\nu_{\text{app}}/\nu=0.997$ vs. 静态 Smagorinsky `0.699%` / `+8.2%` 伪摩阻）；`HRR + Vreman` 在 `2D Re=5,000` / `3D Re=2,000` 下稳健运行（`3D 128×64×64` `RR+Smag+NSCBC` **`2,982 MLUPS`**、`HRR+Vreman+NSCBC` **`1,573 MLUPS`**，2D 批量 `B=16` `HRR+Vreman+NSCBC` **`5,497 MLUPS`**），CPU vs. CUDA 逐场误差 **`6.0e-7 – 1.3e-6`**；导出并目检 `docs/assets/cfd_numerics_v09a.png` 并新增 `ADR-034`。
-- **当前目标：** `v0.9a` 五路验收全绿，准备进入 **`v0.9b`（B-Spline / CST 参数化 + CMA-ES 等优化收官并升版 `0.9.0`）**。
+- **阶段：** **`v0.9.0` 正式封版（`v0.9a` + `v0.9b` 全部完成）**——统一升版至 **`0.9.0`**（`CMakeLists.txt`、`pyproject.toml`、`__init__.py`、`test_bindings.py`、`test_numerics_v09a.py`），在严格零改动 `src/core/` 与 `src/bindings/`、零新增核心/优化器重依赖前提下交付纯 NumPy 局部支撑 3D Clamped B-Spline FFD（`FFDLattice3D(basis="bspline")`，支撑区外严格 `0.0`）、2D Kulfan CST 参数化与 40 轮向量化二分 Bouzidi `cst_curved_links`、`AirfoilOptEnv` CST/厚度防作弊/NSCBC 扩展，以及 `examples/_opt_core/` 纯 NumPy `DiagonalCEM` / Hansen 2016 全协方差 `CMAES` / Matérn-5/2 `GPBayesianOptimizer`。RTX 4070 Ti SUPER CUDA 实测：2D CST（`Re=300`, `Bouzidi + NSCBC`, $t_{\max} \ge 12\%$, `120` 次评估）全部三款 9D CST 均突破 4D NACA CMA-ES（`L/D=2.136`）达 **`2.443 / 2.412 / 2.181`**；3D Fastback（`192×64×72`, `Re_L=1000`, `Bouzidi + NSCBC` 零海绵）单次评估提速 **`1.84×`**（`0.79 s → 0.43 s/eval`），16D Local B-Spline 全协方差 CMA-ES 冷启动达 **`Cd = 1.5430 (-6.9%)`**（`V/V_0 = 91.4%`）击败 Global Bernstein 8D CEM（`-5.8%`）与 16D B-Spline CEM（`-4.7%`）；导出并目检 `docs/assets/shape_opt_v09b.png` 并新增 `ADR-035`。
+- **当前目标：** `v0.9.0` 正式封版，全路验收全绿，准备进入 **`v1.0` 开源发布打磨与生态完善**。
 
 ## 2. Completed
 
@@ -136,12 +136,17 @@
   - **2D/3D（单实例 + 2D 批量）稀疏东边界无反射出口（`cpu/{d2q9,d3q19}/outlet.hpp` + `cuda/{d2q9,d3q19}/outlet.cu` + `cuda/d2q9/{outlet_ops.cuh,batched_outlet.cu}`）**：仅作用于 `x = nx - 1` 一列/一面、零额外全局显存、既有单 Pass 体融合核零改动；实现 Poinsot & Lele / Wissocq 1D LODI `NSCBC` + 守恒非平衡外推重构与 Lou et al. `Convective` 显式对流 + 微弱压力锚定，中间步/末步统一只读 `f_curr` 保障 `step(1)×N == step(N)` 位级一致且兼容 Bouzidi / 快照 / `step_masked` / L2 批分块 / 每槽 `u_inlet[b]`。
   - **2D/3D（单实例 + 2D 批量）两阶段零额外缓冲 Vreman SGS & HRR 碰撞（`cpu/{d2q9,d3q19}/step_grad.*` + `cuda/{d2q9,d3q19}/grad_collide.cu` + `cuda/d2q9/{grad_ops.cuh,batched_grad_collide.cu}`）**：仅在启用 `Vreman`（$C_s > 0$）或 `HRR` 时路由至独立两阶段步进（阶段 1 流体单边/中心差分速度梯度 $\alpha_{ij}$ 就地计算 Vreman $\nu_t$ 与 HRR $\Pi^{\text{HRR}}$ 并写回 `f_curr`；阶段 2 复用既有 `epilogue_pull_macro` + 稀疏 Bouzidi + 稀疏东出口），同步将 `cuda/d2q9/batched_solver.cpp` 状态方法整洁拆出至 `batched_solver_state.cpp`；`nvcc --ptxas-options=-v` 实测全部 108 个新增 CUDA 核与 154 个既有热核 **0 字节 stack frame / 0 字节 local spill**。
   - **物理校验、GPU 基准与文档（`test_numerics_v09a.cpp` + `test_numerics_v09a.py` + `benchmark_numerics_v09a.py` + `ADR-034`）**：RTX 4070 Ti SUPER CUDA 实测 `NSCBC` 将 2D/3D 声波反射能量压低 **`164.9×` / `131.2×`**（幅值 `7.04% / 7.83%`），`192×64×72` 3D Fastback（`sponge=0`）尾窗 $C_d$ 标准差压低 **`5.9×`**、$\pm 5\%$ 收敛缩至 **`1,680` 步**（vs. `Zou-He > 4,400`）；`Vreman` 在 2D/3D Couette/Poiseuille（$C_s=0.18$）精确零近壁伪粘（`0.055%` 误差 vs. `Smagorinsky 0.699%` 与 `+8.2%` 伪摩阻）；`3D 128×64×64` `RR+Smag+NSCBC` **`2,982 MLUPS`**、`HRR+Vreman+NSCBC` **`1,573 MLUPS`**，CPU/CUDA 逐场误差 `< 1.3e-6`；导出并目检 `docs/assets/cfd_numerics_v09a.png`。
-- **当前代码与测试状态：** `build/` 纯 CPU CTest（15/15）、`-DENABLE_CUDA=OFF -DENABLE_OPENMP=OFF` 零告警 CTest（15/15）、`build-cuda/` CUDA CTest（17/17）、`ruff check python/ tests/ examples/` 与 `pytest tests/python/`（273/273）全部零告警全绿。
+- [x] **v0.9b（`v0.9.0` 正式封版：纯 NumPy 局部支撑 3D B-Spline FFD + 2D CST & Bouzidi + 纯 NumPy 全协方差 CMA-ES / GP-BO + 2D/3D 外形优化科研基准）**：
+  - **纯 NumPy 局部支撑 3D B-Spline FFD（`_ffd_basis.py` + `ffd_3d.py`）**：抽离 1D 基函数与校验；新增向量化 Cox-de Boor Clamped Uniform B-Spline（精确右端点 $N_{n-1,p}(1)=1$、单位分解 `< 1e-13`、$p = n_{\text{cp}}-1$ 等价 Bernstein、节点区间外位移严格 `0.0`）；`make_default_rear_ffd(..., basis="bspline")` 默认 16D `(6, 2, 2), degree=(2, 1, 1)`，无缝复用 `_BoundFFD`、$C^0/C^1$ 锚定与 `z_symmetric`。
+  - **2D CST 参数化与 Bouzidi 扩展（`cst.py` + `curved_boundary.py` + `env.py` + `__init__.py`）**：实现 `CSTAirfoilParams`、`cst_surface_coords`、`fit_naca4_to_cst`（NACA 0012 / 2412 拟合 `< 1e-3`）、`cst_airfoil_mask` 与 40 轮向量化二分 `cst_curved_links`；`AirfoilOptEnv` 向后兼容新增 `param_mode="cst"`、12% 最小厚度防作弊约束、`action_mode`、`OutletModel`、`collision` 与 `use_snapshot`。
+  - **纯 NumPy 黑盒优化核（`examples/_opt_core/{cem,cma_es,bo_surrogate}.py`）**：零 `scipy`/`torch`/`cma`/`botorch`，实现统一 `ask()/tell()` 接口的 `DiagonalCEM`、Hansen (2016) 全协方差 `CMAES`（8D 旋转病态谷 `> 50×` 领先 CEM）与 Matérn-5/2 `GPBayesianOptimizer`（向量化 `erf < 2e-7`、自适应 jitter Cholesky、MLL ARD 调参、EI/UCB + Kriging-Believer，6D 低预算显著领先 Random/CEM）。
+  - **RTX 4070 Ti SUPER GPU 基准、视觉资产与 `v0.9.0` 封版（`benchmark_shape_opt_v09b.py` + `_shape_opt_viz.py` + `test_bspline_cst_opt.py` + `ADR-035`）**：2D CST（`256×112, Re=300, Bouzidi+NSCBC, t >= 12%`）全部三款 9D CST 均在独立冷启动复核突破 4D NACA CMA-ES（`2.136`）达 **`2.443 / 2.412 / 2.181`**；3D Fastback（`192×64×72, Re_L=1000, Bouzidi+NSCBC`）单次评估提速 **`1.84×`**（`0.79 s → 0.43 s/eval`），16D B-Spline CMA-ES 创下 **`Cd = 1.5430 (-6.9%)`**（`V/V_0 = 91.4%`）冠军；导出并目检 `docs/assets/shape_opt_v09b.png`（400.5 KB）；全仓版本同步至 **`0.9.0`**。
+- **当前代码与测试状态：** `build/` 纯 CPU CTest（15/15）、`-DENABLE_CUDA=OFF -DENABLE_OPENMP=OFF` 零告警 CTest（15/15）、`build-cuda/` CUDA CTest（17/17）、`ruff check python/ tests/ examples/` 与 `pytest tests/python/`（285/285）全部零告警全绿。
 
 ## 3. Next Up
 
-1. **`v0.9b`（待启动）**：B-Spline / CST 参数化 + CMA-ES 等优化收官并统一升版至 `0.9.0`。
+1. **`v1.0`（待规划）**：开源正式版打磨（API 冻结、预编译 Wheel / CI 流水线、交互式教学 Notebook 与社区文档完善）。
 
 ## 4. Open Questions / Blockers
 
-- 无阻塞；`v0.9a` 全链路 C++/CUDA/Python 实现、0-spill 核验证、RTX 4070 Ti SUPER 实测基准、可视化资产、文档与五路验收均已收官。
+- 无阻塞；`v0.9.0`（`v0.9a` + `v0.9b`）全链路代码、RTX 4070 Ti SUPER CUDA 实测基准、可视化资产、文档与全量验收均已收官。

@@ -684,3 +684,36 @@ def test_benchmark_numerics_v09a_smoke(tmp_path: Path) -> None:
     assert summary["acoustic_2d"]["nscbc_energy_ratio"] > 15.0
     assert summary["acoustic_3d"]["nscbc_energy_ratio"] > 15.0
     assert summary["perf"]["mlups_3d"]["HRR + Vreman + NSCBC"] > 0.0
+
+
+def test_benchmark_shape_opt_v09b_smoke(tmp_path: Path) -> None:
+    _ensure_examples_on_path()
+    import benchmark_shape_opt_v09b
+
+    fig_path = tmp_path / "shape_opt_v09b_smoke.png"
+    summary, saved = benchmark_shape_opt_v09b.run_benchmark(
+        backend="cpu",
+        seed=7,
+        grid_2d=(72, 32),
+        chord_2d=16.0,
+        reynolds_2d=80.0,
+        budget_2d=6,
+        pop_2d=6,
+        eval_steps_2d=(12, 8, 4),
+        cold_steps_2d=(12, 6),
+        grid_3d=(48, 20, 22),
+        length_3d=18.0,
+        stilt_diam_3d=0.10,
+        reynolds_3d=80.0,
+        budget_3d=6,
+        pop_3d=6,
+        nscbc_steps_3d=(10, 6, 4, 2),
+        zouhe_steps_3d=(12, 8, 4, 2),
+        cold_steps_3d=(10, 4, 2),
+        out_dir=tmp_path / "v09b_out",
+        fig_path=fig_path,
+    )
+    assert saved.exists() and saved.stat().st_size > 0
+    assert (tmp_path / "v09b_out" / "summary.json").exists()
+    assert summary["bench_2d"]["cold"]["baseline"]["cd"] > 0.0
+    assert summary["bench_3d"]["cold"]["baseline"]["cd"] > 0.0

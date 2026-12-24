@@ -9,6 +9,7 @@ Complete visual gallery, cold-start verification tables, and minimal code exampl
   - [1.2 Real External CAD Wind Tunnel — Aston Martin F1 AMR23](#12-real-external-cad-wind-tunnel--aston-martin-f1-amr23)
   - [1.3 Multi-Part Academic Validation — 3D Ahmed Body](#13-multi-part-academic-validation--3d-ahmed-body)
   - [1.4 2D/3D Sparse Bouzidi 2nd-Order Curved Boundaries](#14-2d3d-sparse-bouzidi-2nd-order-curved-boundaries)
+  - [1.5 2D CST Airfoils, 3D Local B-Spline FFD & Pure-NumPy CMA-ES / GP-BO (`v0.9.0`)](#15-2d-cst-airfoils-3d-local-b-spline-ffd--pure-numpy-cma-es--gp-bo-v090)
 - [2. Closed-Loop Active Flow Control (2D & 3D)](#2-closed-loop-active-flow-control-2d--3d)
   - [2.1 High-AoA Stalled Airfoil Active Reattachment (`AirfoilStallAFCEnv` & `VectorizedAirfoilStallAFCEnv`)](#21-high-aoa-stalled-airfoil-active-reattachment-airfoilstallafcenv--vectorizedairfoilstallafcenv)
   - [2.2 Wall-Mounted Surface Pressure POMDP + GRU-PPO (2D Cylinder)](#22-wall-mounted-surface-pressure-pomdp--gru-ppo-2d-cylinder)
@@ -123,6 +124,34 @@ export_vtp("surface.vtp", placed.mesh, cell_scalars={"Cp": cp})
 | **3D Circular Pipe** (`R = 4.8..13.8`, non-integer wall) | order `1.46` (`min 1.73e-2`) | order **`2.42`** (`min 6.98e-4`) | **24.7×** lower error ($O(\Delta x^2)$) |
 | **3D Sphere Sub-Grid Shift** (`96×40×40`, `R = 6.2`, $\Delta x \in [0, 1]$) | `std 0.0302` / `ptp 0.1110` | **`std 0.0022`** / **`ptp 0.0070`** | **13.7×** lower std / **15.8×** lower ptp |
 | **3D Throughput** (`128×64×64`, `RR+LES+Sponge`, `0.50%` curved cells) | **`3,394 MLUPS`** (untouched) | **`3,141 MLUPS`** | **7.4% overhead** (`0` B spill) |
+
+---
+
+### 1.5 2D CST Airfoils, 3D Local B-Spline FFD & Pure-NumPy CMA-ES / GP-BO (`v0.9.0`)
+
+![2D CST and 3D Local B-Spline Shape Optimization with Pure-NumPy CMA-ES and GP-BO](assets/shape_opt_v09b.png)
+
+Pure-NumPy **Kulfan (2008) 2D CST** (`python/aero_rl/cst.py`, `cst_curved_links` 40-round bisection Bouzidi), **Clamped Uniform 3D B-Spline FFD** (`FFDLattice3D(basis="bspline")`, exact IEEE-zero support outside `[u_i, u_{i+p+1}]`), and zero-`scipy`/zero-`torch` black-box optimizers (`examples/_opt_core/`: `DiagonalCEM`, Hansen 2016 full-covariance `CMAES`, Matérn-5/2 `GPBayesianOptimizer`) combined with `v0.9a` `OutletModel.NSCBC` (`examples/benchmark_shape_opt_v09b.py`, RTX 4070 Ti SUPER CUDA):
+
+- **2D CST Airfoil (`256×112`, `c=48`, `Re=300`, `RR + Bouzidi + NSCBC`, locked $t_{\max} \ge 12\%$, `120` evals):** All three 9D CST optimizers break past 4D NACA CMA-ES (`L/D = 2.136`) under independent cold-start verification — reaching **`L/D = 2.443` (`+14.4%`, CEM)**, **`2.412` (`+12.9%`, CMA-ES)**, and **`2.181` (`Cl = +1.12`, GP-BO)** — while GP-BO achieves the fastest early sample efficiency (peaking at eval ~40).
+- **3D Local B-Spline Fastback (`192×64×72`, `L=64`, `Re_L=1,000`, `RR + LES + MovingGround + Bouzidi + NSCBC`, zero sponge, `96` evals, $V \ge 0.90 V_0$):** Switching from `ZouHe + Sponge` (`1,560` substeps) to `NSCBC` (`640` substeps) accelerates each 3D evaluation by **`1.84×`** (`0.79 s → 0.43 s/eval`). Under independent cold-start 6-DoF verification, **16D Local B-Spline Full-Covariance CMA-ES** achieves the strongest drag reduction (**`Cd = 1.5430`, `-6.9%`**, `V/V_0 = 91.4%`), beating both Global Bernstein 8D CEM (`1.5615`, `-5.8%`, `90.0%`) and Local B-Spline 16D CEM (`1.5791`, `-4.7%`).
+
+```python
+from aero_rl import (
+    AirfoilOptEnv, AirfoilParams, FFDLattice3D, OutletModel, fit_naca4_to_cst,
+)
+
+# 2D CST airfoil optimization with Bouzidi 2nd-order boundaries, NSCBC & >=12% thickness floor
+env = AirfoilOptEnv(
+    param_mode="cst", cst_order=3, min_thickness_ratio=0.12,
+    use_curved_boundary=True, outlet=OutletModel.NSCBC, backend="cuda",
+)
+# 3D local-support Clamped B-Spline FFD (exact 0.0 motion outside knot support [u_i, u_{i+p+1}])
+lattice = FFDLattice3D((0, 0, 0), (1, 1, 1), n_cp=(6, 2, 2), basis="bspline", degree=(2, 1, 1))
+cst_init = fit_naca4_to_cst(AirfoilParams(m=0.0, t=0.12), order=3)
+```
+
+*(See [Benchmarks → Black-Box Shape Optimization (`v0.9b`)](BENCHMARKS.md#5-black-box-shape-optimization-2d-cst--3d-local-b-spline-ffd-v09b) for full cold-start tables.)*
 
 ---
 

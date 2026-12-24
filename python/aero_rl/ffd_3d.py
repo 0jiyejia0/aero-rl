@@ -1,14 +1,13 @@
-"""Zero-dependency 3D Free-Form Deformation (Sederberg & Parry 1986) and fastback CAD preset.
+"""Zero-dependency 3D Free-Form Deformation (Bernstein & Local B-Spline) and fastback CAD preset.
 
-Uses only Python stdlib + NumPy. Implements tensor-product Bernstein polynomial FFD in
-displacement form (exact identity at zero displacement, exact zero motion outside the FFD box),
-precomputed basis binding for sub-millisecond STL mesh updates, C0/C1 control-plane anchoring,
-strict z-mirror symmetry, and mesh fold/volume integrity checks.
+Uses only Python stdlib + NumPy. Implements tensor-product Bernstein and Clamped Uniform B-Spline
+FFD in displacement form (exact identity at zero displacement, exact zero motion outside the FFD
+box, strict knot-interval local support for B-Spline), precomputed basis binding for sub-ms STL
+mesh updates, C0/C1 control-plane anchoring, strict z-mirror symmetry, and fold/volume guards.
 """
 
 from __future__ import annotations
 
-import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -16,55 +15,21 @@ import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
 from aero_rl._fastback_mesh import make_fastback_body_meshes
+from aero_rl._ffd_basis import (
+    _AXIS_LABELS,
+    FFDBasis,
+    _bernstein_basis_1d,  # noqa: F401 (re-exported for backward compatibility)
+    as_vec3,
+    bspline_knots_clamped,
+    eval_ffd_basis_1d,
+    normalize_active_axes,
+    normalize_fixed_indices,
+    resolve_basis_and_degrees,
+)
 from aero_rl._mesh_core import TriangleMesh
 
 _BOX_TOL = 1e-12
 _DIRECT_BASIS_MAX_CP = 256
-_AXIS_MAP: dict[int | str, int] = {0: 0, 1: 1, 2: 2, "x": 0, "y": 1, "z": 2}
-_AXIS_LABELS = ("x", "y", "z")
-
-
-def _bernstein_basis_1d(t: NDArray[np.float64], n_cp: int) -> NDArray[np.float64]:
-    """Evaluate all n_cp 1D Bernstein polynomials of degree (n_cp - 1) at points t in [0, 1]."""
-    deg = n_cp - 1
-    out = np.empty((t.shape[0], n_cp), dtype=np.float64)
-    one_m_t = 1.0 - t
-    for i in range(n_cp):
-        out[:, i] = float(math.comb(deg, i)) * (t**i) * (one_m_t ** (deg - i))
-    return out
-
-
-def _as_vec3(values: ArrayLike, name: str) -> NDArray[np.float64]:
-    arr = np.asarray(values, dtype=np.float64)
-    if arr.shape != (3,) or not np.all(np.isfinite(arr)):
-        raise ValueError(f"{name} must be a finite 3-element vector, got {values!r}.")
-    return np.ascontiguousarray(arr, dtype=np.float64)
-
-
-def _normalize_fixed_indices(indices: Sequence[int], limit: int, name: str) -> set[int]:
-    resolved: set[int] = set()
-    for raw in indices:
-        if isinstance(raw, bool) or not isinstance(raw, int | np.integer):
-            raise ValueError(f"{name} indices must be integers, got {raw!r}.")
-        idx = int(raw)
-        if idx < -limit or idx >= limit:
-            raise ValueError(f"{name} index {idx} out of range for size {limit}.")
-        resolved.add(idx if idx >= 0 else idx + limit)
-    return resolved
-
-
-def _normalize_active_axes(axes: Sequence[int | str]) -> tuple[int, ...]:
-    out: list[int] = []
-    for raw in axes:
-        key = raw.lower() if isinstance(raw, str) else raw
-        if key not in _AXIS_MAP:
-            raise ValueError(f"Invalid active axis {raw!r}; expected 0/1/2 or 'x'/'y'/'z'.")
-        ax = _AXIS_MAP[key]
-        if ax not in out:
-            out.append(ax)
-    if not out:
-        raise ValueError("active_axes must contain at least one axis.")
-    return tuple(out)
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,16 +94,19 @@ class _BoundFFD:
 
 
 class FFDLattice3D:
-    """Tensor-product Bernstein 3D Free-Form Deformation lattice on a local bounding box."""
+    """Tensor-product Bernstein or Clamped B-Spline 3D FFD lattice on a local bounding box."""
 
     def __init__(
         self,
         box_min: ArrayLike,
         box_max: ArrayLike,
         n_cp: tuple[int, int, int] = (4, 3, 3),
+        *,
+        basis: FFDBasis = "bernstein",
+        degree: int | tuple[int, int, int] | None = None,
     ) -> None:
-        bmin = _as_vec3(box_min, "box_min")
-        bmax = _as_vec3(box_max, "box_max")
+        bmin = as_vec3(box_min, "box_min")
+        bmax = as_vec3(box_max, "box_max")
         if np.any(bmax <= bmin):
             raise ValueError(f"box_max must be strictly > box_min on all axes: {bmin} vs {bmax}.")
         if len(n_cp) != 3 or any(
@@ -154,6 +122,7 @@ class FFDLattice3D:
         self._box_max = bmax
         self._span = span
         self._n_cp = (int(n_cp[0]), int(n_cp[1]), int(n_cp[2]))
+        self._basis, self._degree = resolve_basis_and_degrees(self._n_cp, basis, degree)
         self._cached_mesh: TriangleMesh | None = None
         self._cached_bound: _BoundFFD | None = None
 
@@ -172,6 +141,24 @@ class FFDLattice3D:
     @property
     def n_cp(self) -> tuple[int, int, int]:
         return self._n_cp
+
+    @property
+    def basis(self) -> FFDBasis:
+        return self._basis
+
+    @property
+    def degree(self) -> tuple[int, int, int]:
+        return self._degree
+
+    def knot_vectors(
+        self,
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
+        """Return read-only clamped knot vectors along (x, y, z) on [0, 1]."""
+        return (
+            bspline_knots_clamped(self._n_cp[0], self._degree[0]),
+            bspline_knots_clamped(self._n_cp[1], self._degree[1]),
+            bspline_knots_clamped(self._n_cp[2], self._degree[2]),
+        )
 
     def control_points(self, displacements: ArrayLike | None = None) -> NDArray[np.float64]:
         """Return (nx_cp, ny_cp, nz_cp, 3) lattice control-point coordinates in world space."""
@@ -219,9 +206,9 @@ class FFDLattice3D:
             return flat.reshape(orig_shape)
 
         stu_in = np.clip(stu[inside], 0.0, 1.0)
-        bx = _bernstein_basis_1d(stu_in[:, 0], self._n_cp[0])
-        by = _bernstein_basis_1d(stu_in[:, 1], self._n_cp[1])
-        bz = _bernstein_basis_1d(stu_in[:, 2], self._n_cp[2])
+        bx = eval_ffd_basis_1d(stu_in[:, 0], self._n_cp[0], self._basis, self._degree[0])
+        by = eval_ffd_basis_1d(stu_in[:, 1], self._n_cp[1], self._basis, self._degree[1])
+        bz = eval_ffd_basis_1d(stu_in[:, 2], self._n_cp[2], self._basis, self._degree[2])
         t1 = np.einsum("mi,ijkl->mjkl", bx, disp)
         t2 = np.einsum("mj,mjkl->mkl", by, t1)
         flat[inside] += np.einsum("mk,mkl->ml", bz, t2)
@@ -245,9 +232,9 @@ class FFDLattice3D:
         bz: NDArray[np.float64] | None = None
         if inside_idx.size > 0:
             stu_in = np.clip(stu[inside_idx], 0.0, 1.0)
-            bx = _bernstein_basis_1d(stu_in[:, 0], self._n_cp[0])
-            by = _bernstein_basis_1d(stu_in[:, 1], self._n_cp[1])
-            bz = _bernstein_basis_1d(stu_in[:, 2], self._n_cp[2])
+            bx = eval_ffd_basis_1d(stu_in[:, 0], self._n_cp[0], self._basis, self._degree[0])
+            by = eval_ffd_basis_1d(stu_in[:, 1], self._n_cp[1], self._basis, self._degree[1])
+            bz = eval_ffd_basis_1d(stu_in[:, 2], self._n_cp[2], self._basis, self._degree[2])
             k_cp = self._n_cp[0] * self._n_cp[1] * self._n_cp[2]
             if k_cp <= _DIRECT_BASIS_MAX_CP:
                 # Flatten tensor-product weights for a single BLAS dgemm per deformation.
@@ -316,20 +303,20 @@ class FFDParameterization:
         self._lattice = lattice
         self._base_mesh = base_mesh
         self._z_symmetric = bool(z_symmetric)
-        self._active_axes = _normalize_active_axes(active_axes)
+        self._active_axes = normalize_active_axes(active_axes)
         if isinstance(max_disp, int | float | np.floating | np.integer):
             md = np.full(3, float(max_disp), dtype=np.float64)
         else:
-            md = _as_vec3(max_disp, "max_disp")
+            md = as_vec3(max_disp, "max_disp")
         if np.any(md < 0.0):
             raise ValueError(f"max_disp entries must be >= 0, got {md}.")
         md.setflags(write=False)
         self._max_disp = md
 
         nx_c, ny_c, nz_c = lattice.n_cp
-        fix_i = _normalize_fixed_indices(fixed_i, nx_c, "fixed_i")
-        fix_j = _normalize_fixed_indices(fixed_j, ny_c, "fixed_j")
-        fix_k = _normalize_fixed_indices(fixed_k, nz_c, "fixed_k")
+        fix_i = normalize_fixed_indices(fixed_i, nx_c, "fixed_i")
+        fix_j = normalize_fixed_indices(fixed_j, ny_c, "fixed_j")
+        fix_k = normalize_fixed_indices(fixed_k, nz_c, "fixed_k")
         if self._z_symmetric:
             # Mirror fixed_k so z-symmetry can never be violated by asymmetric anchoring.
             fix_k |= {nz_c - 1 - k for k in list(fix_k)}
@@ -466,16 +453,28 @@ def make_default_rear_ffd(
     body_mesh: TriangleMesh,
     *,
     rear_fraction: float = 0.50,
-    n_cp: tuple[int, int, int] = (4, 2, 2),
+    n_cp: tuple[int, int, int] | None = None,
+    basis: FFDBasis = "bernstein",
+    degree: int | tuple[int, int, int] | None = None,
     dy_fraction: float = 0.24,
     dz_fraction: float = 0.24,
     dx_fraction: float = 0.0,
 ) -> FFDParameterization:
-    """Build a C1-continuous, z-symmetric rear-body FFD (8D cross-section, or 10D with tail dx)."""
+    """Build a C1-continuous, z-symmetric rear-body FFD (8D Bernstein or 16D local B-Spline)."""
     if not (0.15 <= rear_fraction <= 0.90):
         raise ValueError(f"rear_fraction must be in [0.15, 0.90], got {rear_fraction}.")
     if dx_fraction < 0.0:
         raise ValueError(f"dx_fraction must be >= 0, got {dx_fraction}.")
+    if n_cp is None:
+        resolved_n_cp = (6, 2, 2) if basis == "bspline" else (4, 2, 2)
+    else:
+        resolved_n_cp = n_cp
+    resolved_degree = (
+        (2, 1, 1)
+        if (basis == "bspline" and degree is None and resolved_n_cp == (6, 2, 2))
+        else degree
+    )
+
     bmin, bmax = body_mesh.bounds_min, body_mesh.bounds_max
     ext = bmax - bmin
     if np.any(ext <= 1e-12):
@@ -489,8 +488,10 @@ def make_default_rear_ffd(
         float(bmax[1] + 0.01 * ext[1]),
         float(bmax[2] + 0.01 * ext[2]),
     )
-    lattice = FFDLattice3D(box_min, box_max, n_cp=n_cp)
-    fixed_i = (0, 1) if n_cp[0] >= 3 else (0,)
+    lattice = FFDLattice3D(
+        box_min, box_max, n_cp=resolved_n_cp, basis=basis, degree=resolved_degree
+    )
+    fixed_i = (0, 1) if resolved_n_cp[0] >= 3 else (0,)
     max_disp = (
         float(dx_fraction * ext[0]),
         float(dy_fraction * ext[1]),
@@ -498,7 +499,7 @@ def make_default_rear_ffd(
     )
     if dx_fraction > 0.0:
         # Activate trailing-edge dx only on the aftmost plane (i = -1) to streamline/boat-tail.
-        active_mask = np.ones((*n_cp, 3), dtype=bool)
+        active_mask = np.ones((*resolved_n_cp, 3), dtype=bool)
         active_mask[:-1, :, :, 0] = False
         return FFDParameterization(
             lattice,

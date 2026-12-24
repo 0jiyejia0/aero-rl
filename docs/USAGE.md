@@ -56,6 +56,9 @@ python examples/demo_bouzidi_accuracy.py --backend auto
 # 2D/3D Non-reflecting NSCBC/Convective outlets, Vreman SGS & HRR collision benchmark
 python examples/benchmark_numerics_v09a.py --backend auto
 
+# 2D CST + 3D Local B-Spline FFD + pure-NumPy CMA-ES / GP-BO shape-opt benchmark (zero scipy/torch)
+python examples/benchmark_shape_opt_v09b.py --backend auto
+
 # 3D Ahmed Body multi-part slant-angle sweep (15/25/30/35 deg)
 python examples/demo_ahmed_body.py --backend auto --out-dir outputs/ahmed_body
 
@@ -140,6 +143,27 @@ env = STLShapeOptEnv(
     backend="cuda", collision=CollisionModel.HRR, subgrid=SubgridModel.Vreman,
     outlet=OutletModel.NSCBC, outlet_sigma=0.25, sponge_width=0, sponge_strength=0.0,
 )
+```
+
+### 3D Local B-Spline FFD, 2D CST Airfoils & Pure-NumPy CMA-ES / GP-BO (`v0.9b`)
+
+`FFDLattice3D(basis="bspline")`, `CSTAirfoilParams` / `cst_curved_links`, and `examples/_opt_core/` (`DiagonalCEM`, `CMAES`, `GPBayesianOptimizer`) require zero `scipy`, `torch`, `cma`, or `botorch`:
+
+```python
+from aero_rl import AirfoilOptEnv, AirfoilParams, OutletModel, fit_naca4_to_cst
+from aero_rl.ffd_3d import make_default_rear_ffd
+
+# 2D CST airfoil environment with Bouzidi curved boundaries, NSCBC & >=12% thickness guard
+env_2d = AirfoilOptEnv(
+    nx=256, ny=112, chord=48.0, reynolds=300.0,
+    param_mode="cst", cst_order=3, min_thickness_ratio=0.12,
+    action_mode="absolute", use_curved_boundary=True,
+    outlet=OutletModel.NSCBC, use_snapshot=True, randomize_init=False, backend="cuda",
+)
+cst_naca0012 = fit_naca4_to_cst(AirfoilParams(), order=3)
+
+# 3D 16D local-support Clamped B-Spline rear FFD (n_cp=(6,2,2), degree=(2,1,1), C1 anchored)
+# ffd = make_default_rear_ffd(placed_body, basis="bspline", rear_fraction=0.58)
 ```
 
 ```bash

@@ -17,6 +17,7 @@ from aero_rl._curved_mesh import (
     moller_trumbore_chunk,
 )
 from aero_rl._mesh_core import TriangleMesh
+from aero_rl.cst import cst_curved_links
 from aero_rl.geometry import AirfoilParams, _naca4_camber_line, _naca4_half_thickness
 from aero_rl.geometry_3d import DEFAULT_WING_THICKNESS, WING_CAMBER_POS, Wing3DParams
 
@@ -522,6 +523,7 @@ def mesh_curved_links(
 
 __all__ = [
     "box_channel_curved_links",
+    "cst_curved_links",
     "cylinder_curved_links",
     "mesh_curved_links",
     "naca4_curved_links",

@@ -29,7 +29,7 @@ from aero_rl import (
 
 
 def test_v09a_enums_defaults_and_validation() -> None:
-    assert aero_rl.__version__ == "0.8.0"
+    assert aero_rl.__version__ == "0.9.0"
 
     cfg = SolverConfig()
     assert cfg.collision == CollisionModel.TRT
