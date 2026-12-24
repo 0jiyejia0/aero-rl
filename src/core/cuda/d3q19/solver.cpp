@@ -283,7 +283,8 @@ void CudaSolver3D::step(std::size_t n_steps) {
     if (use_grad_step_) {
         std::size_t since_check = 0;
         for (std::size_t s = 0; s < n_steps; ++s) {
-            launch_grad_collide_3d(buffers_, config_.boundary, grad_params_);
+            launch_grad_collide_3d(
+                buffers_, config_.boundary, has_wall_velocity_, config_.u_inlet, grad_params_);
             launch_epilogue_pull_macro_3d(
                 buffers_, config_.boundary, has_wall_velocity_, config_.rho0, config_.u_inlet);
             if (buffers_.curved_cell_count > 0) {
@@ -596,7 +597,8 @@ ForceStats CudaSolver3D::step_and_sample_forces(
     if (use_grad_step_) {
         std::size_t since_check = 0;
         for (std::size_t s = 1; s <= total_steps; ++s) {
-            launch_grad_collide_3d(buffers_, config_.boundary, grad_params_);
+            launch_grad_collide_3d(
+                buffers_, config_.boundary, has_wall_velocity_, config_.u_inlet, grad_params_);
             launch_epilogue_pull_macro_3d(
                 buffers_, config_.boundary, has_wall_velocity_, config_.rho0, config_.u_inlet);
             if (buffers_.curved_cell_count > 0) {

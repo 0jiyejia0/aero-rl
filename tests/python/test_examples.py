@@ -717,3 +717,43 @@ def test_benchmark_shape_opt_v09b_smoke(tmp_path: Path) -> None:
     assert (tmp_path / "v09b_out" / "summary.json").exists()
     assert summary["bench_2d"]["cold"]["baseline"]["cd"] > 0.0
     assert summary["bench_3d"]["cold"]["baseline"]["cd"] > 0.0
+
+
+def test_train_sphere3d_afc_smoke(tmp_path: Path) -> None:
+    pytest.importorskip("torch")
+    _ensure_examples_on_path()
+    import train_sphere3d_afc
+
+    tiny_kw = dict(
+        backend="cpu",
+        seed=0,
+        equivariant=True,
+        total_timesteps=8,
+        hidden_size=16,
+        utd_ratio=1.0,
+        batch_size=4,
+        learning_starts=4,
+        rollout_steps=4,
+        eval_every_steps=4,
+        grid=(48, 24, 24, 6.0),
+        reynolds=40.0,
+        smagorinsky_cs=0.14,
+        sponge=(6, 0.4),
+        history_len=2,
+        warmup_steps=15,
+        n_substeps=8,
+        ramp_chunks=2,
+        max_steps=4,
+        max_phase_steps=4,
+        eval_phases=(0, 4),
+        verbose=0,
+    )
+    for algo in ("sac", "ppo"):
+        res = train_sphere3d_afc.run_train_sphere3d_afc(
+            algo=algo,  # type: ignore[arg-type]
+            out_dir=tmp_path / algo,
+            **tiny_kw,
+        )
+        assert res["act_dim"] == 2
+        assert np.isfinite(res["controlled"]["mean_return"])
+        assert (tmp_path / algo / f"sphere3d_{algo}_seed0.json").exists()

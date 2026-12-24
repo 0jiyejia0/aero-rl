@@ -303,6 +303,18 @@ inline void bind_batched_solver(py::module_& m) {
             },
             py::arg("env_mask"))
         .def("has_snapshot", &IBatchedSolver::has_snapshot)
+        .def("save_snapshot_slot", &IBatchedSolver::save_snapshot_slot,
+             py::arg("snapshot_id"), py::arg("src_env") = 0,
+             py::call_guard<py::gil_scoped_release>())
+        .def(
+            "restore_snapshot_slot_masked",
+            [](IBatchedSolver& s, std::size_t snapshot_id, const py::object& env_mask) {
+                const auto mask = extract_env_mask(env_mask, s.batch_size());
+                py::gil_scoped_release release;
+                s.restore_snapshot_slot_masked(snapshot_id, mask.data(), mask.size());
+            },
+            py::arg("snapshot_id"), py::arg("env_mask"))
+        .def("has_snapshot_slot", &IBatchedSolver::has_snapshot_slot, py::arg("snapshot_id"))
         .def("step", &IBatchedSolver::step, py::arg("n_steps") = 1,
              py::call_guard<py::gil_scoped_release>())
         .def(

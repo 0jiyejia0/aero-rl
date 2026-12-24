@@ -265,25 +265,32 @@ def export_shape_opt_v09b_figure(summary: dict[str, Any], fig_path: Path) -> Pat
     vals_3d = [b3["cold"][k]["cd"] for k in order_3d]
     base_cd3 = b3["cold"]["baseline"]["cd"]
     x3 = np.arange(len(order_3d))
-    bars3 = ax_d3.bar(x3, vals_3d, width=0.58, color=cols_3d)
-    ax_d3.axhline(base_cd3, color=c_base, lw=0.9, ls=":")
+    bars3 = ax_d3.bar(x3, vals_3d, width=0.58, color=cols_3d, zorder=3)
+    ax_d3.axhline(base_cd3, color=c_base, lw=0.9, ls=":", zorder=1)
     ax_d3.set_xticks(x3, lbls_3d, fontsize=7.4)
     ax_d3.set_ylabel(r"Cold-Start 3D $C_d$")
     ymin3 = min(vals_3d) * 0.80
-    ymax3 = max(vals_3d) * 1.15
+    ymax3 = max(vals_3d) * 1.20
     ax_d3.set_ylim(ymin3, ymax3)
-    ax_d3.grid(True, axis="y", ls=":", alpha=0.45)
+    ax_d3.grid(True, axis="y", ls=":", alpha=0.45, zorder=0)
     for idx, (bar, v) in enumerate(zip(bars3, vals_3d, strict=True)):
         pct = 100.0 * (v - base_cd3) / max(base_cd3, 1e-12)
         txt = f"{v:.3f}" if idx == 0 else f"{v:.3f}\n({pct:+.1f}%)"
         ax_d3.text(
             bar.get_x() + bar.get_width() / 2,
-            v + (ymax3 - ymin3) * 0.02,
+            v + (ymax3 - ymin3) * 0.025,
             txt,
             ha="center",
             va="bottom",
             fontsize=7.3,
             fontweight="bold",
+            zorder=5,
+            bbox={
+                "boxstyle": "round,pad=0.14",
+                "facecolor": "#ffffff",
+                "edgecolor": "none",
+                "alpha": 0.85,
+            },
         )
     sp = b3["nscbc_speedup"]
     ax_d3.text(
@@ -302,8 +309,8 @@ def export_shape_opt_v09b_figure(summary: dict[str, Any], fig_path: Path) -> Pat
     )
 
     fig.suptitle(
-        "aero-rl v0.9.0 — Pure-NumPy 2D CST + 3D Local B-Spline FFD + "
-        "Full-Cov CMA-ES & GP-BO (NSCBC)",
+        "aero-rl v0.9.1 — Pure-NumPy 2D CST + 3D Local B-Spline FFD + "
+        "Full-Cov CMA-ES & TuRBO GP-BO (NSCBC)",
         fontsize=12.4,
         fontweight="bold",
         y=0.965,

@@ -204,7 +204,9 @@ inline void set_cell_equilibrium(
     grid.uz[cell_idx] = uz_val;
 }
 
-// Race-free two-pass hot-start 3D obstacle mask update with 18-neighbor persistent-fluid refill.
+// Race-free two-pass hot-start 3D obstacle mask update with 18-neighbor persistent-fluid
+// non-equilibrium refill: f_i = f_i^eq(rho_avg, u_avg) + avg(f_i^neq), conserving (rho_avg, u_avg)
+// with automatic fallback to pure f^eq if any population is non-finite or < -0.5.
 inline void apply_obstacle_mask_refill_3d(
     CpuGrid3D& grid,
     const std::uint8_t* new_mask,
@@ -213,6 +215,7 @@ inline void apply_obstacle_mask_refill_3d(
     constexpr Scalar kMinRho = Scalar{0.1f};
     constexpr Scalar kMaxSpeedSq = Scalar{0.35f} * Scalar{0.35f};
     constexpr Scalar kSpeedCap = Scalar{0.3499f};
+    constexpr Scalar kMinPop = Scalar{-0.5f};
     const bool periodic = (boundary == BoundaryCondition::Periodic);
     const std::size_t plane = grid.nx * grid.ny;
     const auto nx_s = static_cast<std::ptrdiff_t>(grid.nx);
@@ -237,6 +240,7 @@ inline void apply_obstacle_mask_refill_3d(
         Scalar sum_ux = Scalar{0};
         Scalar sum_uy = Scalar{0};
         Scalar sum_uz = Scalar{0};
+        std::array<Scalar, kQ> sum_fneq{};
         int count = 0;
         for (int i = 1; i < kQ; ++i) {
             std::ptrdiff_t nbx = x + kCx[i];
@@ -261,14 +265,33 @@ inline void apply_obstacle_mask_refill_3d(
             const Scalar vx = grid.ux[nb];
             const Scalar vy = grid.uy[nb];
             const Scalar vz = grid.uz[nb];
-            if (std::isfinite(r) && std::isfinite(vx) && std::isfinite(vy) &&
-                std::isfinite(vz) && r > kMinRho) {
-                sum_rho += r;
-                sum_ux += vx;
-                sum_uy += vy;
-                sum_uz += vz;
-                ++count;
+            if (!std::isfinite(r) || !std::isfinite(vx) || !std::isfinite(vy) ||
+                !std::isfinite(vz) || r <= kMinRho) {
+                continue;
             }
+            bool pops_ok = true;
+            for (int q = 0; q < kQ; ++q) {
+                if (!std::isfinite(grid.f_curr[q][nb])) {
+                    pops_ok = false;
+                    break;
+                }
+            }
+            if (!pops_ok) {
+                continue;
+            }
+            const Scalar base_nb = Scalar{1} - Scalar{1.5f} * (vx * vx + vy * vy + vz * vz);
+            for (int q = 0; q < kQ; ++q) {
+                const Scalar cu = static_cast<Scalar>(kCx[q]) * vx +
+                                  static_cast<Scalar>(kCy[q]) * vy +
+                                  static_cast<Scalar>(kCz[q]) * vz;
+                const Scalar feq_nb = kW[q] * r * (base_nb + Scalar{3} * cu + Scalar{4.5f} * cu * cu);
+                sum_fneq[q] += grid.f_curr[q][nb] - feq_nb;
+            }
+            sum_rho += r;
+            sum_ux += vx;
+            sum_uy += vy;
+            sum_uz += vz;
+            ++count;
         }
         if (count > 0) {
             const Scalar inv_cnt = Scalar{1} / static_cast<Scalar>(count);
@@ -283,7 +306,33 @@ inline void apply_obstacle_mask_refill_3d(
                 uy_avg *= scale;
                 uz_avg *= scale;
             }
-            set_cell_equilibrium(grid, idx, rho_avg, ux_avg, uy_avg, uz_avg);
+            const Scalar base_avg =
+                Scalar{1} - Scalar{1.5f} * (ux_avg * ux_avg + uy_avg * uy_avg + uz_avg * uz_avg);
+            std::array<Scalar, kQ> cand{};
+            bool cand_ok = true;
+            for (int q = 0; q < kQ; ++q) {
+                const Scalar cu = static_cast<Scalar>(kCx[q]) * ux_avg +
+                                  static_cast<Scalar>(kCy[q]) * uy_avg +
+                                  static_cast<Scalar>(kCz[q]) * uz_avg;
+                const Scalar feq =
+                    kW[q] * rho_avg * (base_avg + Scalar{3} * cu + Scalar{4.5f} * cu * cu);
+                const Scalar val = feq + sum_fneq[q] * inv_cnt;
+                cand[q] = val;
+                if (!std::isfinite(val) || val < kMinPop) {
+                    cand_ok = false;
+                }
+            }
+            if (cand_ok) {
+                for (int q = 0; q < kQ; ++q) {
+                    grid.f_curr[q][idx] = cand[q];
+                }
+                grid.rho[idx] = rho_avg;
+                grid.ux[idx] = ux_avg;
+                grid.uy[idx] = uy_avg;
+                grid.uz[idx] = uz_avg;
+            } else {
+                set_cell_equilibrium(grid, idx, rho_avg, ux_avg, uy_avg, uz_avg);
+            }
         } else {
             set_cell_equilibrium(grid, idx, rho0, Scalar{0}, Scalar{0}, Scalar{0});
         }

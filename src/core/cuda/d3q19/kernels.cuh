@@ -162,6 +162,8 @@ void launch_east_outlet_epilogue_3d(
 void launch_grad_collide_3d(
     const CudaBuffers3D& buf,
     BoundaryCondition boundary,
+    bool has_wall_velocity,
+    Scalar u_inlet,
     const GradCollideParams3D& params);
 
 } // namespace aero_rl::cuda::d3q19

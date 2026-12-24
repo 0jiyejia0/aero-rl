@@ -314,55 +314,62 @@ void BatchedCpuSolver::set_slot_flow_params(
     }
 }
 
-void BatchedCpuSolver::save_snapshot_from_env(std::size_t src_env) {
+void BatchedCpuSolver::save_snapshot_slot(std::size_t snapshot_id, std::size_t src_env) {
+    detail::validate_snapshot_slot(snapshot_id);
     detail::validate_env_index(src_env, batch_size_);
     if (diverged_[src_env] != 0) {
         throw std::runtime_error("Cannot save snapshot from a diverged environment slot.");
     }
+    if (snapshot_id >= snapshots_.size()) {
+        snapshots_.resize(snapshot_id + 1);
+    }
+    CpuSnapshot& snap = snapshots_[snapshot_id];
     const std::size_t off = src_env * num_cells_;
     for (int q = 0; q < kQ; ++q) {
-        snapshot_.f_curr[q] = f_curr_[src_env][q];
+        snap.f_curr[q] = f_curr_[src_env][q];
     }
-    snapshot_.rho.assign(rho_.begin() + static_cast<std::ptrdiff_t>(off),
-                         rho_.begin() + static_cast<std::ptrdiff_t>(off + num_cells_));
-    snapshot_.ux.assign(ux_.begin() + static_cast<std::ptrdiff_t>(off),
-                        ux_.begin() + static_cast<std::ptrdiff_t>(off + num_cells_));
-    snapshot_.uy.assign(uy_.begin() + static_cast<std::ptrdiff_t>(off),
-                        uy_.begin() + static_cast<std::ptrdiff_t>(off + num_cells_));
-    snapshot_.mask.assign(mask_.begin() + static_cast<std::ptrdiff_t>(off),
-                          mask_.begin() + static_cast<std::ptrdiff_t>(off + num_cells_));
-    snapshot_.step_count = step_counts_[src_env];
+    snap.rho.assign(rho_.begin() + static_cast<std::ptrdiff_t>(off),
+                    rho_.begin() + static_cast<std::ptrdiff_t>(off + num_cells_));
+    snap.ux.assign(ux_.begin() + static_cast<std::ptrdiff_t>(off),
+                   ux_.begin() + static_cast<std::ptrdiff_t>(off + num_cells_));
+    snap.uy.assign(uy_.begin() + static_cast<std::ptrdiff_t>(off),
+                   uy_.begin() + static_cast<std::ptrdiff_t>(off + num_cells_));
+    snap.mask.assign(mask_.begin() + static_cast<std::ptrdiff_t>(off),
+                     mask_.begin() + static_cast<std::ptrdiff_t>(off + num_cells_));
+    snap.step_count = step_counts_[src_env];
 
-    snapshot_.wall_indices = env_wall_indices_[src_env];
-    snapshot_.wall_ux.resize(snapshot_.wall_indices.size());
-    snapshot_.wall_uy.resize(snapshot_.wall_indices.size());
-    for (std::size_t k = 0; k < snapshot_.wall_indices.size(); ++k) {
-        const std::size_t idx = snapshot_.wall_indices[k];
-        snapshot_.wall_ux[k] = wall_ux_[off + idx];
-        snapshot_.wall_uy[k] = wall_uy_[off + idx];
+    snap.wall_indices = env_wall_indices_[src_env];
+    snap.wall_ux.resize(snap.wall_indices.size());
+    snap.wall_uy.resize(snap.wall_indices.size());
+    for (std::size_t k = 0; k < snap.wall_indices.size(); ++k) {
+        const std::size_t idx = snap.wall_indices[k];
+        snap.wall_ux[k] = wall_ux_[off + idx];
+        snap.wall_uy[k] = wall_uy_[off + idx];
     }
-    snapshot_.curved_cells = curved_cells_;
-    snapshot_.curved_q = curved_q_;
+    snap.curved_cells = curved_cells_;
+    snap.curved_q = curved_q_;
     const std::size_t curved_stride = curved_q_.size();
     if (curved_stride > 0) {
         const std::size_t c_off = src_env * curved_stride;
-        snapshot_.curved_f_star_out.assign(
+        snap.curved_f_star_out.assign(
             curved_f_star_out_.begin() + static_cast<std::ptrdiff_t>(c_off),
             curved_f_star_out_.begin() + static_cast<std::ptrdiff_t>(c_off + curved_stride));
-        snapshot_.curved_f_star_valid = (curved_f_star_valid_[src_env] != 0);
+        snap.curved_f_star_valid = (curved_f_star_valid_[src_env] != 0);
     } else {
-        snapshot_.curved_f_star_out.clear();
-        snapshot_.curved_f_star_valid = false;
+        snap.curved_f_star_out.clear();
+        snap.curved_f_star_valid = false;
     }
-    snapshot_.valid = true;
+    snap.valid = true;
 }
 
-void BatchedCpuSolver::restore_snapshot_masked(
-    const std::uint8_t* env_mask, std::size_t batch_size) {
+void BatchedCpuSolver::restore_snapshot_slot_masked(
+    std::size_t snapshot_id, const std::uint8_t* env_mask, std::size_t batch_size) {
+    detail::validate_snapshot_slot(snapshot_id);
     detail::validate_env_mask(env_mask, batch_size, batch_size_);
-    if (!snapshot_.valid) {
-        throw std::runtime_error("No snapshot has been saved yet.");
+    if (!has_snapshot_slot(snapshot_id)) {
+        throw std::runtime_error("No snapshot has been saved in the requested snapshot slot.");
     }
+    const CpuSnapshot& snap = snapshots_[snapshot_id];
     std::size_t restore_count = 0;
     for (std::size_t b = 0; b < batch_size_; ++b) {
         if (env_mask[b] != 0) {
@@ -374,7 +381,7 @@ void BatchedCpuSolver::restore_snapshot_masked(
     }
     const bool all_restore = (restore_count == batch_size_);
     const bool same_topology =
-        (snapshot_.curved_cells == curved_cells_ && snapshot_.curved_q == curved_q_);
+        (snap.curved_cells == curved_cells_ && snap.curved_q == curved_q_);
     if (!same_topology && !all_restore) {
         throw std::runtime_error(
             "Cannot partially restore a snapshot whose shared curved boundary topology differs "
@@ -382,17 +389,17 @@ void BatchedCpuSolver::restore_snapshot_masked(
     }
 
     if (!same_topology) {
-        if (snapshot_.curved_cells.empty()) {
+        if (snap.curved_cells.empty()) {
             clear_curved_boundaries();
         } else {
-            curved_cells_ = snapshot_.curved_cells;
-            curved_q_ = snapshot_.curved_q;
+            curved_cells_ = snap.curved_cells;
+            curved_q_ = snap.curved_q;
             curved_f_star_out_.assign(batch_size_ * curved_q_.size(), Scalar{0});
             std::fill(curved_f_star_valid_.begin(), curved_f_star_valid_.end(), std::uint8_t{0});
         }
     }
 
-    const bool snap_has_wall = !snapshot_.wall_indices.empty();
+    const bool snap_has_wall = !snap.wall_indices.empty();
     if (snap_has_wall) {
         ensure_wall_velocities_allocated();
     }
@@ -404,32 +411,32 @@ void BatchedCpuSolver::restore_snapshot_masked(
         }
         const std::size_t off = b * num_cells_;
         for (int q = 0; q < kQ; ++q) {
-            std::copy(snapshot_.f_curr[q].begin(), snapshot_.f_curr[q].end(), f_curr_[b][q].begin());
+            std::copy(snap.f_curr[q].begin(), snap.f_curr[q].end(), f_curr_[b][q].begin());
         }
-        std::copy(snapshot_.rho.begin(), snapshot_.rho.end(), rho_.data() + off);
-        std::copy(snapshot_.ux.begin(), snapshot_.ux.end(), ux_.data() + off);
-        std::copy(snapshot_.uy.begin(), snapshot_.uy.end(), uy_.data() + off);
-        std::copy(snapshot_.mask.begin(), snapshot_.mask.end(), mask_.data() + off);
+        std::copy(snap.rho.begin(), snap.rho.end(), rho_.data() + off);
+        std::copy(snap.ux.begin(), snap.ux.end(), ux_.data() + off);
+        std::copy(snap.uy.begin(), snap.uy.end(), uy_.data() + off);
+        std::copy(snap.mask.begin(), snap.mask.end(), mask_.data() + off);
         compute_row_solid_flags(
             mask_.data() + off, config_.nx, config_.ny, row_near_solid_.data() + b * config_.ny);
-        step_counts_[b] = snapshot_.step_count;
+        step_counts_[b] = snap.step_count;
         diverged_[b] = 0;
 
         clear_wall_velocities_env(b);
         if (snap_has_wall) {
-            env_wall_indices_[b] = snapshot_.wall_indices;
-            for (std::size_t k = 0; k < snapshot_.wall_indices.size(); ++k) {
-                const std::size_t idx = snapshot_.wall_indices[k];
-                wall_ux_[off + idx] = snapshot_.wall_ux[k];
-                wall_uy_[off + idx] = snapshot_.wall_uy[k];
+            env_wall_indices_[b] = snap.wall_indices;
+            for (std::size_t k = 0; k < snap.wall_indices.size(); ++k) {
+                const std::size_t idx = snap.wall_indices[k];
+                wall_ux_[off + idx] = snap.wall_ux[k];
+                wall_uy_[off + idx] = snap.wall_uy[k];
             }
             env_has_wall_[b] = 1;
         }
         if (curved_stride > 0) {
-            curved_f_star_valid_[b] = snapshot_.curved_f_star_valid ? std::uint8_t{1} : std::uint8_t{0};
-            if (snapshot_.curved_f_star_valid) {
+            curved_f_star_valid_[b] = snap.curved_f_star_valid ? std::uint8_t{1} : std::uint8_t{0};
+            if (snap.curved_f_star_valid) {
                 std::copy(
-                    snapshot_.curved_f_star_out.begin(), snapshot_.curved_f_star_out.end(),
+                    snap.curved_f_star_out.begin(), snap.curved_f_star_out.end(),
                     curved_f_star_out_.data() + b * curved_stride);
             }
         }

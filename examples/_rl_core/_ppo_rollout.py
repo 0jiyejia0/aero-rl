@@ -39,6 +39,8 @@ def alloc_rollout_buffers(
     critic_obs_dim: int,
     aux_dim: int,
     device: torch.device,
+    *,
+    act_dim: int = 1,
 ) -> dict[str, torch.Tensor]:
     """Pre-allocate GPU rollout buffers for Asymmetric Tanh-PPO / GRU-PPO."""
     buffers: dict[str, torch.Tensor] = {
@@ -46,7 +48,9 @@ def alloc_rollout_buffers(
         "priv_obs": torch.zeros(
             (t_steps, num_envs, critic_obs_dim), dtype=torch.float32, device=device
         ),
-        "raw_act": torch.zeros((t_steps, num_envs, 1), dtype=torch.float32, device=device),
+        "raw_act": torch.zeros(
+            (t_steps, num_envs, int(act_dim)), dtype=torch.float32, device=device
+        ),
         "logp": torch.zeros((t_steps, num_envs), dtype=torch.float32, device=device),
         "rew": torch.zeros((t_steps, num_envs), dtype=torch.float32, device=device),
         "done": torch.zeros((t_steps, num_envs), dtype=torch.float32, device=device),

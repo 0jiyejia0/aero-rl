@@ -12,13 +12,16 @@ namespace aero_rl::cuda {
 
 namespace {
 
-template <bool kPeriodic, GradMode2D kMode>
+template <BoundaryCondition kBC, GradMode2D kMode>
 __global__ void grad_collide_2d_kernel(
     Scalar* __restrict__ f_curr,
     const Scalar* __restrict__ rho_arr,
     const Scalar* __restrict__ ux_arr,
     const Scalar* __restrict__ uy_arr,
     const std::uint8_t* __restrict__ mask,
+    const Scalar* __restrict__ wall_ux,
+    const Scalar* __restrict__ wall_uy,
+    Scalar u_inlet,
     int nx,
     int ny,
     GradCollideParams params) {
@@ -29,27 +32,37 @@ __global__ void grad_collide_2d_kernel(
     }
     const int x = static_cast<int>(idx % static_cast<std::size_t>(nx));
     const int y = static_cast<int>(idx / static_cast<std::size_t>(nx));
-    grad_collide_cell_2d_dev<kPeriodic, kMode>(
-        f_curr, rho_arr, ux_arr, uy_arr, mask, nx, ny, n, x, y, idx, params);
+    grad_collide_cell_2d_dev<kBC, kMode>(
+        f_curr, rho_arr, ux_arr, uy_arr, mask, wall_ux, wall_uy, u_inlet, nx, ny, n, x, y, idx,
+        params);
 }
 
-template <bool kPeriodic>
-void dispatch_grad_mode_2d(const CudaBuffers& buf, const GradCollideParams& params) {
+template <BoundaryCondition kBC>
+void dispatch_grad_mode_2d(
+    const CudaBuffers& buf,
+    bool has_wall_velocity,
+    Scalar u_inlet,
+    const GradCollideParams& params) {
     const unsigned int grid = grid_dim_1d(buf.num_cells, kBlockSize);
     const int nx = static_cast<int>(buf.nx);
     const int ny = static_cast<int>(buf.ny);
+    const Scalar* wux = has_wall_velocity ? buf.d_wall_ux : nullptr;
+    const Scalar* wuy = has_wall_velocity ? buf.d_wall_uy : nullptr;
     if (params.collision == CollisionModel::HRR) {
-        grad_collide_2d_kernel<kPeriodic, GradMode2D::Hrr>
+        grad_collide_2d_kernel<kBC, GradMode2D::Hrr>
             <<<grid, kBlockSize, 0, buf.stream>>>(
-                buf.d_f_curr, buf.d_rho, buf.d_ux, buf.d_uy, buf.d_mask, nx, ny, params);
+                buf.d_f_curr, buf.d_rho, buf.d_ux, buf.d_uy, buf.d_mask,
+                wux, wuy, u_inlet, nx, ny, params);
     } else if (params.collision == CollisionModel::RR) {
-        grad_collide_2d_kernel<kPeriodic, GradMode2D::RrVreman>
+        grad_collide_2d_kernel<kBC, GradMode2D::RrVreman>
             <<<grid, kBlockSize, 0, buf.stream>>>(
-                buf.d_f_curr, buf.d_rho, buf.d_ux, buf.d_uy, buf.d_mask, nx, ny, params);
+                buf.d_f_curr, buf.d_rho, buf.d_ux, buf.d_uy, buf.d_mask,
+                wux, wuy, u_inlet, nx, ny, params);
     } else {
-        grad_collide_2d_kernel<kPeriodic, GradMode2D::TrtBgkVreman>
+        grad_collide_2d_kernel<kBC, GradMode2D::TrtBgkVreman>
             <<<grid, kBlockSize, 0, buf.stream>>>(
-                buf.d_f_curr, buf.d_rho, buf.d_ux, buf.d_uy, buf.d_mask, nx, ny, params);
+                buf.d_f_curr, buf.d_rho, buf.d_ux, buf.d_uy, buf.d_mask,
+                wux, wuy, u_inlet, nx, ny, params);
     }
 }
 
@@ -58,11 +71,25 @@ void dispatch_grad_mode_2d(const CudaBuffers& buf, const GradCollideParams& para
 void launch_grad_collide(
     const CudaBuffers& buf,
     BoundaryCondition boundary,
+    bool has_wall_velocity,
+    Scalar u_inlet,
     const GradCollideParams& params) {
-    if (boundary == BoundaryCondition::Periodic) {
-        dispatch_grad_mode_2d<true>(buf, params);
-    } else {
-        dispatch_grad_mode_2d<false>(buf, params);
+    switch (boundary) {
+        case BoundaryCondition::ChannelFreeSlip:
+            dispatch_grad_mode_2d<BoundaryCondition::ChannelFreeSlip>(buf, has_wall_velocity, u_inlet, params);
+            break;
+        case BoundaryCondition::ChannelNoSlip:
+            dispatch_grad_mode_2d<BoundaryCondition::ChannelNoSlip>(buf, has_wall_velocity, u_inlet, params);
+            break;
+        case BoundaryCondition::Periodic:
+            dispatch_grad_mode_2d<BoundaryCondition::Periodic>(buf, has_wall_velocity, u_inlet, params);
+            break;
+        case BoundaryCondition::ClosedBox:
+            dispatch_grad_mode_2d<BoundaryCondition::ClosedBox>(buf, has_wall_velocity, u_inlet, params);
+            break;
+        case BoundaryCondition::ChannelMovingGround:
+            dispatch_grad_mode_2d<BoundaryCondition::ChannelMovingGround>(buf, has_wall_velocity, u_inlet, params);
+            break;
     }
 }
 

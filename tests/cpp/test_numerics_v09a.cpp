@@ -956,6 +956,204 @@ void test_batched_alignment(std::string_view backend) {
              "Batched HRR+Vreman+NSCBC aligns with single-instance");
 }
 
+void test_nscbc_corners_and_hrr_wall_grad(std::string_view backend) {
+    // 1) 2D Poiseuille east-outlet corner accuracy (ChannelNoSlip + NSCBC).
+    {
+        constexpr std::size_t nx = 96;
+        constexpr std::size_t ny = 12;
+        SolverConfig cfg;
+        cfg.nx = nx;
+        cfg.ny = ny;
+        cfg.nu = 0.008f;
+        cfg.u_inlet = 0.03f;
+        cfg.collision = CollisionModel::TRT;
+        cfg.trt_magic = 3.0f / 16.0f;
+        cfg.boundary = BoundaryCondition::ChannelNoSlip;
+        cfg.outlet = OutletModel::NSCBC;
+        auto s = create_solver(backend, cfg);
+        s->step(3000);
+        check(!s->is_diverged(), "2D Poiseuille NSCBC corners healthy");
+        const auto ux = s->velocity_x();
+        const double u_out_bot = static_cast<double>(ux.data[0 * nx + (nx - 1)]);
+        const double u_out_top = static_cast<double>(ux.data[(ny - 1) * nx + (nx - 1)]);
+        const double u_out_mid = static_cast<double>(ux.data[(ny / 2) * nx + (nx - 1)]);
+        const double u_int_bot = static_cast<double>(ux.data[0 * nx + (nx - 8)]);
+        const double corner_jump = std::abs(u_out_bot - u_int_bot) / static_cast<double>(cfg.u_inlet);
+        const double sym_diff = std::abs(u_out_bot - u_out_top);
+        std::cout << "[2D Poiseuille NSCBC corner " << backend << "] u_out_bot=" << u_out_bot
+                  << " u_int_bot=" << u_int_bot << " u_out_mid=" << u_out_mid
+                  << " rel_jump=" << corner_jump << "\n";
+        check(sym_diff < 1e-5, "2D Poiseuille NSCBC top/bottom east corners symmetric");
+        check(corner_jump < 0.05, "2D Poiseuille NSCBC east corner matches interior wall layer (< 5%)");
+        check(u_out_bot > 0.0 && u_out_bot < 0.35 * u_out_mid,
+              "2D Poiseuille NSCBC east corner respects no-slip lateral wall");
+    }
+
+    // 2) 2D Couette-over-moving-ground east-outlet corner (ChannelMovingGround + solid top plate).
+    {
+        constexpr std::size_t nx = 64;
+        constexpr std::size_t ny = 12;
+        SolverConfig cfg;
+        cfg.nx = nx;
+        cfg.ny = ny;
+        cfg.nu = 0.02f;
+        cfg.u_inlet = 0.04f;
+        cfg.collision = CollisionModel::TRT;
+        cfg.trt_magic = 3.0f / 16.0f;
+        cfg.boundary = BoundaryCondition::ChannelMovingGround;
+        cfg.outlet = OutletModel::NSCBC;
+        auto s = create_solver(backend, cfg);
+        std::vector<std::uint8_t> mask(nx * ny, 0);
+        for (std::size_t x = 0; x < nx; ++x) {
+            mask[(ny - 1) * nx + x] = 1; // Stationary solid top wall
+        }
+        s->set_obstacle_mask(mask.data(), mask.size());
+        s->reset();
+        s->step(2500);
+        check(!s->is_diverged(), "2D MovingGround Couette NSCBC healthy");
+        const auto ux = s->velocity_x();
+        const double u_out_bot = static_cast<double>(ux.data[0 * nx + (nx - 1)]);
+        const double u_int_bot = static_cast<double>(ux.data[0 * nx + (nx - 8)]);
+        const double u_out_top_fluid = static_cast<double>(ux.data[(ny - 2) * nx + (nx - 1)]);
+        const double rel_jump = std::abs(u_out_bot - u_int_bot) / static_cast<double>(cfg.u_inlet);
+        std::cout << "[2D MovingGround NSCBC corner " << backend << "] u_out_bot=" << u_out_bot
+                  << " u_int_bot=" << u_int_bot << " u_out_top_fluid=" << u_out_top_fluid
+                  << " rel_jump=" << rel_jump << "\n";
+        check(rel_jump < 0.05, "2D MovingGround NSCBC bottom corner matches interior (< 5%)");
+        check(u_out_bot > 4.0 * u_out_top_fluid && u_out_bot > 0.75 * static_cast<double>(cfg.u_inlet),
+              "2D MovingGround NSCBC bottom corner preserves moving-ground momentum");
+    }
+
+    // 3) 3D Square-duct Poiseuille east-outlet edges & corners (ChannelNoSlip + NSCBC).
+    {
+        constexpr std::size_t nx = 48;
+        constexpr std::size_t ny = 10;
+        constexpr std::size_t nz = 10;
+        SolverConfig cfg;
+        cfg.nx = nx;
+        cfg.ny = ny;
+        cfg.nz = nz;
+        cfg.nu = 0.02f;
+        cfg.u_inlet = 0.04f;
+        cfg.collision = CollisionModel::TRT;
+        cfg.trt_magic = 3.0f / 16.0f;
+        cfg.boundary = BoundaryCondition::ChannelNoSlip;
+        cfg.outlet = OutletModel::NSCBC;
+        auto s = create_solver(backend, cfg);
+        s->step(1200);
+        check(!s->is_diverged(), "3D Poiseuille NSCBC edges/corners healthy");
+        const auto ux = s->velocity_x();
+        auto at = [&](std::size_t x, std::size_t y, std::size_t z) {
+            return static_cast<double>(ux.data[(z * ny + y) * nx + x]);
+        };
+        const double u_corner_out = at(nx - 1, 0, 0);
+        const double u_corner_opp = at(nx - 1, ny - 1, nz - 1);
+        const double u_corner_int = at(nx - 6, 0, 0);
+        const double u_edge_out = at(nx - 1, 0, nz / 2);
+        const double u_edge_int = at(nx - 6, 0, nz / 2);
+        const double u_center_out = at(nx - 1, ny / 2, nz / 2);
+        const double rel_edge = std::abs(u_edge_out - u_edge_int) / static_cast<double>(cfg.u_inlet);
+        const double rel_corner =
+            std::abs(u_corner_out - u_corner_int) / static_cast<double>(cfg.u_inlet);
+        std::cout << "[3D Duct NSCBC edge/corner " << backend << "] corner=" << u_corner_out
+                  << " (int=" << u_corner_int << ") edge=" << u_edge_out
+                  << " (int=" << u_edge_int << ") center=" << u_center_out << "\n";
+        check(std::abs(u_corner_out - u_corner_opp) < 1e-5,
+              "3D Duct NSCBC opposite east corners symmetric");
+        check(rel_edge < 0.06 && rel_corner < 0.06,
+              "3D Duct NSCBC east edge/corner match developed interior (< 6%)");
+        check(u_corner_out > 0.0 && u_corner_out < u_edge_out && u_edge_out < 0.5 * u_center_out,
+              "3D Duct NSCBC corner < edge < center hierarchy preserved");
+    }
+
+    // 4) 2D & 3D HRR(hrr_sigma=0.5) near-wall 2nd-order half-step gradient accuracy on Couette.
+    {
+        constexpr std::size_t nx = 8;
+        constexpr std::size_t ny = 12;
+        constexpr Scalar u_wall = 0.06f;
+        std::vector<std::uint8_t> mask(nx * ny, 0);
+        std::vector<std::size_t> top_idx;
+        for (std::size_t x = 0; x < nx; ++x) {
+            mask[x] = 1;
+            mask[(ny - 1) * nx + x] = 1;
+            top_idx.push_back((ny - 1) * nx + x);
+        }
+        const std::vector<Scalar> wux(top_idx.size(), u_wall);
+        const std::vector<Scalar> wuy(top_idx.size(), 0.0f);
+
+        SolverConfig cfg;
+        cfg.nx = nx;
+        cfg.ny = ny;
+        cfg.nu = 0.04f;
+        cfg.u_inlet = 0.0f;
+        cfg.collision = CollisionModel::HRR;
+        cfg.hrr_sigma = 0.5f;
+        cfg.boundary = BoundaryCondition::Periodic;
+        auto s = create_solver(backend, cfg);
+        s->set_obstacle_mask(mask.data(), mask.size());
+        s->reset();
+        s->set_wall_velocity_cells(top_idx.data(), wux.data(), wuy.data(), nullptr, top_idx.size());
+        s->step(3000);
+        check(!s->is_diverged(), "2D Couette HRR(sigma=0.5) healthy");
+        const auto ux = s->velocity_x();
+        const double h = static_cast<double>(ny - 2);
+        double max_err = 0.0;
+        for (std::size_t y = 1; y + 1 < ny; ++y) {
+            const double u_exact = static_cast<double>(u_wall) * (static_cast<double>(y) - 0.5) / h;
+            max_err = std::max(
+                max_err, std::abs(static_cast<double>(ux.data[y * nx + nx / 2]) - u_exact));
+        }
+        std::cout << "[2D Couette HRR(0.5) " << backend << "] max_analytic_err=" << max_err << "\n";
+        check(max_err < 1e-4, "2D Couette HRR(0.5) 2nd-order half-step wall gradient (< 1e-4)");
+    }
+    {
+        constexpr std::size_t nx = 6;
+        constexpr std::size_t ny = 12;
+        constexpr std::size_t nz = 6;
+        constexpr Scalar u_wall = 0.06f;
+        std::vector<std::uint8_t> mask(nx * ny * nz, 0);
+        std::vector<std::size_t> top_idx;
+        for (std::size_t z = 0; z < nz; ++z) {
+            for (std::size_t x = 0; x < nx; ++x) {
+                mask[(z * ny + 0) * nx + x] = 1;
+                const std::size_t ti = (z * ny + (ny - 1)) * nx + x;
+                mask[ti] = 1;
+                top_idx.push_back(ti);
+            }
+        }
+        const std::vector<Scalar> wux(top_idx.size(), u_wall);
+        const std::vector<Scalar> wuy(top_idx.size(), 0.0f);
+        const std::vector<Scalar> wuz(top_idx.size(), 0.0f);
+
+        SolverConfig cfg;
+        cfg.nx = nx;
+        cfg.ny = ny;
+        cfg.nz = nz;
+        cfg.nu = 0.05f;
+        cfg.u_inlet = 0.0f;
+        cfg.collision = CollisionModel::HRR;
+        cfg.hrr_sigma = 0.5f;
+        cfg.boundary = BoundaryCondition::Periodic;
+        auto s = create_solver(backend, cfg);
+        s->set_obstacle_mask(mask.data(), mask.size());
+        s->reset();
+        s->set_wall_velocity_cells(
+            top_idx.data(), wux.data(), wuy.data(), wuz.data(), top_idx.size());
+        s->step(2400);
+        check(!s->is_diverged(), "3D Couette HRR(sigma=0.5) healthy");
+        const auto ux = s->velocity_x();
+        const double h = static_cast<double>(ny - 2);
+        double max_err = 0.0;
+        for (std::size_t y = 1; y + 1 < ny; ++y) {
+            const double u_exact = static_cast<double>(u_wall) * (static_cast<double>(y) - 0.5) / h;
+            const std::size_t idx = ((nz / 2) * ny + y) * nx + nx / 2;
+            max_err = std::max(max_err, std::abs(static_cast<double>(ux.data[idx]) - u_exact));
+        }
+        std::cout << "[3D Couette HRR(0.5) " << backend << "] max_analytic_err=" << max_err << "\n";
+        check(max_err < 1e-4, "3D Couette HRR(0.5) 2nd-order half-step wall gradient (< 1e-4)");
+    }
+}
+
 #ifdef AERO_RL_ENABLE_CUDA
 void test_cpu_cuda_parity_v09a() {
     auto check_2d = [](const SolverConfig& cfg, const char* label) {
@@ -997,6 +1195,9 @@ void test_cpu_cuda_parity_v09a() {
         c.collision = CollisionModel::HRR;
         c.hrr_sigma = 0.96f;
         check_2d(c, "HRR+Vreman+NSCBC+Bouzidi");
+        c.boundary = BoundaryCondition::ChannelNoSlip;
+        c.hrr_sigma = 0.5f;
+        check_2d(c, "ChannelNoSlip+HRR(0.5)+Vreman+NSCBC+Bouzidi");
     }
 
     auto check_3d = [](const SolverConfig& cfg, const char* label) {
@@ -1038,6 +1239,9 @@ void test_cpu_cuda_parity_v09a() {
         c.hrr_sigma = 0.96f;
         c.outlet = OutletModel::NSCBC;
         check_3d(c, "3D HRR+Vreman+MovingGround+NSCBC+Bouzidi");
+        c.boundary = BoundaryCondition::ChannelNoSlip;
+        c.hrr_sigma = 0.5f;
+        check_3d(c, "3D HRR(0.5)+Vreman+ChannelNoSlip+NSCBC+Bouzidi");
     }
 }
 #endif
@@ -1052,6 +1256,7 @@ int main() {
     test_vreman_zero_wall_viscosity("cpu");
     test_hrr_equivalence_stability_and_fusion("cpu");
     test_batched_alignment("cpu");
+    test_nscbc_corners_and_hrr_wall_grad("cpu");
 
 #ifdef AERO_RL_ENABLE_CUDA
     test_uniform_fixed_point("cuda");
@@ -1060,6 +1265,7 @@ int main() {
     test_vreman_zero_wall_viscosity("cuda");
     test_hrr_equivalence_stability_and_fusion("cuda");
     test_batched_alignment("cuda");
+    test_nscbc_corners_and_hrr_wall_grad("cuda");
     test_cpu_cuda_parity_v09a();
 #endif
 

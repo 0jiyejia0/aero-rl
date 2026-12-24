@@ -30,6 +30,13 @@ __global__ void init_equilibrium_3d_kernel(
     write_equilibrium_3d(f_curr, rho, ux, uy, uz, n, idx, rho0, ux_init, 0.0f, 0.0f);
 }
 
+template <int kDir>
+__device__ inline Scalar refill_feq_3d(
+    Scalar rho, Scalar ux, Scalar uy, Scalar uz, Scalar base) {
+    const Scalar cu = compute_cu_3d<kDir>(ux, uy, uz);
+    return kW[kDir] * rho * (base + 3.0f * cu + 4.5f * cu * cu);
+}
+
 __global__ void apply_mask_3d_kernel(
     Scalar* __restrict__ f_curr,
     Scalar* __restrict__ rho,
@@ -47,6 +54,7 @@ __global__ void apply_mask_3d_kernel(
     constexpr Scalar kMinRho = 0.1f;
     constexpr Scalar kMaxSpeedSq = 0.35f * 0.35f;
     constexpr Scalar kSpeedCap = 0.3499f;
+    constexpr Scalar kMinPop = -0.5f;
 
     const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= n) {
@@ -68,11 +76,17 @@ __global__ void apply_mask_3d_kernel(
     const int y = static_cast<int>(rem / static_cast<std::size_t>(nx));
     const int x = static_cast<int>(rem - static_cast<std::size_t>(y) * static_cast<std::size_t>(nx));
 
+    // Explicit scalar accumulators keep all 19 non-equilibrium sums in registers (0 local spill).
     Scalar sum_rho = 0.0f;
     Scalar sum_ux = 0.0f;
     Scalar sum_uy = 0.0f;
     Scalar sum_uz = 0.0f;
+    Scalar fn0 = 0.0f, fn1 = 0.0f, fn2 = 0.0f, fn3 = 0.0f, fn4 = 0.0f;
+    Scalar fn5 = 0.0f, fn6 = 0.0f, fn7 = 0.0f, fn8 = 0.0f, fn9 = 0.0f;
+    Scalar fn10 = 0.0f, fn11 = 0.0f, fn12 = 0.0f, fn13 = 0.0f, fn14 = 0.0f;
+    Scalar fn15 = 0.0f, fn16 = 0.0f, fn17 = 0.0f, fn18 = 0.0f;
     int count = 0;
+
     #pragma unroll
     for (int i = 1; i < kQ; ++i) {
         int nbx = x + kCx[i];
@@ -100,13 +114,44 @@ __global__ void apply_mask_3d_kernel(
         const Scalar vx = ux[nb];
         const Scalar vy = uy[nb];
         const Scalar vz = uz[nb];
-        if (isfinite(r) && isfinite(vx) && isfinite(vy) && isfinite(vz) && r > kMinRho) {
-            sum_rho += r;
-            sum_ux += vx;
-            sum_uy += vy;
-            sum_uz += vz;
-            ++count;
+        if (!isfinite(r) || !isfinite(vx) || !isfinite(vy) || !isfinite(vz) || r <= kMinRho) {
+            continue;
         }
+        bool pops_ok = true;
+        #pragma unroll
+        for (int q = 0; q < kQ; ++q) {
+            if (!isfinite(f_curr[static_cast<std::size_t>(q) * n + nb])) {
+                pops_ok = false;
+            }
+        }
+        if (!pops_ok) {
+            continue;
+        }
+        const Scalar base_nb = 1.0f - 1.5f * (vx * vx + vy * vy + vz * vz);
+        fn0 += f_curr[nb] - refill_feq_3d<0>(r, vx, vy, vz, base_nb);
+        fn1 += f_curr[1 * n + nb] - refill_feq_3d<1>(r, vx, vy, vz, base_nb);
+        fn2 += f_curr[2 * n + nb] - refill_feq_3d<2>(r, vx, vy, vz, base_nb);
+        fn3 += f_curr[3 * n + nb] - refill_feq_3d<3>(r, vx, vy, vz, base_nb);
+        fn4 += f_curr[4 * n + nb] - refill_feq_3d<4>(r, vx, vy, vz, base_nb);
+        fn5 += f_curr[5 * n + nb] - refill_feq_3d<5>(r, vx, vy, vz, base_nb);
+        fn6 += f_curr[6 * n + nb] - refill_feq_3d<6>(r, vx, vy, vz, base_nb);
+        fn7 += f_curr[7 * n + nb] - refill_feq_3d<7>(r, vx, vy, vz, base_nb);
+        fn8 += f_curr[8 * n + nb] - refill_feq_3d<8>(r, vx, vy, vz, base_nb);
+        fn9 += f_curr[9 * n + nb] - refill_feq_3d<9>(r, vx, vy, vz, base_nb);
+        fn10 += f_curr[10 * n + nb] - refill_feq_3d<10>(r, vx, vy, vz, base_nb);
+        fn11 += f_curr[11 * n + nb] - refill_feq_3d<11>(r, vx, vy, vz, base_nb);
+        fn12 += f_curr[12 * n + nb] - refill_feq_3d<12>(r, vx, vy, vz, base_nb);
+        fn13 += f_curr[13 * n + nb] - refill_feq_3d<13>(r, vx, vy, vz, base_nb);
+        fn14 += f_curr[14 * n + nb] - refill_feq_3d<14>(r, vx, vy, vz, base_nb);
+        fn15 += f_curr[15 * n + nb] - refill_feq_3d<15>(r, vx, vy, vz, base_nb);
+        fn16 += f_curr[16 * n + nb] - refill_feq_3d<16>(r, vx, vy, vz, base_nb);
+        fn17 += f_curr[17 * n + nb] - refill_feq_3d<17>(r, vx, vy, vz, base_nb);
+        fn18 += f_curr[18 * n + nb] - refill_feq_3d<18>(r, vx, vy, vz, base_nb);
+        sum_rho += r;
+        sum_ux += vx;
+        sum_uy += vy;
+        sum_uz += vz;
+        ++count;
     }
     if (count > 0) {
         const Scalar inv_cnt = 1.0f / static_cast<Scalar>(count);
@@ -121,7 +166,57 @@ __global__ void apply_mask_3d_kernel(
             uy_avg *= scale;
             uz_avg *= scale;
         }
-        write_equilibrium_3d(f_curr, rho, ux, uy, uz, n, idx, rho_avg, ux_avg, uy_avg, uz_avg);
+        const Scalar base_avg =
+            1.0f - 1.5f * (ux_avg * ux_avg + uy_avg * uy_avg + uz_avg * uz_avg);
+        fn0 = refill_feq_3d<0>(rho_avg, ux_avg, uy_avg, uz_avg, base_avg) + fn0 * inv_cnt;
+        fn1 = refill_feq_3d<1>(rho_avg, ux_avg, uy_avg, uz_avg, base_avg) + fn1 * inv_cnt;
+        fn2 = refill_feq_3d<2>(rho_avg, ux_avg, uy_avg, uz_avg, base_avg) + fn2 * inv_cnt;
+        fn3 = refill_feq_3d<3>(rho_avg, ux_avg, uy_avg, uz_avg, base_avg) + fn3 * inv_cnt;
+        fn4 = refill_feq_3d<4>(rho_avg, ux_avg, uy_avg, uz_avg, base_avg) + fn4 * inv_cnt;
+        fn5 = refill_feq_3d<5>(rho_avg, ux_avg, uy_avg, uz_avg, base_avg) + fn5 * inv_cnt;
+        fn6 = refill_feq_3d<6>(rho_avg, ux_avg, uy_avg, uz_avg, base_avg) + fn6 * inv_cnt;
+        fn7 = refill_feq_3d<7>(rho_avg, ux_avg, uy_avg, uz_avg, base_avg) + fn7 * inv_cnt;
+        fn8 = refill_feq_3d<8>(rho_avg, ux_avg, uy_avg, uz_avg, base_avg) + fn8 * inv_cnt;
+        fn9 = refill_feq_3d<9>(rho_avg, ux_avg, uy_avg, uz_avg, base_avg) + fn9 * inv_cnt;
+        fn10 = refill_feq_3d<10>(rho_avg, ux_avg, uy_avg, uz_avg, base_avg) + fn10 * inv_cnt;
+        fn11 = refill_feq_3d<11>(rho_avg, ux_avg, uy_avg, uz_avg, base_avg) + fn11 * inv_cnt;
+        fn12 = refill_feq_3d<12>(rho_avg, ux_avg, uy_avg, uz_avg, base_avg) + fn12 * inv_cnt;
+        fn13 = refill_feq_3d<13>(rho_avg, ux_avg, uy_avg, uz_avg, base_avg) + fn13 * inv_cnt;
+        fn14 = refill_feq_3d<14>(rho_avg, ux_avg, uy_avg, uz_avg, base_avg) + fn14 * inv_cnt;
+        fn15 = refill_feq_3d<15>(rho_avg, ux_avg, uy_avg, uz_avg, base_avg) + fn15 * inv_cnt;
+        fn16 = refill_feq_3d<16>(rho_avg, ux_avg, uy_avg, uz_avg, base_avg) + fn16 * inv_cnt;
+        fn17 = refill_feq_3d<17>(rho_avg, ux_avg, uy_avg, uz_avg, base_avg) + fn17 * inv_cnt;
+        fn18 = refill_feq_3d<18>(rho_avg, ux_avg, uy_avg, uz_avg, base_avg) + fn18 * inv_cnt;
+        auto ok = [](Scalar v) -> bool { return isfinite(v) && v >= kMinPop; };
+        if (ok(fn0) && ok(fn1) && ok(fn2) && ok(fn3) && ok(fn4) && ok(fn5) && ok(fn6) &&
+            ok(fn7) && ok(fn8) && ok(fn9) && ok(fn10) && ok(fn11) && ok(fn12) && ok(fn13) &&
+            ok(fn14) && ok(fn15) && ok(fn16) && ok(fn17) && ok(fn18)) {
+            f_curr[idx] = fn0;
+            f_curr[1 * n + idx] = fn1;
+            f_curr[2 * n + idx] = fn2;
+            f_curr[3 * n + idx] = fn3;
+            f_curr[4 * n + idx] = fn4;
+            f_curr[5 * n + idx] = fn5;
+            f_curr[6 * n + idx] = fn6;
+            f_curr[7 * n + idx] = fn7;
+            f_curr[8 * n + idx] = fn8;
+            f_curr[9 * n + idx] = fn9;
+            f_curr[10 * n + idx] = fn10;
+            f_curr[11 * n + idx] = fn11;
+            f_curr[12 * n + idx] = fn12;
+            f_curr[13 * n + idx] = fn13;
+            f_curr[14 * n + idx] = fn14;
+            f_curr[15 * n + idx] = fn15;
+            f_curr[16 * n + idx] = fn16;
+            f_curr[17 * n + idx] = fn17;
+            f_curr[18 * n + idx] = fn18;
+            rho[idx] = rho_avg;
+            ux[idx] = ux_avg;
+            uy[idx] = uy_avg;
+            uz[idx] = uz_avg;
+        } else {
+            write_equilibrium_3d(f_curr, rho, ux, uy, uz, n, idx, rho_avg, ux_avg, uy_avg, uz_avg);
+        }
     } else {
         write_equilibrium_3d(f_curr, rho, ux, uy, uz, n, idx, rho0, 0.0f, 0.0f, 0.0f);
     }

@@ -396,6 +396,95 @@ def test_gp_bo_beats_random_and_cem_under_low_budget() -> None:
     assert bo_q.eval_count == 16 and np.isfinite(bo_q.best_value)
 
 
+def test_gp_bo_noisy_plugin_ei_and_profile_noise_estimation() -> None:
+    _ensure_examples_on_path()
+    from _opt_core import GPBayesianOptimizer
+
+    dim = 5
+    x_star = np.array([0.35, -0.40, 0.25, -0.30, 0.20], dtype=np.float64)
+    w = np.array([2.5, 2.0, 1.5, 1.2, 0.8], dtype=np.float64)
+
+    def true_fn(x: np.ndarray) -> float:
+        d = x - x_star
+        return -float(np.sum(w * d * d))
+
+    # Add substantial Gaussian observation noise (sigma = 0.25) so naive max(y) EI is misled.
+    noise_std = 0.25
+    true_bests: list[float] = []
+    noisy_vars: list[float] = []
+    clean_vars: list[float] = []
+    rnd_bests: list[float] = []
+    for seed in (0, 1, 2):
+        rng_n = np.random.default_rng(100 + seed)
+        bo = GPBayesianOptimizer(
+            dim, n_init=12, acquisition="ei", n_candidates=1024, trust_region=False, seed=seed
+        )
+        assert not bo.trust_region_enabled
+        best_true = -np.inf
+        for _ in range(56):
+            cand = bo.ask(batch_size=1)
+            tv = true_fn(cand[0])
+            best_true = max(best_true, tv)
+            bo.tell(cand, [tv + float(rng_n.normal(0.0, noise_std))])
+        true_bests.append(best_true)
+        noisy_vars.append(bo._noise_var)
+
+        # Clean noiseless reference on same budget to verify noise variance adaptation.
+        bo_clean = GPBayesianOptimizer(
+            dim, n_init=12, acquisition="ei", n_candidates=1024, trust_region=False, seed=seed
+        )
+        for _ in range(56):
+            cand = bo_clean.ask(batch_size=1)
+            bo_clean.tell(cand, [true_fn(cand[0])])
+        clean_vars.append(bo_clean._noise_var)
+
+        rng_r = np.random.default_rng(200 + seed)
+        pts = rng_r.uniform(-1.0, 1.0, size=(56, dim))
+        rnd_bests.append(max(true_fn(row) for row in pts))
+
+    # GP-BO must infer far larger noise variance on noisy targets and beat random decisively.
+    assert float(np.mean(noisy_vars)) > 5e-3
+    assert float(np.mean(noisy_vars)) > 4.0 * float(np.mean(clean_vars))
+    assert -float(np.mean(true_bests)) < 0.25 * (-float(np.mean(rnd_bests)))
+
+
+def test_gp_bo_16d_turbo_trust_region_beats_global_lhs() -> None:
+    _ensure_examples_on_path()
+    from _opt_core import GPBayesianOptimizer
+
+    dim = 16
+    rng_t = np.random.default_rng(99)
+    x_star = rng_t.uniform(-0.55, 0.55, size=dim)
+    # Effective low-rank + anisotropic weights mimicking 16D B-Spline FFD.
+    weights = np.geomspace(4.0, 0.25, dim)
+
+    def objective(x: np.ndarray) -> float:
+        d = x - x_star
+        return -float(np.sum(weights * (d**2)))
+
+    budget = 96
+    turbo_errs: list[float] = []
+    global_errs: list[float] = []
+    for seed in (0, 1, 2):
+        bo_tr = GPBayesianOptimizer(
+            dim, n_init=18, acquisition="ei", n_candidates=1024, trust_region="auto", seed=seed
+        )
+        assert bo_tr.trust_region_enabled
+        bo_gl = GPBayesianOptimizer(
+            dim, n_init=18, acquisition="ei", n_candidates=1024, trust_region=False, seed=seed
+        )
+        assert not bo_gl.trust_region_enabled
+        for _ in range(budget):
+            c_tr = bo_tr.ask(batch_size=1)
+            bo_tr.tell(c_tr, [objective(c_tr[0])])
+            c_gl = bo_gl.ask(batch_size=1)
+            bo_gl.tell(c_gl, [objective(c_gl[0])])
+        turbo_errs.append(-bo_tr.best_value)
+        global_errs.append(-bo_gl.best_value)
+
+    assert float(np.mean(turbo_errs)) < 0.65 * float(np.mean(global_errs))
+
+
 def test_zero_heavy_deps_for_aero_rl_and_opt_core() -> None:
     code = f"""
 import importlib.abc, sys

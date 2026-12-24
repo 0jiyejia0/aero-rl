@@ -157,6 +157,8 @@ void launch_east_outlet_epilogue(
 void launch_grad_collide(
     const CudaBuffers& buf,
     BoundaryCondition boundary,
+    bool has_wall_velocity,
+    Scalar u_inlet,
     const GradCollideParams& params);
 
 } // namespace aero_rl::cuda

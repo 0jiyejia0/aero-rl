@@ -607,16 +607,18 @@ void launch_batched_curved_force_delta(
 
 void launch_batched_restore_curved_snapshot_masked(
     const BatchedCudaBuffers& buf,
+    std::size_t snapshot_id,
     bool snap_curved_f_star_valid) {
     if (buf.curved_cell_count == 0) {
         return;
     }
+    const CudaSnapshotSlot& slot = buf.snap_slots[snapshot_id];
     const std::size_t stride = buf.curved_cell_count * kCurvedStride2D;
     const dim3 grid(grid_dim_1d(std::max<std::size_t>(1, stride), kCurvedBlockSize),
                     static_cast<unsigned int>(buf.batch_size));
     batched_restore_curved_snapshot_masked_kernel<<<grid, kCurvedBlockSize, 0, buf.stream>>>(
         buf.d_curved_f_star_out, buf.d_curved_f_star_valid,
-        buf.d_snap_curved_f_star_out, buf.d_active_mask, stride,
+        slot.d_curved_f_star_out, buf.d_active_mask, stride,
         snap_curved_f_star_valid ? std::uint8_t{1} : std::uint8_t{0});
 }
 

@@ -26,7 +26,12 @@ PolicyKind = Literal["gru", "mlp"]
 
 @dataclass
 class PPOv2Config:
-    """Hyperparameters for GPU-Native Asymmetric Tanh-PPO / GRU-PPO."""
+    """Hyperparameters for GPU-Native Asymmetric Tanh-PPO / GRU-PPO.
+
+    Note: for recurrent policies (`policy="gru"`), setting `rollout_steps < episode_length`
+    performs truncated BPTT across rollout boundaries while preserving live hidden state
+    (`init_h`) and bootstrapping GAE with `V(s_next, h_next)`.
+    """
 
     policy: PolicyKind = "gru"
     dist_type: DistType = "tanh_normal"
@@ -41,6 +46,7 @@ class PPOv2Config:
     gamma: float = 0.99
     gae_lambda: float = 0.95
     clip_coef: float = 0.2
+    clip_vloss: bool = True
     vf_coef: float = 0.5
     ent_coef: float = 0.005
     aux_coef: float = 0.25
@@ -68,10 +74,11 @@ def _ppo_minibatch_step(
     mb_ret: torch.Tensor,
     cfg: PPOv2Config,
     *,
+    old_val: torch.Tensor | None = None,
     aux_pred: torch.Tensor | None = None,
     aux_target: torch.Tensor | None = None,
 ) -> tuple[float, float]:
-    """Compute clipped PPO + value + entropy + optional aux MSE loss and apply one Adam step."""
+    """Compute clipped PPO + value (with optional Value Clipping) + entropy + aux MSE loss."""
     log_ratio = new_logp - old_logp
     ratio = torch.exp(log_ratio)
     with torch.no_grad():
@@ -83,7 +90,12 @@ def _ppo_minibatch_step(
     pg1 = -mb_adv * ratio
     pg2 = -mb_adv * torch.clamp(ratio, 1.0 - cfg.clip_coef, 1.0 + cfg.clip_coef)
     pg_loss = torch.max(pg1, pg2).mean()
-    v_loss = 0.5 * ((new_val - mb_ret) ** 2).mean()
+    if cfg.clip_vloss and old_val is not None:
+        v_unclipped = (new_val - mb_ret) ** 2
+        v_clipped = old_val + torch.clamp(new_val - old_val, -cfg.clip_coef, cfg.clip_coef)
+        v_loss = 0.5 * torch.max(v_unclipped, (v_clipped - mb_ret) ** 2).mean()
+    else:
+        v_loss = 0.5 * ((new_val - mb_ret) ** 2).mean()
     loss = pg_loss + cfg.vf_coef * v_loss - cfg.ent_coef * entropy.mean()
     aux_val = 0.0
     if aux_pred is not None and aux_target is not None and cfg.aux_coef > 0.0:
@@ -137,6 +149,7 @@ def _ppo_update_gru_v2(
             kl_mb, aux_mb = _ppo_minibatch_step(
                 agent, optimizer, new_logp, logp_buf[:, mb], entropy, new_val,
                 adv_buf[:, mb], ret_buf[:, mb], cfg,
+                old_val=buffers["val"][:, mb],
                 aux_pred=aux_pred, aux_target=None if aux_buf is None else aux_buf[:, mb],
             )
             kl_sum += kl_mb
@@ -158,8 +171,9 @@ def _ppo_update_mlp_v2(
 ) -> dict[str, float]:
     b_obs = buffers["obs"].reshape(-1, agent.actor_obs_dim)
     b_priv = buffers["priv_obs"].reshape(-1, agent.critic_obs_dim)
-    b_raw_act = buffers["raw_act"].reshape(-1, 1)
+    b_raw_act = buffers["raw_act"].reshape(-1, agent.act_dim)
     b_logp = buffers["logp"].reshape(-1)
+    b_val = buffers["val"].reshape(-1)
     b_adv = adv_buf.reshape(-1)
     b_ret = ret_buf.reshape(-1)
     batch_size = b_obs.shape[0]
@@ -177,7 +191,7 @@ def _ppo_update_mlp_v2(
             )
             kl_mb, _ = _ppo_minibatch_step(
                 agent, optimizer, new_logp, b_logp[idx], entropy, new_val,
-                b_adv[idx], b_ret[idx], cfg,
+                b_adv[idx], b_ret[idx], cfg, old_val=b_val[idx],
             )
             kl_sum += kl_mb
             n_mb += 1
@@ -202,10 +216,15 @@ def train_ppo_v2(
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(cfg.seed)
 
+    if int(cfg.rollout_steps) < 1:
+        raise ValueError(f"rollout_steps must be >= 1, got {cfg.rollout_steps}.")
+
     obs, info = vec_env.reset_gpu(seed=cfg.seed)
     device = obs.device
     num_envs = int(vec_env.num_envs)
     actor_obs_dim = int(obs.shape[1])
+    act_space = getattr(vec_env, "single_action_space", None)
+    act_dim = int(np.prod(act_space.shape)) if (act_space is not None and act_space.shape) else 1
 
     if cfg.asymmetric and "privileged_obs_gpu" not in info:
         raise ValueError("asymmetric=True requires vec_env with return_privileged_state=True.")
@@ -222,6 +241,7 @@ def train_ppo_v2(
         agent: AsymmetricActorCriticGRU | AsymmetricActorCriticMLP = AsymmetricActorCriticGRU(
             actor_obs_dim=actor_obs_dim,
             critic_obs_dim=critic_obs_dim,
+            act_dim=act_dim,
             hidden_size=cfg.hidden_size,
             aux_dim=aux_dim,
             dist_type=cfg.dist_type,
@@ -232,6 +252,7 @@ def train_ppo_v2(
         agent = AsymmetricActorCriticMLP(
             actor_obs_dim=actor_obs_dim,
             critic_obs_dim=critic_obs_dim,
+            act_dim=act_dim,
             hidden_size=cfg.hidden_size,
             dist_type=cfg.dist_type,
             reflection_op=refl,
@@ -245,7 +266,7 @@ def train_ppo_v2(
         else None
     )
     buffers = alloc_rollout_buffers(
-        cfg.rollout_steps, num_envs, actor_obs_dim, critic_obs_dim, aux_dim, device
+        cfg.rollout_steps, num_envs, actor_obs_dim, critic_obs_dim, aux_dim, device, act_dim=act_dim
     )
     hidden = (
         agent.initial_hidden(num_envs, device)

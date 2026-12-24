@@ -19,14 +19,66 @@ enum class GradMode3D : std::uint8_t {
     Hrr,
 };
 
-// Compute fluid-only 3D velocity gradients and immediately reduce them to Vreman delta_tau
+enum class NbKind : std::uint8_t { Fluid, Wall, FreeSlip, Open };
+
+// 2nd-order half-step Lagrange derivative next to known-velocity walls (located at +-0.5).
+__device__ inline Scalar deriv_1d_wall_3d_dev(
+    Scalar u_c, NbKind km, Scalar um, NbKind kp, Scalar up, bool is_normal) {
+    if (is_normal) {
+        if (km == NbKind::FreeSlip) { km = NbKind::Wall; um = 0.0f; }
+        if (kp == NbKind::FreeSlip) { kp = NbKind::Wall; up = 0.0f; }
+    }
+    if (km == NbKind::Fluid && kp == NbKind::Fluid) {
+        return 0.5f * (up - um);
+    }
+    if (km == NbKind::Wall && kp == NbKind::Fluid) {
+        return (1.0f / 3.0f) * up + u_c - (4.0f / 3.0f) * um;
+    }
+    if (km == NbKind::Fluid && kp == NbKind::Wall) {
+        return (4.0f / 3.0f) * up - u_c - (1.0f / 3.0f) * um;
+    }
+    if (km == NbKind::Wall && kp == NbKind::Wall) {
+        return up - um;
+    }
+    if (km == NbKind::FreeSlip && kp == NbKind::Fluid) {
+        return 0.5f * (up - u_c);
+    }
+    if (km == NbKind::Fluid && kp == NbKind::FreeSlip) {
+        return 0.5f * (u_c - um);
+    }
+    if (km == NbKind::FreeSlip && kp == NbKind::Wall) {
+        return (4.0f / 3.0f) * (up - u_c);
+    }
+    if (km == NbKind::Wall && kp == NbKind::FreeSlip) {
+        return (4.0f / 3.0f) * (u_c - um);
+    }
+    if (km == NbKind::Open && kp == NbKind::Fluid) {
+        return up - u_c;
+    }
+    if (km == NbKind::Fluid && kp == NbKind::Open) {
+        return u_c - um;
+    }
+    if (km == NbKind::Wall && kp == NbKind::Open) {
+        return 2.0f * (u_c - um);
+    }
+    if (km == NbKind::Open && kp == NbKind::Wall) {
+        return 2.0f * (up - u_c);
+    }
+    return 0.0f;
+}
+
+// Compute wall-aware 3D velocity gradients and immediately reduce them to Vreman delta_tau
 // and (for HRR) symmetric strain-rate S_ab so all 9 gradient registers die before loading f_curr.
-template <bool kPeriodic, bool kNeedStrain>
+template <BoundaryCondition kBC, bool kNeedStrain>
 __device__ inline void compute_vreman_and_strain_3d(
     const Scalar* __restrict__ ux,
     const Scalar* __restrict__ uy,
     const Scalar* __restrict__ uz,
     const std::uint8_t* __restrict__ mask,
+    const Scalar* __restrict__ wall_ux,
+    const Scalar* __restrict__ wall_uy,
+    const Scalar* __restrict__ wall_uz,
+    Scalar u_inlet,
     int nx,
     int ny,
     int nz,
@@ -39,6 +91,7 @@ __device__ inline void compute_vreman_and_strain_3d(
     Scalar& delta_tau_out,
     Scalar& s_xx, Scalar& s_yy, Scalar& s_zz,
     Scalar& s_xy, Scalar& s_xz, Scalar& s_yz) {
+    constexpr bool kPeriodic = (kBC == BoundaryCondition::Periodic);
     const Scalar ux_c = ux[idx];
     const Scalar uy_c = uy[idx];
     const Scalar uz_c = uz[idx];
@@ -46,82 +99,98 @@ __device__ inline void compute_vreman_and_strain_3d(
     const std::size_t z_plane = static_cast<std::size_t>(z) * plane;
     const std::size_t row_base = z_plane + static_cast<std::size_t>(y) * static_cast<std::size_t>(nx);
 
+    auto read_nb = [&](std::size_t nb, NbKind& kind, Scalar& vx, Scalar& vy, Scalar& vz) {
+        if (mask[nb] == 0) {
+            kind = NbKind::Fluid;
+            vx = ux[nb];
+            vy = uy[nb];
+            vz = uz[nb];
+        } else {
+            kind = NbKind::Wall;
+            vx = (wall_ux != nullptr) ? wall_ux[nb] : 0.0f;
+            vy = (wall_uy != nullptr) ? wall_uy[nb] : 0.0f;
+            vz = (wall_uz != nullptr) ? wall_uz[nb] : 0.0f;
+        }
+    };
+
     Scalar a11, a12, a13;
     {
-        const int xm = (x > 0) ? (x - 1) : (kPeriodic ? (nx - 1) : -1);
-        const int xp = (x + 1 < nx) ? (x + 1) : (kPeriodic ? 0 : -1);
-        const std::size_t im = (xm >= 0) ? (row_base + static_cast<std::size_t>(xm)) : 0;
-        const std::size_t ip = (xp >= 0) ? (row_base + static_cast<std::size_t>(xp)) : 0;
-        const bool hm = (xm >= 0) && (mask[im] == 0);
-        const bool hp = (xp >= 0) && (mask[ip] == 0);
-        if (hm && hp) {
-            a11 = 0.5f * (ux[ip] - ux[im]);
-            a12 = 0.5f * (uy[ip] - uy[im]);
-            a13 = 0.5f * (uz[ip] - uz[im]);
-        } else if (hp) {
-            a11 = ux[ip] - ux_c;
-            a12 = uy[ip] - uy_c;
-            a13 = uz[ip] - uz_c;
-        } else if (hm) {
-            a11 = ux_c - ux[im];
-            a12 = uy_c - uy[im];
-            a13 = uz_c - uz[im];
-        } else {
-            a11 = a12 = a13 = 0.0f;
+        NbKind km = NbKind::Open;
+        NbKind kp = NbKind::Open;
+        Scalar umx = 0.0f, umy = 0.0f, umz = 0.0f;
+        Scalar upx = 0.0f, upy = 0.0f, upz = 0.0f;
+        if (x > 0 || kPeriodic) {
+            const int xm = (x > 0) ? (x - 1) : (nx - 1);
+            read_nb(row_base + static_cast<std::size_t>(xm), km, umx, umy, umz);
+        } else if constexpr (kBC == BoundaryCondition::ClosedBox) {
+            km = NbKind::Wall;
         }
+        if (x + 1 < nx || kPeriodic) {
+            const int xp = (x + 1 < nx) ? (x + 1) : 0;
+            read_nb(row_base + static_cast<std::size_t>(xp), kp, upx, upy, upz);
+        } else if constexpr (kBC == BoundaryCondition::ClosedBox) {
+            kp = NbKind::Wall;
+        }
+        a11 = deriv_1d_wall_3d_dev(ux_c, km, umx, kp, upx, /*is_normal=*/true);
+        a12 = deriv_1d_wall_3d_dev(uy_c, km, umy, kp, upy, /*is_normal=*/false);
+        a13 = deriv_1d_wall_3d_dev(uz_c, km, umz, kp, upz, /*is_normal=*/false);
     }
 
     Scalar a21, a22, a23;
     {
-        const int ym = (y > 0) ? (y - 1) : (kPeriodic ? (ny - 1) : -1);
-        const int yp = (y + 1 < ny) ? (y + 1) : (kPeriodic ? 0 : -1);
+        NbKind km = NbKind::Wall;
+        NbKind kp = NbKind::Wall;
+        Scalar umx = 0.0f, umy = 0.0f, umz = 0.0f;
+        Scalar upx = 0.0f, upy = 0.0f, upz = 0.0f;
         const std::size_t zx_off = z_plane + static_cast<std::size_t>(x);
-        const std::size_t im = (ym >= 0) ? (zx_off + static_cast<std::size_t>(ym) * static_cast<std::size_t>(nx)) : 0;
-        const std::size_t ip = (yp >= 0) ? (zx_off + static_cast<std::size_t>(yp) * static_cast<std::size_t>(nx)) : 0;
-        const bool hm = (ym >= 0) && (mask[im] == 0);
-        const bool hp = (yp >= 0) && (mask[ip] == 0);
-        if (hm && hp) {
-            a21 = 0.5f * (ux[ip] - ux[im]);
-            a22 = 0.5f * (uy[ip] - uy[im]);
-            a23 = 0.5f * (uz[ip] - uz[im]);
-        } else if (hp) {
-            a21 = ux[ip] - ux_c;
-            a22 = uy[ip] - uy_c;
-            a23 = uz[ip] - uz_c;
-        } else if (hm) {
-            a21 = ux_c - ux[im];
-            a22 = uy_c - uy[im];
-            a23 = uz_c - uz[im];
-        } else {
-            a21 = a22 = a23 = 0.0f;
+        if (y > 0 || kPeriodic) {
+            const int ym = (y > 0) ? (y - 1) : (ny - 1);
+            read_nb(zx_off + static_cast<std::size_t>(ym) * static_cast<std::size_t>(nx),
+                    km, umx, umy, umz);
+        } else if constexpr (kBC == BoundaryCondition::ChannelFreeSlip) {
+            km = NbKind::FreeSlip;
+        } else if constexpr (kBC == BoundaryCondition::ChannelMovingGround) {
+            km = NbKind::Wall;
+            umx = u_inlet;
         }
+        if (y + 1 < ny || kPeriodic) {
+            const int yp = (y + 1 < ny) ? (y + 1) : 0;
+            read_nb(zx_off + static_cast<std::size_t>(yp) * static_cast<std::size_t>(nx),
+                    kp, upx, upy, upz);
+        } else if constexpr (kBC == BoundaryCondition::ChannelFreeSlip ||
+                             kBC == BoundaryCondition::ChannelMovingGround) {
+            kp = NbKind::FreeSlip;
+        }
+        a21 = deriv_1d_wall_3d_dev(ux_c, km, umx, kp, upx, /*is_normal=*/false);
+        a22 = deriv_1d_wall_3d_dev(uy_c, km, umy, kp, upy, /*is_normal=*/true);
+        a23 = deriv_1d_wall_3d_dev(uz_c, km, umz, kp, upz, /*is_normal=*/false);
     }
 
     Scalar a31, a32, a33;
     {
-        const int zm = (z > 0) ? (z - 1) : (kPeriodic ? (nz - 1) : -1);
-        const int zp = (z + 1 < nz) ? (z + 1) : (kPeriodic ? 0 : -1);
+        NbKind km = NbKind::Wall;
+        NbKind kp = NbKind::Wall;
+        Scalar umx = 0.0f, umy = 0.0f, umz = 0.0f;
+        Scalar upx = 0.0f, upy = 0.0f, upz = 0.0f;
         const std::size_t xy_off =
             static_cast<std::size_t>(y) * static_cast<std::size_t>(nx) + static_cast<std::size_t>(x);
-        const std::size_t im = (zm >= 0) ? (static_cast<std::size_t>(zm) * plane + xy_off) : 0;
-        const std::size_t ip = (zp >= 0) ? (static_cast<std::size_t>(zp) * plane + xy_off) : 0;
-        const bool hm = (zm >= 0) && (mask[im] == 0);
-        const bool hp = (zp >= 0) && (mask[ip] == 0);
-        if (hm && hp) {
-            a31 = 0.5f * (ux[ip] - ux[im]);
-            a32 = 0.5f * (uy[ip] - uy[im]);
-            a33 = 0.5f * (uz[ip] - uz[im]);
-        } else if (hp) {
-            a31 = ux[ip] - ux_c;
-            a32 = uy[ip] - uy_c;
-            a33 = uz[ip] - uz_c;
-        } else if (hm) {
-            a31 = ux_c - ux[im];
-            a32 = uy_c - uy[im];
-            a33 = uz_c - uz[im];
-        } else {
-            a31 = a32 = a33 = 0.0f;
+        if (z > 0 || kPeriodic) {
+            const int zm = (z > 0) ? (z - 1) : (nz - 1);
+            read_nb(static_cast<std::size_t>(zm) * plane + xy_off, km, umx, umy, umz);
+        } else if constexpr (kBC == BoundaryCondition::ChannelFreeSlip ||
+                             kBC == BoundaryCondition::ChannelMovingGround) {
+            km = NbKind::FreeSlip;
         }
+        if (z + 1 < nz || kPeriodic) {
+            const int zp = (z + 1 < nz) ? (z + 1) : 0;
+            read_nb(static_cast<std::size_t>(zp) * plane + xy_off, kp, upx, upy, upz);
+        } else if constexpr (kBC == BoundaryCondition::ChannelFreeSlip ||
+                             kBC == BoundaryCondition::ChannelMovingGround) {
+            kp = NbKind::FreeSlip;
+        }
+        a31 = deriv_1d_wall_3d_dev(ux_c, km, umx, kp, upx, /*is_normal=*/false);
+        a32 = deriv_1d_wall_3d_dev(uy_c, km, umy, kp, upy, /*is_normal=*/false);
+        a33 = deriv_1d_wall_3d_dev(uz_c, km, umz, kp, upz, /*is_normal=*/true);
     }
 
     delta_tau_out = 0.0f;
@@ -191,7 +260,7 @@ __device__ inline void accum_stress_mem_pair_3d(
 }
 
 // Low-register pair-wise 3D Vreman/HRR collision kernel (0 bytes stack frame / 0 local spill).
-template <bool kPeriodic, GradMode3D kMode>
+template <BoundaryCondition kBC, GradMode3D kMode>
 __global__ void grad_collide_3d_kernel(
     Scalar* __restrict__ f_curr,
     const Scalar* __restrict__ rho_arr,
@@ -199,6 +268,10 @@ __global__ void grad_collide_3d_kernel(
     const Scalar* __restrict__ uy_arr,
     const Scalar* __restrict__ uz_arr,
     const std::uint8_t* __restrict__ mask,
+    const Scalar* __restrict__ wall_ux,
+    const Scalar* __restrict__ wall_uy,
+    const Scalar* __restrict__ wall_uz,
+    Scalar u_inlet,
     int nx,
     int ny,
     int nz,
@@ -218,8 +291,9 @@ __global__ void grad_collide_3d_kernel(
     Scalar delta_tau = 0.0f;
     Scalar s_xx = 0.0f, s_yy = 0.0f, s_zz = 0.0f;
     Scalar s_xy = 0.0f, s_xz = 0.0f, s_yz = 0.0f;
-    compute_vreman_and_strain_3d<kPeriodic, kMode == GradMode3D::Hrr>(
-        ux_arr, uy_arr, uz_arr, mask, nx, ny, nz, x, y, z, idx,
+    compute_vreman_and_strain_3d<kBC, kMode == GradMode3D::Hrr>(
+        ux_arr, uy_arr, uz_arr, mask, wall_ux, wall_uy, wall_uz, u_inlet,
+        nx, ny, nz, x, y, z, idx,
         p.use_vreman, p.vreman_cv, delta_tau, s_xx, s_yy, s_zz, s_xy, s_xz, s_yz);
 
     const Scalar rho = rho_arr[idx];
@@ -376,27 +450,34 @@ __global__ void grad_collide_3d_kernel(
     relax_pair_inplace_3d<17>(f_curr, n, idx, rho, ux, uy, uz, u_sq_term, wp_eff, wm_eff);
 }
 
-template <bool kPeriodic>
-void dispatch_grad_mode_3d(const CudaBuffers3D& buf, const GradCollideParams3D& params) {
+template <BoundaryCondition kBC>
+void dispatch_grad_mode_3d(
+    const CudaBuffers3D& buf,
+    bool has_wall_velocity,
+    Scalar u_inlet,
+    const GradCollideParams3D& params) {
     const unsigned int grid = grid_dim_1d(buf.num_cells, kBlockSize);
     const int nx = static_cast<int>(buf.nx);
     const int ny = static_cast<int>(buf.ny);
     const int nz = static_cast<int>(buf.nz);
+    const Scalar* wux = has_wall_velocity ? buf.d_wall_ux : nullptr;
+    const Scalar* wuy = has_wall_velocity ? buf.d_wall_uy : nullptr;
+    const Scalar* wuz = has_wall_velocity ? buf.d_wall_uz : nullptr;
     if (params.collision == CollisionModel::HRR) {
-        grad_collide_3d_kernel<kPeriodic, GradMode3D::Hrr>
+        grad_collide_3d_kernel<kBC, GradMode3D::Hrr>
             <<<grid, kBlockSize, 0, buf.stream>>>(
                 buf.d_f_curr, buf.d_rho, buf.d_ux, buf.d_uy, buf.d_uz, buf.d_mask,
-                nx, ny, nz, params);
+                wux, wuy, wuz, u_inlet, nx, ny, nz, params);
     } else if (params.collision == CollisionModel::RR) {
-        grad_collide_3d_kernel<kPeriodic, GradMode3D::RrVreman>
+        grad_collide_3d_kernel<kBC, GradMode3D::RrVreman>
             <<<grid, kBlockSize, 0, buf.stream>>>(
                 buf.d_f_curr, buf.d_rho, buf.d_ux, buf.d_uy, buf.d_uz, buf.d_mask,
-                nx, ny, nz, params);
+                wux, wuy, wuz, u_inlet, nx, ny, nz, params);
     } else {
-        grad_collide_3d_kernel<kPeriodic, GradMode3D::TrtBgkVreman>
+        grad_collide_3d_kernel<kBC, GradMode3D::TrtBgkVreman>
             <<<grid, kBlockSize, 0, buf.stream>>>(
                 buf.d_f_curr, buf.d_rho, buf.d_ux, buf.d_uy, buf.d_uz, buf.d_mask,
-                nx, ny, nz, params);
+                wux, wuy, wuz, u_inlet, nx, ny, nz, params);
     }
 }
 
@@ -405,11 +486,30 @@ void dispatch_grad_mode_3d(const CudaBuffers3D& buf, const GradCollideParams3D& 
 void launch_grad_collide_3d(
     const CudaBuffers3D& buf,
     BoundaryCondition boundary,
+    bool has_wall_velocity,
+    Scalar u_inlet,
     const GradCollideParams3D& params) {
-    if (boundary == BoundaryCondition::Periodic) {
-        dispatch_grad_mode_3d<true>(buf, params);
-    } else {
-        dispatch_grad_mode_3d<false>(buf, params);
+    switch (boundary) {
+        case BoundaryCondition::ChannelFreeSlip:
+            dispatch_grad_mode_3d<BoundaryCondition::ChannelFreeSlip>(
+                buf, has_wall_velocity, u_inlet, params);
+            break;
+        case BoundaryCondition::ChannelNoSlip:
+            dispatch_grad_mode_3d<BoundaryCondition::ChannelNoSlip>(
+                buf, has_wall_velocity, u_inlet, params);
+            break;
+        case BoundaryCondition::Periodic:
+            dispatch_grad_mode_3d<BoundaryCondition::Periodic>(
+                buf, has_wall_velocity, u_inlet, params);
+            break;
+        case BoundaryCondition::ClosedBox:
+            dispatch_grad_mode_3d<BoundaryCondition::ClosedBox>(
+                buf, has_wall_velocity, u_inlet, params);
+            break;
+        case BoundaryCondition::ChannelMovingGround:
+            dispatch_grad_mode_3d<BoundaryCondition::ChannelMovingGround>(
+                buf, has_wall_velocity, u_inlet, params);
+            break;
     }
 }
 

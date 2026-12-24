@@ -247,6 +247,7 @@ class VectorizedCylinderAFCEnv(gym.vector.VectorEnv):
         self._re_baseline_grid: NDArray[np.float64] | None = None
         self._cd_baseline_grid: NDArray[np.float64] | None = None
         self._cl_rms_baseline_grid: NDArray[np.float64] | None = None
+        self._snap_log_re: NDArray[np.float64] | None = None
 
     @property
     def probes(self) -> ProbeArray:
@@ -273,12 +274,18 @@ class VectorizedCylinderAFCEnv(gym.vector.VectorEnv):
         return self._cl_rms_baseline
 
     def _forces_to_coeffs(
-        self, fx_mean: float, fy_mean: float, fy_rms: float, is_diverged: bool
+        self,
+        fx_mean: float,
+        fy_mean: float,
+        fy_rms: float,
+        is_diverged: bool,
+        u_ref: float | None = None,
     ) -> tuple[float, float, float, bool]:
         vals = (fx_mean, fy_mean, fy_rms)
         if is_diverged or not all(np.isfinite(v) for v in vals):
             return 0.0, 0.0, 0.0, True
-        q_inf = 0.5 * self._rho0 * (self._u_inlet**2) * self._diameter
+        u_eff = self._u_inlet if u_ref is None else float(u_ref)
+        q_inf = 0.5 * self._rho0 * (u_eff**2) * self._diameter
         cd, cl, cl_rms = fx_mean / q_inf, fy_mean / q_inf, fy_rms / q_inf
         if not (np.isfinite(cd) and np.isfinite(cl) and np.isfinite(cl_rms)):
             return 0.0, 0.0, 0.0, True
@@ -342,6 +349,7 @@ class VectorizedCylinderAFCEnv(gym.vector.VectorEnv):
         self._cl_rms_baseline = cl_rms_b
         self._reset_cl_mean = cl_b
         self._slot_cd_baseline.fill(cd_b)
+        self._snap_log_re = None
         if not div0:
             self._solver.save_snapshot_from_env(0)
 
@@ -405,7 +413,26 @@ class VectorizedCylinderAFCEnv(gym.vector.VectorEnv):
         self._slot_cd_baseline[:] = np.interp(
             self._slot_reynolds, self._re_baseline_grid, self._cd_baseline_grid
         )
-        self._solver.save_snapshot_from_env(mid_pos)
+        # Save up to K=8 log-spaced pre-warmed Re snapshots into the VRAM pool to eliminate
+        # cross-Re startup transients on reset (slot 0 stays valid for has_snapshot() checks).
+        k_snap = min(8, int(valid_idx.size))
+        pick = np.unique(np.round(np.linspace(0, valid_idx.size - 1, k_snap)).astype(np.intp))
+        snap_envs = valid_idx[pick]
+        for sid, src_env in enumerate(snap_envs):
+            self._solver.save_snapshot_slot(int(sid), int(src_env))
+        self._snap_log_re = np.log(re_grid[snap_envs])
+
+    def _restore_snapshots_for_mask(self, mask: NDArray[np.bool_]) -> None:
+        if not np.any(mask) or not self._solver.has_snapshot():
+            return
+        if self._snap_log_re is None or self._snap_log_re.size <= 1:
+            self._solver.restore_snapshot_masked(mask)
+            return
+        log_re = np.log(np.maximum(self._slot_reynolds, 1e-6))
+        nearest = np.argmin(np.abs(log_re[:, None] - self._snap_log_re[None, :]), axis=1)
+        for sid in np.unique(nearest[mask]):
+            group_mask = mask & (nearest == sid)
+            self._solver.restore_snapshot_slot_masked(int(sid), group_mask)
 
     def _sample_slot_dr(
         self, mask: NDArray[np.bool_], opts: dict[str, Any] | None = None
@@ -532,6 +559,8 @@ class VectorizedCylinderAFCEnv(gym.vector.VectorEnv):
         last_applied = prev.copy()
         active_healthy = ~self._solver.diverged_flags()
         per_env_chunks: list[list[ForceStats]] = [[] for _ in range(self.num_envs)]
+        u_w_sum = np.zeros(self.num_envs, dtype=np.float64)
+        w_sum = np.zeros(self.num_envs, dtype=np.float64)
 
         for idx in range(self._ramp_chunks):
             if not np.any(active_healthy):
@@ -556,6 +585,9 @@ class VectorizedCylinderAFCEnv(gym.vector.VectorEnv):
             for b in range(self.num_envs):
                 if active_healthy[b]:
                     per_env_chunks[b].append(stats_list[b])
+                    if self._gust_amp > 0.0:
+                        u_w_sum[b] += float(chunk_steps) * float(self._slot_u_inlet[b])
+                        w_sum[b] += float(chunk_steps)
                     last_applied[b] = act_c[b]
                     if stats_list[b].diverged:
                         active_healthy[b] = False
@@ -572,8 +604,13 @@ class VectorizedCylinderAFCEnv(gym.vector.VectorEnv):
 
         for b in range(self.num_envs):
             fx_m, fy_m, fy_rms = merge_force_stats(per_env_chunks[b])
+            u_ref_b = (
+                float(u_w_sum[b] / w_sum[b])
+                if (self._gust_amp > 0.0 and w_sum[b] > 0.0)
+                else None
+            )
             cd_m, cl_m, cl_rms, is_div = self._forces_to_coeffs(
-                fx_m, fy_m, fy_rms, bool(div_flags[b])
+                fx_m, fy_m, fy_rms, bool(div_flags[b]), u_ref=u_ref_b
             )
             cd_arr[b], cl_arr[b], cl_rms_arr[b], diverged[b] = cd_m, cl_m, cl_rms, is_div
             if is_div:
@@ -626,7 +663,7 @@ class VectorizedCylinderAFCEnv(gym.vector.VectorEnv):
         info["episode_length"] = np.where(done_mask, self._ep_steps, 0)
 
         self._sample_slot_dr(done_mask)
-        self._solver.restore_snapshot_masked(done_mask)
+        self._restore_snapshots_for_mask(done_mask)
         if self._randomize_phase and self._reset_phase_steps > 0:
             phases = self._sample_phases(done_mask, self._reset_phase_steps)
             self._advance_staggered_phases(done_mask, phases)
@@ -655,8 +692,7 @@ class VectorizedCylinderAFCEnv(gym.vector.VectorEnv):
                 self._cold_warmup_slot0()
         all_ones = np.ones(self.num_envs, dtype=np.bool_)
         self._sample_slot_dr(all_ones, opts)
-        if self._solver.has_snapshot():
-            self._solver.restore_snapshot_masked(all_ones)
+        self._restore_snapshots_for_mask(all_ones)
         self._solver.clear_wall_velocities()
 
         phases = self._sample_phases(
@@ -699,8 +735,9 @@ class VectorizedCylinderAFCEnv(gym.vector.VectorEnv):
         forces = self._solver.compute_forces()
         for b in range(self.num_envs):
             if mask[b]:
+                u_ref_b = float(self._slot_u_inlet[b]) if self._gust_amp > 0.0 else None
                 cd_b, cl_b, _, is_div = self._forces_to_coeffs(
-                    forces[b].fx, forces[b].fy, 0.0, bool(div_flags[b])
+                    forces[b].fx, forces[b].fy, 0.0, bool(div_flags[b]), u_ref=u_ref_b
                 )
                 cd_arr[b], cl_arr[b], div_out[b] = cd_b, cl_b, is_div
                 if is_div:

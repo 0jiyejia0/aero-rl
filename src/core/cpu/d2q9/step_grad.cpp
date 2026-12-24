@@ -17,79 +17,156 @@ namespace aero_rl::cpu {
 
 namespace {
 
+enum class NbKind : std::uint8_t { Fluid, Wall, FreeSlip, Open };
+
+// 2nd-order half-step Lagrange derivative next to known-velocity walls (located at +-0.5):
+//   Wall(-0.5) & Fluid(+1):  (1/3)*u_{+1} + u_0 - (4/3)*u_{w-}
+//   Fluid(-1)  & Wall(+0.5): (4/3)*u_{w+} - u_0 - (1/3)*u_{-1}
+// Exact for both linear Couette and parabolic Poiseuille profiles; reduces to mirror-ghost
+// 0.5*(u_{+1} - u_0) for tangential free-slip and u_{w+} - u_{w-} in a 1-cell gap.
+[[nodiscard]] inline Scalar deriv_1d_wall(
+    Scalar u_c, NbKind km, Scalar um, NbKind kp, Scalar up, bool is_normal) noexcept {
+    if (is_normal) {
+        if (km == NbKind::FreeSlip) { km = NbKind::Wall; um = Scalar{0}; }
+        if (kp == NbKind::FreeSlip) { kp = NbKind::Wall; up = Scalar{0}; }
+    }
+    if (km == NbKind::Fluid && kp == NbKind::Fluid) {
+        return Scalar{0.5f} * (up - um);
+    }
+    if (km == NbKind::Wall && kp == NbKind::Fluid) {
+        return (Scalar{1} / Scalar{3}) * up + u_c - (Scalar{4} / Scalar{3}) * um;
+    }
+    if (km == NbKind::Fluid && kp == NbKind::Wall) {
+        return (Scalar{4} / Scalar{3}) * up - u_c - (Scalar{1} / Scalar{3}) * um;
+    }
+    if (km == NbKind::Wall && kp == NbKind::Wall) {
+        return up - um;
+    }
+    if (km == NbKind::FreeSlip && kp == NbKind::Fluid) {
+        return Scalar{0.5f} * (up - u_c);
+    }
+    if (km == NbKind::Fluid && kp == NbKind::FreeSlip) {
+        return Scalar{0.5f} * (u_c - um);
+    }
+    if (km == NbKind::FreeSlip && kp == NbKind::Wall) {
+        return (Scalar{4} / Scalar{3}) * (up - u_c);
+    }
+    if (km == NbKind::Wall && kp == NbKind::FreeSlip) {
+        return (Scalar{4} / Scalar{3}) * (u_c - um);
+    }
+    if (km == NbKind::Open && kp == NbKind::Fluid) {
+        return up - u_c;
+    }
+    if (km == NbKind::Fluid && kp == NbKind::Open) {
+        return u_c - um;
+    }
+    if (km == NbKind::Wall && kp == NbKind::Open) {
+        return Scalar{2} * (u_c - um);
+    }
+    if (km == NbKind::Open && kp == NbKind::Wall) {
+        return Scalar{2} * (up - u_c);
+    }
+    return Scalar{0};
+}
+
+template <BoundaryCondition kBC, bool kMovingWall>
 inline void compute_vel_grad_2d(
     const Scalar* __restrict__ ux,
     const Scalar* __restrict__ uy,
     const std::uint8_t* __restrict__ mask,
+    const Scalar* __restrict__ wall_ux,
+    const Scalar* __restrict__ wall_uy,
+    Scalar u_inlet,
     std::ptrdiff_t nx,
     std::ptrdiff_t ny,
     std::ptrdiff_t x,
     std::ptrdiff_t y,
     std::size_t idx,
-    bool periodic,
     Scalar& a11, Scalar& a12,
     Scalar& a21, Scalar& a22) noexcept {
-    // Fluid-only FD stencil: central difference inside fluid, one-sided next to solids/walls.
+    constexpr bool kPeriodic = (kBC == BoundaryCondition::Periodic);
     const Scalar ux_c = ux[idx];
     const Scalar uy_c = uy[idx];
-
-    const std::ptrdiff_t xm = (x > 0) ? (x - 1) : (periodic ? (nx - 1) : -1);
-    const std::ptrdiff_t xp = (x + 1 < nx) ? (x + 1) : (periodic ? 0 : -1);
     const std::size_t row = static_cast<std::size_t>(y * nx);
-    const bool has_xm = (xm >= 0) && (mask[row + static_cast<std::size_t>(xm)] == 0);
-    const bool has_xp = (xp >= 0) && (mask[row + static_cast<std::size_t>(xp)] == 0);
-    if (has_xm && has_xp) {
-        const std::size_t im = row + static_cast<std::size_t>(xm);
-        const std::size_t ip = row + static_cast<std::size_t>(xp);
-        a11 = Scalar{0.5f} * (ux[ip] - ux[im]);
-        a12 = Scalar{0.5f} * (uy[ip] - uy[im]);
-    } else if (has_xp) {
-        const std::size_t ip = row + static_cast<std::size_t>(xp);
-        a11 = ux[ip] - ux_c;
-        a12 = uy[ip] - uy_c;
-    } else if (has_xm) {
-        const std::size_t im = row + static_cast<std::size_t>(xm);
-        a11 = ux_c - ux[im];
-        a12 = uy_c - uy[im];
-    } else {
-        a11 = Scalar{0};
-        a12 = Scalar{0};
+
+    auto read_nb = [&](std::size_t nb, NbKind& kind, Scalar& vx, Scalar& vy) noexcept {
+        if (mask[nb] == 0) {
+            kind = NbKind::Fluid;
+            vx = ux[nb];
+            vy = uy[nb];
+        } else {
+            kind = NbKind::Wall;
+            vx = kMovingWall ? wall_ux[nb] : Scalar{0};
+            vy = kMovingWall ? wall_uy[nb] : Scalar{0};
+        }
+    };
+
+    // Axis x
+    {
+        NbKind km = NbKind::Open;
+        NbKind kp = NbKind::Open;
+        Scalar umx = Scalar{0}, umy = Scalar{0};
+        Scalar upx = Scalar{0}, upy = Scalar{0};
+        if (x > 0 || kPeriodic) {
+            const std::ptrdiff_t xm = (x > 0) ? (x - 1) : (nx - 1);
+            read_nb(row + static_cast<std::size_t>(xm), km, umx, umy);
+        } else if constexpr (kBC == BoundaryCondition::ClosedBox) {
+            km = NbKind::Wall;
+        }
+        if (x + 1 < nx || kPeriodic) {
+            const std::ptrdiff_t xp = (x + 1 < nx) ? (x + 1) : 0;
+            read_nb(row + static_cast<std::size_t>(xp), kp, upx, upy);
+        } else if constexpr (kBC == BoundaryCondition::ClosedBox) {
+            kp = NbKind::Wall;
+        }
+        a11 = deriv_1d_wall(ux_c, km, umx, kp, upx, /*is_normal=*/true);
+        a12 = deriv_1d_wall(uy_c, km, umy, kp, upy, /*is_normal=*/false);
     }
 
-    const std::ptrdiff_t ym = (y > 0) ? (y - 1) : (periodic ? (ny - 1) : -1);
-    const std::ptrdiff_t yp = (y + 1 < ny) ? (y + 1) : (periodic ? 0 : -1);
-    const std::size_t im_y = (ym >= 0) ? static_cast<std::size_t>(ym * nx + x) : 0;
-    const std::size_t ip_y = (yp >= 0) ? static_cast<std::size_t>(yp * nx + x) : 0;
-    const bool has_ym = (ym >= 0) && (mask[im_y] == 0);
-    const bool has_yp = (yp >= 0) && (mask[ip_y] == 0);
-    if (has_ym && has_yp) {
-        a21 = Scalar{0.5f} * (ux[ip_y] - ux[im_y]);
-        a22 = Scalar{0.5f} * (uy[ip_y] - uy[im_y]);
-    } else if (has_yp) {
-        a21 = ux[ip_y] - ux_c;
-        a22 = uy[ip_y] - uy_c;
-    } else if (has_ym) {
-        a21 = ux_c - ux[im_y];
-        a22 = uy_c - uy[im_y];
-    } else {
-        a21 = Scalar{0};
-        a22 = Scalar{0};
+    // Axis y
+    {
+        NbKind km = NbKind::Wall;
+        NbKind kp = NbKind::Wall;
+        Scalar umx = Scalar{0}, umy = Scalar{0};
+        Scalar upx = Scalar{0}, upy = Scalar{0};
+        if (y > 0 || kPeriodic) {
+            const std::ptrdiff_t ym = (y > 0) ? (y - 1) : (ny - 1);
+            read_nb(static_cast<std::size_t>(ym * nx + x), km, umx, umy);
+        } else if constexpr (kBC == BoundaryCondition::ChannelFreeSlip) {
+            km = NbKind::FreeSlip;
+        } else if constexpr (kBC == BoundaryCondition::ChannelMovingGround) {
+            km = NbKind::Wall;
+            umx = u_inlet;
+        }
+        if (y + 1 < ny || kPeriodic) {
+            const std::ptrdiff_t yp = (y + 1 < ny) ? (y + 1) : 0;
+            read_nb(static_cast<std::size_t>(yp * nx + x), kp, upx, upy);
+        } else if constexpr (kBC == BoundaryCondition::ChannelFreeSlip ||
+                             kBC == BoundaryCondition::ChannelMovingGround) {
+            kp = NbKind::FreeSlip;
+        }
+        a21 = deriv_1d_wall(ux_c, km, umx, kp, upx, /*is_normal=*/false);
+        a22 = deriv_1d_wall(uy_c, km, umy, kp, upy, /*is_normal=*/true);
     }
 }
 
+template <BoundaryCondition kBC, bool kMovingWall>
 inline void grad_collide_cell_2d(
     PopArrays2D& f_curr,
     const CpuGridSlice& grid,
     std::ptrdiff_t x,
     std::ptrdiff_t y,
     std::size_t idx,
-    bool periodic,
+    Scalar u_inlet,
     const GradCollideParams2D& p) noexcept {
     const auto nx_s = static_cast<std::ptrdiff_t>(grid.nx);
     const auto ny_s = static_cast<std::ptrdiff_t>(grid.ny);
+    const Scalar* wux = kMovingWall ? grid.wall_ux : nullptr;
+    const Scalar* wuy = kMovingWall ? grid.wall_uy : nullptr;
 
     Scalar a11, a12, a21, a22;
-    compute_vel_grad_2d(grid.ux, grid.uy, grid.mask, nx_s, ny_s, x, y, idx, periodic, a11, a12, a21, a22);
+    compute_vel_grad_2d<kBC, kMovingWall>(
+        grid.ux, grid.uy, grid.mask, wux, wuy, u_inlet, nx_s, ny_s, x, y, idx, a11, a12, a21, a22);
 
     // Vreman (2004) eddy viscosity: B_beta = beta_11*beta_22 - beta_12^2 == (a11*a22 - a12*a21)^2.
     // Vanishes identically in laminar Poiseuille, Couette, and pure parallel shear flows.
@@ -305,7 +382,7 @@ ForceStats run_grad_driver_2d(
     const std::size_t nx = grid.nx;
     const auto nx_s = static_cast<std::ptrdiff_t>(nx);
     const auto ny_s = static_cast<std::ptrdiff_t>(grid.ny);
-    const bool periodic = (kBC == BoundaryCondition::Periodic);
+    [[maybe_unused]] const bool periodic = (kBC == BoundaryCondition::Periodic);
     const std::size_t n_curved = grid.curved_cell_count;
     const bool has_curved = (n_curved > 0);
     constexpr bool kIsChannel =
@@ -359,7 +436,8 @@ ForceStats run_grad_driver_2d(
                 for (std::ptrdiff_t x = 0; x < nx_s; ++x) {
                     const std::size_t idx = row + static_cast<std::size_t>(x);
                     if (grid.mask[idx] == 0) {
-                        grad_collide_cell_2d(src_f, grid, x, y, idx, periodic, params);
+                        grad_collide_cell_2d<kBC, kMovingWall>(
+                            src_f, grid, x, y, idx, u_inlet, params);
                     }
                 }
             }

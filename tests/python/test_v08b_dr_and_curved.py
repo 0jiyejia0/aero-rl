@@ -302,6 +302,90 @@ def test_cylinder_afc_gust_and_variable_inlet() -> None:
     assert min(u_trace) < 0.07 * 0.80
 
 
+@pytest.mark.parametrize("backend", ["cpu", "cuda"] if HAS_CUDA else ["cpu"])
+def test_multi_slot_snapshot_binding_and_dr_pool(backend: str) -> None:
+    cfg = SolverConfig(nx=32, ny=16, nu=0.03, u_inlet=0.06, collision=CollisionModel.RR)
+    mask = cylinder_mask(cfg.nx, cfg.ny, 9.0, 7.5, 2.5)
+    solver = create_batched_solver(backend, cfg, batch_size=3)
+    solver.set_obstacle_mask_all(mask)
+    solver.set_slot_flow_params(
+        nu=np.array([0.015, 0.030, 0.055], dtype=np.float32),
+        u_inlet=np.array([0.04, 0.06, 0.08], dtype=np.float32),
+    )
+    solver.reset_all()
+    assert not solver.has_snapshot_slot(0) and not solver.has_snapshot_slot(4)
+    assert not solver.has_snapshot_slot(32)
+    with pytest.raises(IndexError):
+        solver.save_snapshot_slot(32, 0)
+    with pytest.raises(RuntimeError):
+        solver.restore_snapshot_slot_masked(4, np.array([1, 0, 0], dtype=np.uint8))
+
+    solver.step(15)
+    ref0 = solver.velocity_x()[0].copy()
+    ref2 = solver.velocity_x()[2].copy()
+    solver.save_snapshot_from_env(0)
+    solver.save_snapshot_slot(4, 2)
+    assert solver.has_snapshot() and solver.has_snapshot_slot(0) and solver.has_snapshot_slot(4)
+
+    solver.step(10)
+    solver.restore_snapshot_slot_masked(4, np.array([1, 0, 0], dtype=np.uint8))
+    solver.restore_snapshot_slot_masked(0, np.array([0, 0, 1], dtype=np.uint8))
+    np.testing.assert_allclose(solver.velocity_x()[0], ref2, atol=1e-6)
+    np.testing.assert_allclose(solver.velocity_x()[2], ref0, atol=1e-6)
+
+    # DR env populates K=min(8, num_envs) snapshots and restores nearest log-Re slot on reset.
+    dr_env = VectorizedCylinderAFCEnv(
+        num_envs=4, nx=48, ny=24, diameter=6.0, u_inlet=0.07, backend=backend,
+        sponge_width=6, smagorinsky_cs=0.14, probe_layout="surface", history_len=1,
+        warmup_steps=12, baseline_window=6, n_substeps=4, ramp_chunks=2,
+        force_sample_stride=2, max_steps=4, max_phase_steps=0, reset_phase_steps=0,
+        reynolds_range=(100.0, 400.0), gust_amp=0.0,
+    )
+    dr_env.reset(seed=0)
+    assert dr_env._snap_log_re is not None and dr_env._snap_log_re.size == 4
+    for sid in range(4):
+        assert dr_env._solver.has_snapshot_slot(sid)
+    # Resetting all envs to Re=100 vs Re=400 must produce distinct initial flow fields from pool.
+    obs_lo, _ = dr_env.reset(seed=1, options={"reynolds": 100.0, "phase_steps": 0})
+    obs_hi, _ = dr_env.reset(seed=1, options={"reynolds": 400.0, "phase_steps": 0})
+    assert float(np.max(np.abs(obs_hi - obs_lo))) > 1e-4
+
+
+def test_gust_dynamic_pressure_normalization_and_zero_gust_parity() -> None:
+    # Zero gust_amp must keep exact nominal q_inf normalization.
+    env0 = CylinderAFCEnv(
+        nx=48, ny=24, diameter=6.0, u_inlet=0.07, sponge_width=6, warmup_steps=8,
+        baseline_window=4, n_substeps=4, ramp_chunks=2, force_sample_stride=2,
+        max_steps=4, max_phase_steps=0, gust_amp=0.0,
+    )
+    env0.reset(seed=0, options={"phase_steps": 0})
+    cd0, cl0, _, div0 = env0._forces_to_coeffs(0.1, 0.02, 0.005)
+    q0 = 0.5 * 1.0 * (0.07**2) * 6.0
+    assert not div0 and abs(cd0 - 0.1 / q0) < 1e-10 and abs(cl0 - 0.02 / q0) < 1e-10
+
+    # Active gust_amp uses instantaneous step-mean u_inlet(t) for dynamic pressure q_inf(t).
+    cd_hi, _, _, _ = env0._forces_to_coeffs(0.1, 0.02, 0.005, u_ref=0.07 * 1.25)
+    assert abs(cd_hi - cd0 / (1.25**2)) < 1e-9
+
+    # Single and vectorized gust envs must match force coefficients on identical step-gust rollout.
+    kw = dict(
+        nx=48, ny=24, diameter=6.0, u_inlet=0.07, reynolds=150.0, sponge_width=6,
+        smagorinsky_cs=0.14, probe_layout="surface", history_len=1, warmup_steps=10,
+        baseline_window=4, n_substeps=4, ramp_chunks=2, force_sample_stride=2,
+        max_steps=6, max_phase_steps=0, use_curved_boundary=True,
+        collision=CollisionModel.RR, gust_amp=0.25, gust_period_steps=6, gust_type="step",
+    )
+    single = CylinderAFCEnv(**kw)
+    vec = VectorizedCylinderAFCEnv(num_envs=1, reset_phase_steps=0, **kw)
+    single.reset(seed=0, options={"phase_steps": 0, "gust_phase": 0.0})
+    vec.reset(seed=0, options={"phase_steps": 0, "gust_phase": 0.0})
+    for _ in range(5):
+        _, r_s, _, _, i_s = single.step(np.array([0.0], dtype=np.float32))
+        _, r_v, _, _, i_v = vec.step(np.array([[0.0]], dtype=np.float32))
+        assert abs(i_s["cd_mean"] - float(i_v["cd_mean"][0])) < 1e-5
+        assert abs(r_s - float(r_v[0])) < 1e-5
+
+
 def test_import_aero_rl_has_zero_heavy_dependencies() -> None:
     code = (
         "import sys, aero_rl; "

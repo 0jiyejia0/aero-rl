@@ -369,45 +369,51 @@ void BatchedCudaSolver::set_slot_flow_params(
     buffers_.slot_u_inlet_active = u_active;
 }
 
-void BatchedCudaSolver::save_snapshot_from_env(std::size_t src_env) {
+void BatchedCudaSolver::save_snapshot_slot(std::size_t snapshot_id, std::size_t src_env) {
+    detail::validate_snapshot_slot(snapshot_id);
     detail::validate_env_index(src_env, batch_size_);
     if (diverged_[src_env] != 0) {
         throw std::runtime_error("Cannot save snapshot from a diverged environment slot.");
     }
     const bool copy_walls = (env_has_wall_[src_env] != 0);
-    buffers_.ensure_snapshot_allocated(copy_walls);
-    buffers_.copy_env_to_snapshot(src_env, copy_walls);
+    buffers_.ensure_snapshot_slot_allocated(snapshot_id, copy_walls);
+    buffers_.copy_env_to_snapshot_slot(snapshot_id, src_env, copy_walls);
 
     const bool save_curved_cache =
         (buffers_.curved_cell_count > 0 && curved_f_star_valid_[src_env] != 0);
     if (save_curved_cache) {
-        buffers_.ensure_snap_curved_capacity(buffers_.curved_cell_count);
+        buffers_.ensure_snap_slot_curved_capacity(snapshot_id, buffers_.curved_cell_count);
         const std::size_t stride =
             buffers_.curved_cell_count * static_cast<std::size_t>(kQ - 1);
         AERO_CUDA_CHECK(cudaMemcpyAsync(
-            buffers_.d_snap_curved_f_star_out,
+            buffers_.snap_slots[snapshot_id].d_curved_f_star_out,
             buffers_.d_curved_f_star_out + src_env * stride,
             stride * sizeof(Scalar), cudaMemcpyDeviceToDevice, buffers_.stream));
     }
     AERO_CUDA_CHECK(cudaGetLastError());
 
+    if (snapshot_id >= snap_metas_.size()) {
+        snap_metas_.resize(snapshot_id + 1);
+    }
+    CudaSnapshotMeta& meta = snap_metas_[snapshot_id];
     const std::size_t off = src_env * buffers_.num_cells;
-    snap_h_mask_.assign(
+    meta.h_mask.assign(
         h_mask_.begin() + static_cast<std::ptrdiff_t>(off),
         h_mask_.begin() + static_cast<std::ptrdiff_t>(off + buffers_.num_cells));
-    snap_step_count_ = step_counts_[src_env];
-    snap_has_wall_ = copy_walls;
-    snap_curved_cells_ = active_curved_cells_;
-    snap_curved_q_ = active_curved_q_;
-    snap_curved_f_star_valid_ = save_curved_cache;
-    has_snapshot_ = true;
+    meta.step_count = step_counts_[src_env];
+    meta.has_wall = copy_walls;
+    meta.curved_cells = active_curved_cells_;
+    meta.curved_q = active_curved_q_;
+    meta.curved_f_star_valid = save_curved_cache;
+    meta.valid = true;
 }
 
-void BatchedCudaSolver::restore_snapshot_masked(
-    const std::uint8_t* env_mask, std::size_t batch_size) {
+void BatchedCudaSolver::restore_snapshot_slot_masked(
+    std::size_t snapshot_id, const std::uint8_t* env_mask, std::size_t batch_size) {
+    detail::validate_snapshot_slot(snapshot_id);
     detail::validate_env_mask(env_mask, batch_size, batch_size_);
-    if (!has_snapshot_) {
-        throw std::runtime_error("No snapshot has been saved yet.");
+    if (!has_snapshot_slot(snapshot_id)) {
+        throw std::runtime_error("No snapshot has been saved in the requested slot.");
     }
     std::size_t restore_count = 0;
     for (std::size_t b = 0; b < batch_size_; ++b) {
@@ -418,30 +424,33 @@ void BatchedCudaSolver::restore_snapshot_masked(
     if (restore_count == 0) {
         return;
     }
+    const CudaSnapshotMeta& meta = snap_metas_[snapshot_id];
     const bool all_restore = (restore_count == batch_size_);
     const bool same_topology =
-        (snap_curved_cells_ == active_curved_cells_ && snap_curved_q_ == active_curved_q_);
+        (meta.curved_cells == active_curved_cells_ && meta.curved_q == active_curved_q_);
     if (!same_topology && !all_restore) {
         throw std::runtime_error(
             "Cannot partially restore a snapshot whose shared curved boundary topology differs "
             "from the active solver; restore all slots or align curved boundaries first.");
     }
 
-    if (snap_has_wall_) {
+    if (meta.has_wall) {
         buffers_.ensure_wall_velocities_allocated();
     }
     buffers_.upload_env_mask(env_mask);
-    launch_batched_restore_snapshot_masked(buffers_, snap_has_wall_);
+    launch_batched_restore_snapshot_masked(buffers_, snapshot_id, meta.has_wall);
 
     if (!same_topology) {
-        if (snap_curved_cells_.empty()) {
+        if (meta.curved_cells.empty()) {
             clear_curved_boundaries();
         } else {
-            upload_curved_links(snap_curved_cells_, snap_curved_q_);
-            launch_batched_restore_curved_snapshot_masked(buffers_, snap_curved_f_star_valid_);
+            upload_curved_links(meta.curved_cells, meta.curved_q);
+            launch_batched_restore_curved_snapshot_masked(
+                buffers_, snapshot_id, meta.curved_f_star_valid);
         }
     } else if (buffers_.curved_cell_count > 0) {
-        launch_batched_restore_curved_snapshot_masked(buffers_, snap_curved_f_star_valid_);
+        launch_batched_restore_curved_snapshot_masked(
+            buffers_, snapshot_id, meta.curved_f_star_valid);
     }
     AERO_CUDA_CHECK(cudaGetLastError());
 
@@ -451,12 +460,12 @@ void BatchedCudaSolver::restore_snapshot_masked(
             continue;
         }
         const std::size_t off = b * buffers_.num_cells;
-        std::copy(snap_h_mask_.begin(), snap_h_mask_.end(), h_mask_.data() + off);
-        step_counts_[b] = snap_step_count_;
+        std::copy(meta.h_mask.begin(), meta.h_mask.end(), h_mask_.data() + off);
+        step_counts_[b] = meta.step_count;
         diverged_[b] = 0;
-        env_has_wall_[b] = snap_has_wall_ ? std::uint8_t{1} : std::uint8_t{0};
+        env_has_wall_[b] = meta.has_wall ? std::uint8_t{1} : std::uint8_t{0};
         if (active_has_curved) {
-            curved_f_star_valid_[b] = snap_curved_f_star_valid_ ? std::uint8_t{1} : std::uint8_t{0};
+            curved_f_star_valid_[b] = meta.curved_f_star_valid ? std::uint8_t{1} : std::uint8_t{0};
         }
     }
     wall_indices_uniform_ = false;

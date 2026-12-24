@@ -281,15 +281,16 @@ void launch_batched_apply_mask_single_env(
 }
 
 void launch_batched_restore_snapshot_masked(
-    const BatchedCudaBuffers& buf, bool snap_has_wall) {
+    const BatchedCudaBuffers& buf, std::size_t snapshot_id, bool snap_has_wall) {
+    const CudaSnapshotSlot& slot = buf.snap_slots[snapshot_id];
     const dim3 grid(grid_dim_1d(buf.num_cells, kBlockSize),
                     static_cast<unsigned int>(buf.batch_size));
     batched_restore_snapshot_masked_kernel<<<grid, kBlockSize, 0, buf.stream>>>(
         buf.d_f_curr, buf.d_rho, buf.d_ux, buf.d_uy, buf.d_mask,
         buf.d_wall_ux, buf.d_wall_uy, buf.d_diverged, buf.d_active_mask,
-        buf.d_snap_f_curr, buf.d_snap_rho, buf.d_snap_ux, buf.d_snap_uy, buf.d_snap_mask,
-        snap_has_wall ? buf.d_snap_wall_ux : nullptr,
-        snap_has_wall ? buf.d_snap_wall_uy : nullptr,
+        slot.d_f_curr, slot.d_rho, slot.d_ux, slot.d_uy, slot.d_mask,
+        snap_has_wall ? slot.d_wall_ux : nullptr,
+        snap_has_wall ? slot.d_wall_uy : nullptr,
         buf.num_cells);
 }
 

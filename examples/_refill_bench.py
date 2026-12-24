@@ -254,6 +254,7 @@ def run_refill_pressure_spike_benchmark(
             "step0_zero_init_max_drho": float(zero_trace_2d[0]),
             "step1_zero_init_max_drho": float(zero_trace_2d[1]),
             "step1_refill_max_drho": float(refill_trace_2d[1]),
+            "step1_cpp_refill_max_drho": float(cpp_refill_trace[1]),
             "peak_zero_init_max_drho": peak_zero_2d,
             "peak_refill_max_drho": peak_refill_2d,
             "peak_cpp_refill_max_drho": float(max(cpp_refill_trace)),

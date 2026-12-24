@@ -536,6 +536,173 @@ bool verify_refill_3d_exact(const std::string& backend) {
     return ok;
 }
 
+bool test_refill_fneq_shear_preservation(const std::string& backend) {
+    // In steady 2D Couette shear, temporarily solidifying and re-exposing an interior cell
+    // transfers neighbor f_neq (the viscous shear stress) alongside (rho_bar, u_bar), so
+    // post-refill evolution remains near-exact even at elevated viscosity (tau = 0.8).
+    constexpr std::size_t nx = 10;
+    constexpr std::size_t ny = 12;
+    constexpr Scalar u_wall = 0.06f;
+    std::vector<std::uint8_t> base_mask(nx * ny, 0);
+    std::vector<std::size_t> top_idx;
+    for (std::size_t x = 0; x < nx; ++x) {
+        base_mask[x] = 1;
+        base_mask[(ny - 1) * nx + x] = 1;
+        top_idx.push_back((ny - 1) * nx + x);
+    }
+    const std::vector<Scalar> wux(top_idx.size(), u_wall);
+    const std::vector<Scalar> wuy(top_idx.size(), 0.0f);
+
+    SolverConfig cfg;
+    cfg.nx = nx;
+    cfg.ny = ny;
+    cfg.nu = 0.10f; // tau = 0.8 -> substantial f_neq in steady shear
+    cfg.u_inlet = 0.0f;
+    cfg.collision = CollisionModel::TRT;
+    cfg.boundary = BoundaryCondition::Periodic;
+
+    auto s = aero_rl::create_solver(backend, cfg);
+    s->set_obstacle_mask(base_mask.data(), base_mask.size());
+    s->reset();
+    s->set_wall_velocity_cells(top_idx.data(), wux.data(), wuy.data(), nullptr, top_idx.size());
+    s->step(1200);
+
+    const std::size_t probe = (ny / 2) * nx + (nx / 2);
+    const Scalar rho_before = s->density().data[probe];
+    const Scalar ux_before = s->velocity_x().data[probe];
+
+    // Toggle probe solid then immediately fluid again (without advancing while solid):
+    // persistent neighbors still hold the exact steady Couette f_eq + f_neq state.
+    auto mask_with_hole = base_mask;
+    mask_with_hole[probe] = 1;
+    s->set_obstacle_mask(mask_with_hole.data(), mask_with_hole.size());
+    s->set_obstacle_mask(base_mask.data(), base_mask.size());
+    s->set_wall_velocity_cells(top_idx.data(), wux.data(), wuy.data(), nullptr, top_idx.size());
+
+    bool ok = true;
+    ok &= check(std::abs(s->density().data[probe] - rho_before) < 1e-5f,
+                backend + " Couette f_neq refill preserves rho");
+    ok &= check(std::abs(s->velocity_x().data[probe] - ux_before) < 1e-5f,
+                backend + " Couette f_neq refill preserves ux");
+
+    // Step 2 steps: with exact neighbor f_neq transferred, Couette stays an exact fixed point!
+    // (Pure f_eq refill without f_neq produces O(1e-3) density/velocity acoustic kick.)
+    s->step(2);
+    const double post_drho = std::abs(static_cast<double>(s->density().data[probe] - rho_before));
+    const double post_dux = std::abs(static_cast<double>(s->velocity_x().data[probe] - ux_before));
+    ok &= check(post_drho < 1e-4 && post_dux < 1e-4,
+                backend + " Couette f_neq refill suppresses post-refill shear transient (drho=" +
+                    std::to_string(post_drho) + ", dux=" + std::to_string(post_dux) + ")");
+    return ok;
+}
+
+bool test_multi_slot_snapshot_pool(const std::string& backend) {
+    SolverConfig cfg;
+    cfg.nx = 32;
+    cfg.ny = 18;
+    cfg.nu = 0.03f;
+    cfg.u_inlet = 0.05f;
+    constexpr std::size_t kB = 4;
+
+    auto solver = aero_rl::create_batched_solver(backend, cfg, kB);
+    auto mask = make_rect_2d(cfg.nx, cfg.ny, 8, 12, 6, 12);
+    auto curved = build_curved_links_for_mask(mask, cfg.nx, cfg.ny);
+    solver->set_obstacle_mask_all(mask.data(), mask.size());
+    solver->set_curved_boundary_links_all(
+        curved.cells.data(), curved.dirs.data(), curved.q.data(), curved.cells.size());
+
+    const std::vector<Scalar> slot_nu = {0.015f, 0.025f, 0.040f, 0.060f};
+    const std::vector<Scalar> slot_u = {0.040f, 0.055f, 0.070f, 0.085f};
+    solver->set_slot_flow_params(slot_nu.data(), slot_u.data(), kB);
+    solver->reset_all();
+
+    bool ok = true;
+    ok &= check(!solver->has_snapshot(), backend + " initial has_snapshot is false");
+    ok &= check(!solver->has_snapshot_slot(0), backend + " initial slot 0 is false");
+    ok &= check(!solver->has_snapshot_slot(7), backend + " initial slot 7 is false");
+    ok &= check(!solver->has_snapshot_slot(32), backend + " out-of-range slot 32 is false");
+
+    // Out-of-range snapshot_id must throw std::out_of_range; unsaved slot must throw runtime_error.
+    bool threw_oor_save = false;
+    try {
+        solver->save_snapshot_slot(32, 0);
+    } catch (const std::out_of_range&) {
+        threw_oor_save = true;
+    }
+    ok &= check(threw_oor_save, backend + " save_snapshot_slot(32) throws out_of_range");
+
+    const std::vector<std::uint8_t> m_all(kB, 1);
+    bool threw_oor_rest = false;
+    try {
+        solver->restore_snapshot_slot_masked(32, m_all.data(), kB);
+    } catch (const std::out_of_range&) {
+        threw_oor_rest = true;
+    }
+    ok &= check(threw_oor_rest, backend + " restore_snapshot_slot_masked(32) throws out_of_range");
+
+    bool threw_unsaved = false;
+    try {
+        solver->restore_snapshot_slot_masked(5, m_all.data(), kB);
+    } catch (const std::runtime_error&) {
+        threw_unsaved = true;
+    }
+    ok &= check(threw_unsaved, backend + " restore unsaved slot 5 throws runtime_error");
+
+    solver->step(20);
+    const std::size_t n = cfg.nx * cfg.ny;
+    const auto ux_t20 = solver->velocity_x();
+    std::vector<Scalar> snap0_ref(ux_t20.data + 0 * n, ux_t20.data + 1 * n);
+    std::vector<Scalar> snap2_ref(ux_t20.data + 2 * n, ux_t20.data + 3 * n);
+    std::vector<Scalar> snap3_ref(ux_t20.data + 3 * n, ux_t20.data + 4 * n);
+
+    // Save legacy slot 0 from env 0, slot 3 from env 2, slot 7 from env 3.
+    solver->save_snapshot_from_env(0);
+    solver->save_snapshot_slot(3, 2);
+    solver->save_snapshot_slot(7, 3);
+    ok &= check(solver->has_snapshot() && solver->has_snapshot_slot(0),
+                backend + " legacy save populates slot 0");
+    ok &= check(solver->has_snapshot_slot(3) && solver->has_snapshot_slot(7),
+                backend + " multi-slot saves populate slots 3 and 7");
+    ok &= check(!solver->has_snapshot_slot(4), backend + " unsaved slot 4 remains false");
+
+    // Advance further and capture env 3 untouched reference.
+    solver->step(15);
+    const auto ux_t35 = solver->velocity_x();
+    std::vector<Scalar> env3_untouched(ux_t35.data + 3 * n, ux_t35.data + 4 * n);
+
+    // Restore different snapshot slots into envs 0, 1, 2 while keeping env 3 untouched.
+    const std::vector<std::uint8_t> m0 = {1, 0, 0, 0};
+    const std::vector<std::uint8_t> m1 = {0, 1, 0, 0};
+    const std::vector<std::uint8_t> m2 = {0, 0, 1, 0};
+    solver->restore_snapshot_slot_masked(3, m0.data(), kB);
+    solver->restore_snapshot_slot_masked(7, m1.data(), kB);
+    solver->restore_snapshot_masked(m2.data(), kB); // legacy -> slot 0
+
+    const auto counts = solver->step_counts();
+    ok &= check(counts == std::vector<std::size_t>({20, 20, 20, 35}),
+                backend + " multi-slot restore sets exact per-slot step counts");
+    ok &= check(solver->slot_nu() == slot_nu && solver->slot_u_inlet() == slot_u,
+                backend + " multi-slot restore preserves per-slot flow params");
+
+    const auto ux_after = solver->velocity_x();
+    auto slice_err = [&](std::size_t b, const std::vector<Scalar>& ref) {
+        double err = 0.0;
+        for (std::size_t i = 0; i < n; ++i) {
+            err = std::max(err, std::abs(static_cast<double>(ux_after.data[b * n + i]) -
+                                         static_cast<double>(ref[i])));
+        }
+        return err;
+    };
+    ok &= check(slice_err(0, snap2_ref) < 1e-6, backend + " env 0 matches snapshot slot 3 (env 2)");
+    ok &= check(slice_err(1, snap3_ref) < 1e-6, backend + " env 1 matches snapshot slot 7 (env 3)");
+    ok &= check(slice_err(2, snap0_ref) < 1e-6, backend + " env 2 matches legacy slot 0 (env 0)");
+    ok &= check(slice_err(3, env3_untouched) < 1e-6, backend + " env 3 remained untouched");
+
+    solver->step(10);
+    ok &= check(!solver->any_diverged(), backend + " post multi-slot restore evolution healthy");
+    return ok;
+}
+
 #ifdef AERO_RL_ENABLE_CUDA
 bool test_refill_cpu_cuda_parity() {
     bool ok = true;
@@ -614,6 +781,35 @@ bool test_refill_cpu_cuda_parity() {
     ok &= check(max_field_diff(c3->velocity_x(), g3->velocity_x()) < 1e-6, "3D refill ux parity");
     ok &= check(max_field_diff(c3->velocity_y(), g3->velocity_y()) < 1e-6, "3D refill uy parity");
     ok &= check(max_field_diff(c3->velocity_z(), g3->velocity_z()) < 1e-6, "3D refill uz parity");
+
+    // Multi-slot snapshot pool CPU vs CUDA parity (with Bouzidi curved links).
+    auto ms_cpu = aero_rl::create_batched_solver("cpu", cfg2d, kB);
+    auto ms_gpu = aero_rl::create_batched_solver("cuda", cfg2d, kB);
+    auto curved = build_curved_links_for_mask(m1, cfg2d.nx, cfg2d.ny);
+    const std::vector<Scalar> nu = {0.015f, 0.030f, 0.050f};
+    const std::vector<Scalar> u = {0.045f, 0.065f, 0.085f};
+    const std::vector<std::uint8_t> m_e0 = {1, 0, 0};
+    const std::vector<std::uint8_t> m_e2 = {0, 0, 1};
+    for (IBatchedSolver* b : {ms_cpu.get(), ms_gpu.get()}) {
+        b->set_obstacle_mask_all(m1.data(), m1.size());
+        b->set_curved_boundary_links_all(
+            curved.cells.data(), curved.dirs.data(), curved.q.data(), curved.cells.size());
+        b->set_slot_flow_params(nu.data(), u.data(), kB);
+        b->reset_all();
+        b->step(20);
+        b->save_snapshot_slot(2, 1);
+        b->save_snapshot_slot(5, 2);
+        b->step(10);
+        b->restore_snapshot_slot_masked(5, m_e0.data(), kB);
+        b->restore_snapshot_slot_masked(2, m_e2.data(), kB);
+        b->step(12);
+    }
+    const double dr = max_batched_diff(ms_cpu->density(), ms_gpu->density());
+    const double dx = max_batched_diff(ms_cpu->velocity_x(), ms_gpu->velocity_x());
+    const double dy = max_batched_diff(ms_cpu->velocity_y(), ms_gpu->velocity_y());
+    ok &= check(dr < 2e-6, "multi-slot snapshot pool rho CPU/CUDA parity err=" + std::to_string(dr));
+    ok &= check(dx < 2e-6, "multi-slot snapshot pool ux CPU/CUDA parity err=" + std::to_string(dx));
+    ok &= check(dy < 2e-6, "multi-slot snapshot pool uy CPU/CUDA parity err=" + std::to_string(dy));
     return ok;
 }
 #endif
@@ -629,6 +825,8 @@ int main() {
         "cpu", BoundaryCondition::ChannelMovingGround, CollisionModel::RR, 0.14f, 8, false);
     ok &= verify_refill_2d_exact("cpu");
     ok &= verify_refill_3d_exact("cpu");
+    ok &= test_refill_fneq_shear_preservation("cpu");
+    ok &= test_multi_slot_snapshot_pool("cpu");
 
 #ifdef AERO_RL_ENABLE_CUDA
     ok &= test_slot_params_validation_and_contract("cuda");
@@ -639,6 +837,8 @@ int main() {
     ok &= test_dynamic_gust_cpu_cuda_parity();
     ok &= verify_refill_2d_exact("cuda");
     ok &= verify_refill_3d_exact("cuda");
+    ok &= test_refill_fneq_shear_preservation("cuda");
+    ok &= test_multi_slot_snapshot_pool("cuda");
     ok &= test_refill_cpu_cuda_parity();
 #endif
 

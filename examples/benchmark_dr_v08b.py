@@ -122,25 +122,31 @@ def _eval_vec_options(
     obs, _ = eval_vec.reset_gpu(seed=0, options=reset_options)
     pol, state = _init_policy_state(policy, n_envs, device)
     ep_ret = np.zeros(n_envs, dtype=np.float64)
-    cd_sum = np.zeros(n_envs, dtype=np.float64)
-    cl_rms_sum = np.zeros(n_envs, dtype=np.float64)
+    cd_hist = np.zeros((n_steps, n_envs), dtype=np.float64)
+    cl_hist = np.zeros((n_steps, n_envs), dtype=np.float64)
+    cl_step_rms_hist = np.zeros((n_steps, n_envs), dtype=np.float64)
     act_sq = np.zeros(n_envs, dtype=np.float64)
     for step_idx in range(n_steps):
         state["t"] = step_idx
         acts = _policy_step_batched(pol, obs, state, device)
         obs, rew, _, _, info = eval_vec.step_gpu(acts)
         ep_ret += rew.detach().cpu().numpy().astype(np.float64)
-        cd_sum += np.asarray(info["cd_mean"], dtype=np.float64)
-        cl_rms_sum += np.asarray(info["cl_rms"], dtype=np.float64)
+        cd_hist[step_idx] = np.asarray(info["cd_mean"], dtype=np.float64)
+        cl_hist[step_idx] = np.asarray(info["cl_mean"], dtype=np.float64)
+        cl_step_rms_hist[step_idx] = np.asarray(info["cl_rms"], dtype=np.float64)
         act_sq += acts.detach().cpu().numpy().reshape(-1).astype(np.float64) ** 2
 
-    cd_mean = float(np.mean(cd_sum / max(1, n_steps)))
-    cl_rms = float(np.mean(cl_rms_sum / max(1, n_steps)))
+    half = max(1, n_steps // 2)
+    cd_mean = float(np.mean(cd_hist))
+    # Match v0.8a evaluate_cylinder_phases: episode shedding lift RMS is std(cl_mean[half:]).
+    cl_rms = float(np.mean(np.std(cl_hist[half:], axis=0)))
+    cl_rms_step = float(np.mean(cl_step_rms_hist))
     if unc_ref is None:
         return {
             "mean_return": float(np.mean(ep_ret)),
             "mean_cd_controlled": cd_mean,
             "mean_cl_rms_controlled": cl_rms,
+            "mean_cl_rms_step_controlled": cl_rms_step,
             "mean_drag_reduction_pct": 0.0,
             "mean_cl_rms_reduction_pct": 0.0,
             "mean_act_rms": 0.0,
@@ -151,6 +157,7 @@ def _eval_vec_options(
         "mean_return": float(np.mean(ep_ret)),
         "mean_cd_controlled": cd_mean,
         "mean_cl_rms_controlled": cl_rms,
+        "mean_cl_rms_step_controlled": cl_rms_step,
         "mean_drag_reduction_pct": 100.0 * (u_cd - cd_mean) / u_cd,
         "mean_cl_rms_reduction_pct": 100.0 * (u_cl - cl_rms) / u_cl,
         "mean_act_rms": float(np.mean(np.sqrt(act_sq / max(1, n_steps)))),

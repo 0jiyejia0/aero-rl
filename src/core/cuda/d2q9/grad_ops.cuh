@@ -17,11 +17,62 @@ enum class GradMode2D : std::uint8_t {
     Hrr,
 };
 
-template <bool kPeriodic>
+enum class NbKind : std::uint8_t { Fluid, Wall, FreeSlip, Open };
+
+// 2nd-order half-step Lagrange derivative next to known-velocity walls (located at +-0.5).
+__device__ inline Scalar deriv_1d_wall_dev(
+    Scalar u_c, NbKind km, Scalar um, NbKind kp, Scalar up, bool is_normal) {
+    if (is_normal) {
+        if (km == NbKind::FreeSlip) { km = NbKind::Wall; um = 0.0f; }
+        if (kp == NbKind::FreeSlip) { kp = NbKind::Wall; up = 0.0f; }
+    }
+    if (km == NbKind::Fluid && kp == NbKind::Fluid) {
+        return 0.5f * (up - um);
+    }
+    if (km == NbKind::Wall && kp == NbKind::Fluid) {
+        return (1.0f / 3.0f) * up + u_c - (4.0f / 3.0f) * um;
+    }
+    if (km == NbKind::Fluid && kp == NbKind::Wall) {
+        return (4.0f / 3.0f) * up - u_c - (1.0f / 3.0f) * um;
+    }
+    if (km == NbKind::Wall && kp == NbKind::Wall) {
+        return up - um;
+    }
+    if (km == NbKind::FreeSlip && kp == NbKind::Fluid) {
+        return 0.5f * (up - u_c);
+    }
+    if (km == NbKind::Fluid && kp == NbKind::FreeSlip) {
+        return 0.5f * (u_c - um);
+    }
+    if (km == NbKind::FreeSlip && kp == NbKind::Wall) {
+        return (4.0f / 3.0f) * (up - u_c);
+    }
+    if (km == NbKind::Wall && kp == NbKind::FreeSlip) {
+        return (4.0f / 3.0f) * (u_c - um);
+    }
+    if (km == NbKind::Open && kp == NbKind::Fluid) {
+        return up - u_c;
+    }
+    if (km == NbKind::Fluid && kp == NbKind::Open) {
+        return u_c - um;
+    }
+    if (km == NbKind::Wall && kp == NbKind::Open) {
+        return 2.0f * (u_c - um);
+    }
+    if (km == NbKind::Open && kp == NbKind::Wall) {
+        return 2.0f * (up - u_c);
+    }
+    return 0.0f;
+}
+
+template <BoundaryCondition kBC>
 __device__ inline void compute_vel_grad_2d_dev(
     const Scalar* __restrict__ ux,
     const Scalar* __restrict__ uy,
     const std::uint8_t* __restrict__ mask,
+    const Scalar* __restrict__ wall_ux,
+    const Scalar* __restrict__ wall_uy,
+    Scalar u_inlet,
     int nx,
     int ny,
     int x,
@@ -29,61 +80,89 @@ __device__ inline void compute_vel_grad_2d_dev(
     std::size_t idx,
     Scalar& a11, Scalar& a12,
     Scalar& a21, Scalar& a22) {
+    constexpr bool kPeriodic = (kBC == BoundaryCondition::Periodic);
     const Scalar ux_c = ux[idx];
     const Scalar uy_c = uy[idx];
     const std::size_t row = static_cast<std::size_t>(y) * static_cast<std::size_t>(nx);
 
-    const int xm = (x > 0) ? (x - 1) : (kPeriodic ? (nx - 1) : -1);
-    const int xp = (x + 1 < nx) ? (x + 1) : (kPeriodic ? 0 : -1);
-    const std::size_t im_x = (xm >= 0) ? (row + static_cast<std::size_t>(xm)) : 0;
-    const std::size_t ip_x = (xp >= 0) ? (row + static_cast<std::size_t>(xp)) : 0;
-    const bool has_xm = (xm >= 0) && (mask[im_x] == 0);
-    const bool has_xp = (xp >= 0) && (mask[ip_x] == 0);
-    if (has_xm && has_xp) {
-        a11 = 0.5f * (ux[ip_x] - ux[im_x]);
-        a12 = 0.5f * (uy[ip_x] - uy[im_x]);
-    } else if (has_xp) {
-        a11 = ux[ip_x] - ux_c;
-        a12 = uy[ip_x] - uy_c;
-    } else if (has_xm) {
-        a11 = ux_c - ux[im_x];
-        a12 = uy_c - uy[im_x];
-    } else {
-        a11 = 0.0f;
-        a12 = 0.0f;
+    auto read_nb = [&](std::size_t nb, NbKind& kind, Scalar& vx, Scalar& vy) {
+        if (mask[nb] == 0) {
+            kind = NbKind::Fluid;
+            vx = ux[nb];
+            vy = uy[nb];
+        } else {
+            kind = NbKind::Wall;
+            vx = (wall_ux != nullptr) ? wall_ux[nb] : 0.0f;
+            vy = (wall_uy != nullptr) ? wall_uy[nb] : 0.0f;
+        }
+    };
+
+    // Axis x
+    {
+        NbKind km = NbKind::Open;
+        NbKind kp = NbKind::Open;
+        Scalar umx = 0.0f, umy = 0.0f;
+        Scalar upx = 0.0f, upy = 0.0f;
+        if (x > 0 || kPeriodic) {
+            const int xm = (x > 0) ? (x - 1) : (nx - 1);
+            read_nb(row + static_cast<std::size_t>(xm), km, umx, umy);
+        } else if constexpr (kBC == BoundaryCondition::ClosedBox) {
+            km = NbKind::Wall;
+        }
+        if (x + 1 < nx || kPeriodic) {
+            const int xp = (x + 1 < nx) ? (x + 1) : 0;
+            read_nb(row + static_cast<std::size_t>(xp), kp, upx, upy);
+        } else if constexpr (kBC == BoundaryCondition::ClosedBox) {
+            kp = NbKind::Wall;
+        }
+        a11 = deriv_1d_wall_dev(ux_c, km, umx, kp, upx, /*is_normal=*/true);
+        a12 = deriv_1d_wall_dev(uy_c, km, umy, kp, upy, /*is_normal=*/false);
     }
 
-    const int ym = (y > 0) ? (y - 1) : (kPeriodic ? (ny - 1) : -1);
-    const int yp = (y + 1 < ny) ? (y + 1) : (kPeriodic ? 0 : -1);
-    const std::size_t im_y =
-        (ym >= 0) ? (static_cast<std::size_t>(ym) * static_cast<std::size_t>(nx) + static_cast<std::size_t>(x)) : 0;
-    const std::size_t ip_y =
-        (yp >= 0) ? (static_cast<std::size_t>(yp) * static_cast<std::size_t>(nx) + static_cast<std::size_t>(x)) : 0;
-    const bool has_ym = (ym >= 0) && (mask[im_y] == 0);
-    const bool has_yp = (yp >= 0) && (mask[ip_y] == 0);
-    if (has_ym && has_yp) {
-        a21 = 0.5f * (ux[ip_y] - ux[im_y]);
-        a22 = 0.5f * (uy[ip_y] - uy[im_y]);
-    } else if (has_yp) {
-        a21 = ux[ip_y] - ux_c;
-        a22 = uy[ip_y] - uy_c;
-    } else if (has_ym) {
-        a21 = ux_c - ux[im_y];
-        a22 = uy_c - uy[im_y];
-    } else {
-        a21 = 0.0f;
-        a22 = 0.0f;
+    // Axis y
+    {
+        NbKind km = NbKind::Wall;
+        NbKind kp = NbKind::Wall;
+        Scalar umx = 0.0f, umy = 0.0f;
+        Scalar upx = 0.0f, upy = 0.0f;
+        if (y > 0 || kPeriodic) {
+            const int ym = (y > 0) ? (y - 1) : (ny - 1);
+            const std::size_t im =
+                static_cast<std::size_t>(ym) * static_cast<std::size_t>(nx) +
+                static_cast<std::size_t>(x);
+            read_nb(im, km, umx, umy);
+        } else if constexpr (kBC == BoundaryCondition::ChannelFreeSlip) {
+            km = NbKind::FreeSlip;
+        } else if constexpr (kBC == BoundaryCondition::ChannelMovingGround) {
+            km = NbKind::Wall;
+            umx = u_inlet;
+        }
+        if (y + 1 < ny || kPeriodic) {
+            const int yp = (y + 1 < ny) ? (y + 1) : 0;
+            const std::size_t ip =
+                static_cast<std::size_t>(yp) * static_cast<std::size_t>(nx) +
+                static_cast<std::size_t>(x);
+            read_nb(ip, kp, upx, upy);
+        } else if constexpr (kBC == BoundaryCondition::ChannelFreeSlip ||
+                             kBC == BoundaryCondition::ChannelMovingGround) {
+            kp = NbKind::FreeSlip;
+        }
+        a21 = deriv_1d_wall_dev(ux_c, km, umx, kp, upx, /*is_normal=*/false);
+        a22 = deriv_1d_wall_dev(uy_c, km, umy, kp, upy, /*is_normal=*/true);
     }
 }
 
 // Shared 2D in-place velocity-gradient collision (Vreman SGS and/or HRR) for single & batched CUDA.
-template <bool kPeriodic, GradMode2D kMode>
+template <BoundaryCondition kBC, GradMode2D kMode>
 __device__ inline void grad_collide_cell_2d_dev(
     Scalar* __restrict__ f_curr,
     const Scalar* __restrict__ rho_arr,
     const Scalar* __restrict__ ux_arr,
     const Scalar* __restrict__ uy_arr,
     const std::uint8_t* __restrict__ mask,
+    const Scalar* __restrict__ wall_ux,
+    const Scalar* __restrict__ wall_uy,
+    Scalar u_inlet,
     int nx,
     int ny,
     std::size_t n,
@@ -92,7 +171,8 @@ __device__ inline void grad_collide_cell_2d_dev(
     std::size_t idx,
     const GradCollideParams& p) {
     Scalar a11, a12, a21, a22;
-    compute_vel_grad_2d_dev<kPeriodic>(ux_arr, uy_arr, mask, nx, ny, x, y, idx, a11, a12, a21, a22);
+    compute_vel_grad_2d_dev<kBC>(
+        ux_arr, uy_arr, mask, wall_ux, wall_uy, u_inlet, nx, ny, x, y, idx, a11, a12, a21, a22);
 
     Scalar delta_tau = 0.0f;
     if (p.use_vreman) {

@@ -51,6 +51,75 @@ inline void load_cell_macro_3d(
         rho, jx, jy, jz);
 }
 
+// Compute single 3D east-ghost incoming population f_d*(nx, y_row, z_row, t) via 1D LODI + f_neq
+// so east edge/corner diagonal links sample their true geometric neighbor row (y_row, z_row).
+[[nodiscard]] inline bool eval_lodi_ghost_dir_3d(
+    const PopArrays3D& src_f,
+    const CpuGrid3D& grid,
+    std::ptrdiff_t y_row,
+    std::ptrdiff_t z_row,
+    int dir,
+    Scalar rho0,
+    Scalar k_relax,
+    Scalar& out_f) noexcept {
+    const auto nx_s = static_cast<std::ptrdiff_t>(grid.nx);
+    const auto ny_s = static_cast<std::ptrdiff_t>(grid.ny);
+    const auto nz_s = static_cast<std::ptrdiff_t>(grid.nz);
+    const auto ib = static_cast<std::size_t>((z_row * ny_s + y_row) * nx_s + (nx_s - 1));
+    const std::size_t im = ib - 1;
+    Scalar rho_r, jx_r, jy_r, jz_r;
+    load_cell_macro_3d(src_f, ib, rho_r, jx_r, jy_r, jz_r);
+    if (!std::isfinite(rho_r) || rho_r <= Scalar{0}) {
+        return false;
+    }
+    const Scalar inv_rr = Scalar{1} / rho_r;
+    const Scalar ux_r = jx_r * inv_rr;
+    const Scalar uy_r = jy_r * inv_rr;
+    const Scalar uz_r = jz_r * inv_rr;
+    if (!std::isfinite(ux_r) || !std::isfinite(uy_r) || !std::isfinite(uz_r)) {
+        return false;
+    }
+
+    const bool has_rm = (grid.mask[im] == 0);
+    Scalar rho_rm = rho_r, ux_rm = ux_r, uy_rm = uy_r, uz_rm = uz_r;
+    if (has_rm) {
+        Scalar jx_m, jy_m, jz_m;
+        load_cell_macro_3d(src_f, im, rho_rm, jx_m, jy_m, jz_m);
+        if (!std::isfinite(rho_rm) || rho_rm <= Scalar{0}) {
+            return false;
+        }
+        const Scalar inv_rm = Scalar{1} / rho_rm;
+        ux_rm = jx_m * inv_rm;
+        uy_rm = jy_m * inv_rm;
+        uz_rm = jz_m * inv_rm;
+        if (!std::isfinite(ux_rm) || !std::isfinite(uy_rm) || !std::isfinite(uz_rm)) {
+            return false;
+        }
+    }
+
+    const Scalar u_n = (ux_r > Scalar{0}) ? ux_r : Scalar{0};
+    const Scalar d5 = kCs2 * (rho_r - rho_rm) + rho_r * kCs * (ux_r - ux_rm);
+    const Scalar l1 = k_relax * kCs2 * (rho_r - rho0);
+    const Scalar d1 = -l1 / std::max(kCs - u_n, Scalar{0.2f});
+    const Scalar rho_g = rho_r + (d5 + d1) * kInv2Cs2;
+    const Scalar ux_g = ux_r + (d5 - d1) * (kInv2Cs * inv_rr);
+    const Scalar uy_g = (y_row == 0 || y_row == ny_s - 1) ? Scalar{0} : (uy_r - u_n * (uy_r - uy_rm));
+    const Scalar uz_g = (z_row == 0 || z_row == nz_s - 1) ? Scalar{0} : (uz_r - u_n * (uz_r - uz_rm));
+    if (!std::isfinite(rho_g) || rho_g <= Scalar{0} ||
+        !std::isfinite(ux_g) || !std::isfinite(uy_g) || !std::isfinite(uz_g)) {
+        return false;
+    }
+    const Scalar base_g = Scalar{1} - Scalar{1.5f} * (ux_g * ux_g + uy_g * uy_g + uz_g * uz_g);
+    Scalar val = feq_3d(dir, rho_g, ux_g, uy_g, uz_g, base_g);
+    if (has_rm) {
+        const Scalar base_m =
+            Scalar{1} - Scalar{1.5f} * (ux_rm * ux_rm + uy_rm * uy_rm + uz_rm * uz_rm);
+        val += src_f[static_cast<std::size_t>(dir)][im] - feq_3d(dir, rho_rm, ux_rm, uy_rm, uz_rm, base_m);
+    }
+    out_f = val;
+    return true;
+}
+
 } // namespace outlet_detail
 
 // Reconstruct pre-collision 3D f(nx - 1, y, z, t + 1) from post-collision src_f = f*(t) using
@@ -90,12 +159,26 @@ template <BoundaryCondition kBC, bool kMovingWall>
 
     const bool has_m = (grid.mask[idx_m] == 0);
     const Scalar k_relax = outlet_detail::compute_outlet_k(outlet_sigma, u_inlet, grid.nx);
+    const std::size_t y_stride = grid.nx;
+    const std::size_t z_stride = grid.nx * grid.ny;
+    const bool on_y_wall = (y == 0 || y == ny_s - 1);
+    const bool on_z_wall = (z == 0 || z == nz_s - 1);
+    const bool solid_ym = (y > 0 && grid.mask[idx_b - y_stride] != 0);
+    const bool solid_yp = (y + 1 < ny_s && grid.mask[idx_b + y_stride] != 0);
+    const bool solid_zm = (z > 0 && grid.mask[idx_b - z_stride] != 0);
+    const bool solid_zp = (z + 1 < nz_s && grid.mask[idx_b + z_stride] != 0);
+    const bool touches_wall =
+        on_y_wall || on_z_wall || solid_ym || solid_yp || solid_zm || solid_zp;
+    Scalar rho_ghost = rho_b;
+    Scalar ux_ghost = ux_b;
+    Scalar uy_edge = Scalar{0};
+    Scalar uz_edge = Scalar{0};
+    Scalar rho_m = rho_b;
+    Scalar ux_m = ux_b;
+    Scalar uy_m = uy_b;
+    Scalar uz_m = uz_b;
 
     if (outlet == OutletModel::NSCBC) {
-        Scalar rho_m = rho_b;
-        Scalar ux_m = ux_b;
-        Scalar uy_m = uy_b;
-        Scalar uz_m = uz_b;
         if (has_m) {
             Scalar jx_m, jy_m, jz_m;
             outlet_detail::load_cell_macro_3d(src_f, idx_m, rho_m, jx_m, jy_m, jz_m);
@@ -117,57 +200,69 @@ template <BoundaryCondition kBC, bool kMovingWall>
         const Scalar duz_dx = uz_b - uz_m;
         const Scalar u_n = (ux_b > Scalar{0}) ? ux_b : Scalar{0};
 
-        const Scalar l5 = (u_n + outlet_detail::kCs) *
-                          (outlet_detail::kCs2 * drho_dx + rho_b * outlet_detail::kCs * dux_dx);
+        const Scalar d5 = outlet_detail::kCs2 * drho_dx + rho_b * outlet_detail::kCs * dux_dx;
+        const Scalar l5 = (u_n + outlet_detail::kCs) * d5;
         const Scalar l1 = k_relax * outlet_detail::kCs2 * (rho_b - rho0);
         const Scalar l3 = u_n * duy_dx;
         const Scalar l4 = u_n * duz_dx;
 
-        const Scalar rho_tgt = rho_b - (l5 + l1) * outlet_detail::kInv2Cs2;
-        const Scalar ux_tgt = ux_b - (l5 - l1) * (outlet_detail::kInv2Cs * inv_rb);
-        const Scalar uy_tgt = uy_b - l3;
-        const Scalar uz_tgt = uz_b - l4;
-        if (!std::isfinite(rho_tgt) || rho_tgt <= Scalar{0} ||
-            !std::isfinite(ux_tgt) || !std::isfinite(uy_tgt) || !std::isfinite(uz_tgt)) {
+        if (!touches_wall) {
+            const Scalar rho_tgt = rho_b - (l5 + l1) * outlet_detail::kInv2Cs2;
+            const Scalar ux_tgt = ux_b - (l5 - l1) * (outlet_detail::kInv2Cs * inv_rb);
+            const Scalar uy_tgt = uy_b - l3;
+            const Scalar uz_tgt = uz_b - l4;
+            if (!std::isfinite(rho_tgt) || rho_tgt <= Scalar{0} ||
+                !std::isfinite(ux_tgt) || !std::isfinite(uy_tgt) || !std::isfinite(uz_tgt)) {
+                return false;
+            }
+
+            const Scalar base_t =
+                Scalar{1} - Scalar{1.5f} * (ux_tgt * ux_tgt + uy_tgt * uy_tgt + uz_tgt * uz_tgt);
+            const Scalar base_m =
+                Scalar{1} - Scalar{1.5f} * (ux_m * ux_m + uy_m * uy_m + uz_m * uz_m);
+
+            auto recon_dir = [&](int d) noexcept -> Scalar {
+                Scalar val = outlet_detail::feq_3d(d, rho_tgt, ux_tgt, uy_tgt, uz_tgt, base_t);
+                if (has_m) {
+                    val += src_f[d][idx_m] - outlet_detail::feq_3d(d, rho_m, ux_m, uy_m, uz_m, base_m);
+                }
+                return val;
+            };
+            f0 = recon_dir(0);
+            f1 = recon_dir(1);
+            f2 = recon_dir(2);
+            f3 = recon_dir(3);
+            f4 = recon_dir(4);
+            f5 = recon_dir(5);
+            f6 = recon_dir(6);
+            f7 = recon_dir(7);
+            f8 = recon_dir(8);
+            f9 = recon_dir(9);
+            f10 = recon_dir(10);
+            f11 = recon_dir(11);
+            f12 = recon_dir(12);
+            f13 = recon_dir(13);
+            f14 = recon_dir(14);
+            f15 = recon_dir(15);
+            f16 = recon_dir(16);
+            f17 = recon_dir(17);
+            f18 = recon_dir(18);
+            return true;
+        }
+        // East-ghost state at (x + 1, t) consistent with LODI (outgoing d5, incoming anchor l1).
+        const Scalar d1 = -l1 / std::max(outlet_detail::kCs - u_n, Scalar{0.2f});
+        rho_ghost = rho_b + (d5 + d1) * outlet_detail::kInv2Cs2;
+        ux_ghost = ux_b + (d5 - d1) * (outlet_detail::kInv2Cs * inv_rb);
+        uy_edge = on_y_wall ? Scalar{0} : (uy_b - l3);
+        uz_edge = on_z_wall ? Scalar{0} : (uz_b - l4);
+        if (!std::isfinite(rho_ghost) || rho_ghost <= Scalar{0} ||
+            !std::isfinite(ux_ghost) || !std::isfinite(uy_edge) || !std::isfinite(uz_edge)) {
             return false;
         }
-
-        const Scalar base_t =
-            Scalar{1} - Scalar{1.5f} * (ux_tgt * ux_tgt + uy_tgt * uy_tgt + uz_tgt * uz_tgt);
-        const Scalar base_m =
-            Scalar{1} - Scalar{1.5f} * (ux_m * ux_m + uy_m * uy_m + uz_m * uz_m);
-
-        auto recon_dir = [&](int d) noexcept -> Scalar {
-            Scalar val = outlet_detail::feq_3d(d, rho_tgt, ux_tgt, uy_tgt, uz_tgt, base_t);
-            if (has_m) {
-                val += src_f[d][idx_m] - outlet_detail::feq_3d(d, rho_m, ux_m, uy_m, uz_m, base_m);
-            }
-            return val;
-        };
-        f0 = recon_dir(0);
-        f1 = recon_dir(1);
-        f2 = recon_dir(2);
-        f3 = recon_dir(3);
-        f4 = recon_dir(4);
-        f5 = recon_dir(5);
-        f6 = recon_dir(6);
-        f7 = recon_dir(7);
-        f8 = recon_dir(8);
-        f9 = recon_dir(9);
-        f10 = recon_dir(10);
-        f11 = recon_dir(11);
-        f12 = recon_dir(12);
-        f13 = recon_dir(13);
-        f14 = recon_dir(14);
-        f15 = recon_dir(15);
-        f16 = recon_dir(16);
-        f17 = recon_dir(17);
-        f18 = recon_dir(18);
-        return true;
     }
 
-    // Convective outflow (Lou et al. 2013): pull c_ix >= 0 via lateral-BC-aware pull_dir_3d;
-    // advect unknown incoming c_ix == -1 (dirs 2, 8, 10, 12, 14) with weak pressure anchor.
+    // Pull known c_ix >= 0 via lateral-BC-aware pull_dir_3d (shared by Convective everywhere and
+    // NSCBC on the 4 east-outlet lateral edges/corners to preserve lateral wall BCs).
     const std::uint8_t* mask = grid.mask.data();
     const Scalar* wux = kMovingWall ? grid.wall_ux.data() : nullptr;
     const Scalar* wuy = kMovingWall ? grid.wall_uy.data() : nullptr;
@@ -187,6 +282,105 @@ template <BoundaryCondition kBC, bool kMovingWall>
     f17 = pull_dir_3d<kBC, kMovingWall, 17>(src_f, mask, wux, wuy, wuz, rho0, u_inlet, nx_s, ny_s, nz_s, x, y, z, idx_b);
     f18 = pull_dir_3d<kBC, kMovingWall, 18>(src_f, mask, wux, wuy, wuz, rho0, u_inlet, nx_s, ny_s, nz_s, x, y, z, idx_b);
 
+    if (outlet == OutletModel::NSCBC) {
+        // Lateral-wall-compatible LODI ghost-cell reconstruction on unknown east-incoming dirs
+        // (2, 8, 10, 12, 14): local solid-wall bounce-back, specular reflection on free-slip
+        // walls, and true geometric neighbor-row LODI ghost on interior-facing diagonals.
+        const Scalar base_g =
+            Scalar{1} - Scalar{1.5f} * (ux_ghost * ux_ghost + uy_edge * uy_edge + uz_edge * uz_edge);
+        const Scalar base_m =
+            Scalar{1} - Scalar{1.5f} * (ux_m * ux_m + uy_m * uy_m + uz_m * uz_m);
+        auto lodi_curr = [&](int d) noexcept -> Scalar {
+            Scalar val = outlet_detail::feq_3d(d, rho_ghost, ux_ghost, uy_edge, uz_edge, base_g);
+            if (has_m) {
+                val += src_f[static_cast<std::size_t>(d)][idx_m] -
+                       outlet_detail::feq_3d(d, rho_m, ux_m, uy_m, uz_m, base_m);
+            }
+            return val;
+        };
+        f2 = lodi_curr(2);
+
+        // Dir 8 = (-1, -1, 0) streams from (x + 1, y + 1, z); opposite is 7 = (+1, +1, 0).
+        if (y == ny_s - 1) {
+            if constexpr (kBC == BoundaryCondition::ChannelNoSlip) {
+                f8 = src_f[7][idx_b];
+            } else {
+                f8 = lodi_curr(10);
+            }
+        } else if (solid_yp) {
+            const std::size_t nb = idx_b + y_stride;
+            f8 = src_f[7][idx_b];
+            if constexpr (kMovingWall) {
+                f8 -= (Scalar{6} * kW[8]) * rho0 * (wux[nb] + wuy[nb]);
+            }
+        } else {
+            if (!outlet_detail::eval_lodi_ghost_dir_3d(src_f, grid, y + 1, z, 8, rho0, k_relax, f8)) {
+                return false;
+            }
+        }
+
+        // Dir 10 = (-1, +1, 0) streams from (x + 1, y - 1, z); opposite is 9 = (+1, -1, 0).
+        if (y == 0) {
+            if constexpr (kBC == BoundaryCondition::ChannelNoSlip) {
+                f10 = src_f[9][idx_b];
+            } else if constexpr (kBC == BoundaryCondition::ChannelMovingGround) {
+                f10 = src_f[9][idx_b] - (Scalar{6} * kW[10]) * rho0 * u_inlet;
+            } else {
+                f10 = lodi_curr(8);
+            }
+        } else if (solid_ym) {
+            const std::size_t nb = idx_b - y_stride;
+            f10 = src_f[9][idx_b];
+            if constexpr (kMovingWall) {
+                f10 -= (Scalar{6} * kW[10]) * rho0 * (wux[nb] - wuy[nb]);
+            }
+        } else {
+            if (!outlet_detail::eval_lodi_ghost_dir_3d(src_f, grid, y - 1, z, 10, rho0, k_relax, f10)) {
+                return false;
+            }
+        }
+
+        // Dir 12 = (-1, 0, -1) streams from (x + 1, y, z + 1); opposite is 11 = (+1, 0, +1).
+        if (z == nz_s - 1) {
+            if constexpr (kBC == BoundaryCondition::ChannelNoSlip) {
+                f12 = src_f[11][idx_b];
+            } else {
+                f12 = lodi_curr(14);
+            }
+        } else if (solid_zp) {
+            const std::size_t nb = idx_b + z_stride;
+            f12 = src_f[11][idx_b];
+            if constexpr (kMovingWall) {
+                f12 -= (Scalar{6} * kW[12]) * rho0 * (wux[nb] + wuz[nb]);
+            }
+        } else {
+            if (!outlet_detail::eval_lodi_ghost_dir_3d(src_f, grid, y, z + 1, 12, rho0, k_relax, f12)) {
+                return false;
+            }
+        }
+
+        // Dir 14 = (-1, 0, +1) streams from (x + 1, y, z - 1); opposite is 13 = (+1, 0, -1).
+        if (z == 0) {
+            if constexpr (kBC == BoundaryCondition::ChannelNoSlip) {
+                f14 = src_f[13][idx_b];
+            } else {
+                f14 = lodi_curr(12);
+            }
+        } else if (solid_zm) {
+            const std::size_t nb = idx_b - z_stride;
+            f14 = src_f[13][idx_b];
+            if constexpr (kMovingWall) {
+                f14 -= (Scalar{6} * kW[14]) * rho0 * (wux[nb] - wuz[nb]);
+            }
+        } else {
+            if (!outlet_detail::eval_lodi_ghost_dir_3d(src_f, grid, y, z - 1, 14, rho0, k_relax, f14)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Convective outflow (Lou et al. 2013): advect unknown incoming dirs 2, 8, 10, 12, 14.
     Scalar u_c = std::max(u_inlet, ux_b);
     u_c = std::clamp(u_c, Scalar{1e-3f}, Scalar{0.5f});
     const Scalar one_m_uc = Scalar{1} - u_c;

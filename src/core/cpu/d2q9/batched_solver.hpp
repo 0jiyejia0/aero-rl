@@ -48,10 +48,20 @@ public:
     [[nodiscard]] std::vector<Scalar> slot_nu() const override { return slot_nu_; }
     [[nodiscard]] std::vector<Scalar> slot_u_inlet() const override { return slot_u_inlet_; }
 
-    void save_snapshot_from_env(std::size_t src_env = 0) override;
+    void save_snapshot_from_env(std::size_t src_env = 0) override { save_snapshot_slot(0, src_env); }
     void restore_snapshot_masked(
-        const std::uint8_t* env_mask, std::size_t batch_size) override;
-    [[nodiscard]] bool has_snapshot() const noexcept override { return snapshot_.valid; }
+        const std::uint8_t* env_mask, std::size_t batch_size) override {
+        restore_snapshot_slot_masked(0, env_mask, batch_size);
+    }
+    [[nodiscard]] bool has_snapshot() const noexcept override { return has_snapshot_slot(0); }
+    void save_snapshot_slot(std::size_t snapshot_id, std::size_t src_env = 0) override;
+    void restore_snapshot_slot_masked(
+        std::size_t snapshot_id,
+        const std::uint8_t* env_mask,
+        std::size_t batch_size) override;
+    [[nodiscard]] bool has_snapshot_slot(std::size_t snapshot_id) const noexcept override {
+        return snapshot_id < snapshots_.size() && snapshots_[snapshot_id].valid;
+    }
 
     void step(std::size_t n_steps = 1) override;
     void step_masked(
@@ -137,8 +147,8 @@ private:
     std::vector<std::uint8_t> diverged_;
     bool any_diverged_ = false;
 
-    // 1x single-slot shared snapshot (reused across any masked subset of slots).
-    CpuSnapshot snapshot_;
+    // Lazy-allocated multi-slot shared snapshots (each 1x env size; slot 0 is the default).
+    std::vector<CpuSnapshot> snapshots_;
 };
 
 [[nodiscard]] std::unique_ptr<IBatchedSolver> create_batched_cpu_solver(

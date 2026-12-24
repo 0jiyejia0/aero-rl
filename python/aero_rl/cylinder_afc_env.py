@@ -347,12 +347,17 @@ class CylinderAFCEnv(gym.Env[Any, NDArray[np.float32]]):
         )
 
     def _forces_to_coeffs(
-        self, fx_mean: float, fy_mean: float, fy_rms: float
+        self,
+        fx_mean: float,
+        fy_mean: float,
+        fy_rms: float,
+        u_ref: float | None = None,
     ) -> tuple[float, float, float, bool]:
         vals = (fx_mean, fy_mean, fy_rms)
         if self._solver.is_diverged() or not all(np.isfinite(v) for v in vals):
             return 0.0, 0.0, 0.0, True
-        q_inf = 0.5 * self._rho0 * (self._u_inlet**2) * self._diameter
+        u_eff = self._u_inlet if u_ref is None else float(u_ref)
+        q_inf = 0.5 * self._rho0 * (u_eff**2) * self._diameter
         cd, cl, cl_rms = fx_mean / q_inf, fy_mean / q_inf, fy_rms / q_inf
         if not (np.isfinite(cd) and np.isfinite(cl) and np.isfinite(cl_rms)):
             return 0.0, 0.0, 0.0, True
@@ -533,6 +538,8 @@ class CylinderAFCEnv(gym.Env[Any, NDArray[np.float32]]):
         prev_action = self._prev_action
         chunks: list[ForceStats] = []
         last_applied = prev_action
+        u_w_sum = 0.0
+        w_sum = 0.0
         for idx in range(self._ramp_chunks):
             chunk_steps = base_steps + (1 if idx < rem_steps else 0)
             alpha = (idx + 1) / self._ramp_chunks
@@ -555,6 +562,9 @@ class CylinderAFCEnv(gym.Env[Any, NDArray[np.float32]]):
             eff_stride = min(self._force_sample_stride, chunk_steps)
             stats = self._solver.step_and_sample_forces(chunk_steps, chunk_steps, eff_stride)
             chunks.append(stats)
+            if self._variable_inlet:
+                u_w_sum += float(chunk_steps) * float(self._current_u_inlet)
+                w_sum += float(chunk_steps)
             if stats.diverged:
                 break
 
@@ -562,7 +572,8 @@ class CylinderAFCEnv(gym.Env[Any, NDArray[np.float32]]):
         self._ep_step += 1
 
         fx_m, fy_m, fy_rms = merge_force_stats(chunks)
-        cd_m, cl_m, cl_rms, diverged = self._forces_to_coeffs(fx_m, fy_m, fy_rms)
+        u_ref = float(u_w_sum / w_sum) if (self._variable_inlet and w_sum > 0.0) else None
+        cd_m, cl_m, cl_rms, diverged = self._forces_to_coeffs(fx_m, fy_m, fy_rms, u_ref=u_ref)
         if diverged:
             reward = _DIVERGENCE_PENALTY
         else:

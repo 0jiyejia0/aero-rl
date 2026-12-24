@@ -47,10 +47,20 @@ public:
     [[nodiscard]] std::vector<Scalar> slot_nu() const override { return slot_nu_; }
     [[nodiscard]] std::vector<Scalar> slot_u_inlet() const override { return slot_u_inlet_; }
 
-    void save_snapshot_from_env(std::size_t src_env = 0) override;
+    void save_snapshot_from_env(std::size_t src_env = 0) override { save_snapshot_slot(0, src_env); }
     void restore_snapshot_masked(
-        const std::uint8_t* env_mask, std::size_t batch_size) override;
-    [[nodiscard]] bool has_snapshot() const noexcept override { return has_snapshot_; }
+        const std::uint8_t* env_mask, std::size_t batch_size) override {
+        restore_snapshot_slot_masked(0, env_mask, batch_size);
+    }
+    [[nodiscard]] bool has_snapshot() const noexcept override { return has_snapshot_slot(0); }
+    void save_snapshot_slot(std::size_t snapshot_id, std::size_t src_env = 0) override;
+    void restore_snapshot_slot_masked(
+        std::size_t snapshot_id,
+        const std::uint8_t* env_mask,
+        std::size_t batch_size) override;
+    [[nodiscard]] bool has_snapshot_slot(std::size_t snapshot_id) const noexcept override {
+        return snapshot_id < snap_metas_.size() && snap_metas_[snapshot_id].valid;
+    }
 
     void step(std::size_t n_steps = 1) override;
     void step_masked(
@@ -118,14 +128,17 @@ private:
     std::vector<Scalar> active_curved_q_;
     std::vector<std::uint8_t> curved_f_star_valid_;
 
-    // 1x single-slot shared snapshot metadata (bulk arrays live in VRAM inside buffers_).
-    bool has_snapshot_ = false;
-    bool snap_has_wall_ = false;
-    std::size_t snap_step_count_ = 0;
-    std::vector<std::uint8_t> snap_h_mask_;
-    std::vector<std::size_t> snap_curved_cells_;
-    std::vector<Scalar> snap_curved_q_;
-    bool snap_curved_f_star_valid_ = false;
+    // Lazy-allocated multi-slot shared snapshot metadata (bulk arrays live in VRAM inside buffers_).
+    struct CudaSnapshotMeta {
+        bool valid = false;
+        bool has_wall = false;
+        std::size_t step_count = 0;
+        std::vector<std::uint8_t> h_mask;
+        std::vector<std::size_t> curved_cells;
+        std::vector<Scalar> curved_q;
+        bool curved_f_star_valid = false;
+    };
+    std::vector<CudaSnapshotMeta> snap_metas_;
 
     // Mutable so const noexcept host views can lazily populate pinned staging and flag sync errors.
     mutable std::vector<std::uint8_t> diverged_;

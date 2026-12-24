@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 #include <cuda_runtime_api.h>
 
@@ -21,8 +22,66 @@ struct alignas(16) SlotRelaxParams {
     Scalar wm = Scalar{1};
 };
 
+// Movable RAII owner for a single 1x VRAM snapshot slot (populations, macros, mask, optional wall/curved).
+struct CudaSnapshotSlot {
+    Scalar* d_f_curr = nullptr;               // [Q][N]
+    Scalar* d_rho = nullptr;                  // [N]
+    Scalar* d_ux = nullptr;                   // [N]
+    Scalar* d_uy = nullptr;                   // [N]
+    std::uint8_t* d_mask = nullptr;           // [N]
+    Scalar* d_wall_ux = nullptr;              // [N] (lazy if snapshot has active walls)
+    Scalar* d_wall_uy = nullptr;              // [N]
+    Scalar* d_curved_f_star_out = nullptr;    // [curved_capacity * 8]
+    std::size_t curved_capacity = 0;
+
+    CudaSnapshotSlot() = default;
+    CudaSnapshotSlot(const CudaSnapshotSlot&) = delete;
+    CudaSnapshotSlot& operator=(const CudaSnapshotSlot&) = delete;
+
+    CudaSnapshotSlot(CudaSnapshotSlot&& o) noexcept
+        : d_f_curr(std::exchange(o.d_f_curr, nullptr)),
+          d_rho(std::exchange(o.d_rho, nullptr)),
+          d_ux(std::exchange(o.d_ux, nullptr)),
+          d_uy(std::exchange(o.d_uy, nullptr)),
+          d_mask(std::exchange(o.d_mask, nullptr)),
+          d_wall_ux(std::exchange(o.d_wall_ux, nullptr)),
+          d_wall_uy(std::exchange(o.d_wall_uy, nullptr)),
+          d_curved_f_star_out(std::exchange(o.d_curved_f_star_out, nullptr)),
+          curved_capacity(std::exchange(o.curved_capacity, 0)) {}
+
+    CudaSnapshotSlot& operator=(CudaSnapshotSlot&& o) noexcept {
+        if (this != &o) {
+            release();
+            d_f_curr = std::exchange(o.d_f_curr, nullptr);
+            d_rho = std::exchange(o.d_rho, nullptr);
+            d_ux = std::exchange(o.d_ux, nullptr);
+            d_uy = std::exchange(o.d_uy, nullptr);
+            d_mask = std::exchange(o.d_mask, nullptr);
+            d_wall_ux = std::exchange(o.d_wall_ux, nullptr);
+            d_wall_uy = std::exchange(o.d_wall_uy, nullptr);
+            d_curved_f_star_out = std::exchange(o.d_curved_f_star_out, nullptr);
+            curved_capacity = std::exchange(o.curved_capacity, 0);
+        }
+        return *this;
+    }
+
+    ~CudaSnapshotSlot() noexcept { release(); }
+
+    void release() noexcept {
+        free_device_nothrow(d_f_curr);
+        free_device_nothrow(d_rho);
+        free_device_nothrow(d_ux);
+        free_device_nothrow(d_uy);
+        free_device_nothrow(d_mask);
+        free_device_nothrow(d_wall_ux);
+        free_device_nothrow(d_wall_uy);
+        free_device_nothrow(d_curved_f_star_out);
+        curved_capacity = 0;
+    }
+};
+
 // RAII owner for pre-allocated batched 2D GPU SoA buffers ([B][Q][N] populations, [B][N] fields),
-// 1x single-slot VRAM snapshot, pinned host staging, and a dedicated non-blocking CUDA stream.
+// lazy multi-slot VRAM snapshots, pinned host staging, and a dedicated non-blocking CUDA stream.
 struct BatchedCudaBuffers {
     std::size_t batch_size = 0;
     std::size_t nx = 0;
@@ -52,15 +111,13 @@ struct BatchedCudaBuffers {
     Scalar* d_sparse_wall_uy = nullptr;  // [B * K_cap]
     std::size_t sparse_wall_capacity = 0;
 
-    // Lazy-allocated 1x shared Bouzidi curved boundary buffers + per-slot f* cache + 1x snapshot.
+    // Lazy-allocated 1x shared Bouzidi curved boundary buffers + per-slot f* cache.
     std::size_t* d_curved_cells = nullptr;        // [M_cap]
     Scalar* d_curved_q = nullptr;                 // [M_cap * 8]
     Scalar* d_curved_f_star_out = nullptr;        // [B * M_cap * 8]
     std::uint8_t* d_curved_f_star_valid = nullptr; // [B]
-    Scalar* d_snap_curved_f_star_out = nullptr;   // [snap_M_cap * 8]
     std::size_t curved_cell_count = 0;
     std::size_t curved_capacity = 0;
-    std::size_t snap_curved_capacity = 0;
 
     // Lazy-allocated O(B) per-slot flow parameter tables (active flags control nullptr fast path).
     Scalar* d_slot_u_inlet = nullptr;        // [B]
@@ -68,14 +125,8 @@ struct BatchedCudaBuffers {
     bool slot_u_inlet_active = false;
     bool slot_relax_active = false;
 
-    // Lazy-allocated 1x single-slot shared VRAM snapshot (single env size, NOT B x size).
-    Scalar* d_snap_f_curr = nullptr;     // [Q][N]
-    Scalar* d_snap_rho = nullptr;        // [N]
-    Scalar* d_snap_ux = nullptr;         // [N]
-    Scalar* d_snap_uy = nullptr;         // [N]
-    std::uint8_t* d_snap_mask = nullptr; // [N]
-    Scalar* d_snap_wall_ux = nullptr;    // [N] (lazy if snapshot has active walls)
-    Scalar* d_snap_wall_uy = nullptr;    // [N]
+    // Lazy-allocated multi-slot shared VRAM snapshots (each single-env size, NOT B x size).
+    std::vector<CudaSnapshotSlot> snap_slots;
 
     // Fixed-address pinned host staging buffers -> zero-copy (B, ny, nx) NumPy views.
     Scalar* h_rho = nullptr;             // [B][N]
@@ -89,6 +140,8 @@ struct BatchedCudaBuffers {
 
     cudaStream_t stream = nullptr;
     cudaEvent_t sync_event = nullptr;
+    cudaEvent_t mask_upload_event = nullptr;
+    mutable bool mask_upload_pending = false;
     int device_id = 0;
     int l2_cache_bytes = 0;
 
@@ -115,6 +168,8 @@ struct BatchedCudaBuffers {
             (void)cudaDeviceGetAttribute(&l2_cache_bytes, cudaDevAttrL2CacheSize, device_id);
             AERO_CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
             AERO_CUDA_CHECK(cudaEventCreateWithFlags(&sync_event, cudaEventDisableTiming));
+            AERO_CUDA_CHECK(cudaEventCreateWithFlags(&mask_upload_event, cudaEventDisableTiming));
+            mask_upload_pending = false;
 
             alloc_device(d_f_curr, pop_count);
             alloc_device(d_f_next, pop_count);
@@ -152,12 +207,20 @@ struct BatchedCudaBuffers {
     void swap_populations() noexcept { std::swap(d_f_curr, d_f_next); }
 
     void upload_env_mask(const std::uint8_t* env_mask) const {
+        // Wait only for any prior H2D copy reading pinned h_env_mask before mutating it on host;
+        // stream ordering separately protects d_active_mask across back-to-back masked launches.
+        if (mask_upload_pending) {
+            AERO_CUDA_CHECK(cudaEventSynchronize(mask_upload_event));
+            mask_upload_pending = false;
+        }
         for (std::size_t b = 0; b < batch_size; ++b) {
             h_env_mask[b] = (env_mask[b] != 0) ? std::uint8_t{1} : std::uint8_t{0};
         }
         AERO_CUDA_CHECK(cudaMemcpyAsync(
             d_active_mask, h_env_mask, batch_size * sizeof(std::uint8_t),
             cudaMemcpyHostToDevice, stream));
+        AERO_CUDA_CHECK(cudaEventRecord(mask_upload_event, stream));
+        mask_upload_pending = true;
     }
 
     void ensure_wall_velocities_allocated() {
@@ -206,15 +269,19 @@ struct BatchedCudaBuffers {
         curved_capacity = m_cells;
     }
 
-    void ensure_snap_curved_capacity(std::size_t m_cells) {
-        if (m_cells <= snap_curved_capacity) {
+    void ensure_snap_slot_curved_capacity(std::size_t slot_id, std::size_t m_cells) {
+        if (slot_id >= snap_slots.size()) {
+            snap_slots.resize(slot_id + 1);
+        }
+        CudaSnapshotSlot& slot = snap_slots[slot_id];
+        if (m_cells <= slot.curved_capacity) {
             return;
         }
         AERO_CUDA_CHECK(cudaStreamSynchronize(stream));
-        free_device_nothrow(d_snap_curved_f_star_out);
-        snap_curved_capacity = 0;
-        alloc_device(d_snap_curved_f_star_out, m_cells * static_cast<std::size_t>(kQ - 1));
-        snap_curved_capacity = m_cells;
+        free_device_nothrow(slot.d_curved_f_star_out);
+        slot.curved_capacity = 0;
+        alloc_device(slot.d_curved_f_star_out, m_cells * static_cast<std::size_t>(kQ - 1));
+        slot.curved_capacity = m_cells;
     }
 
     void ensure_slot_u_inlet_allocated() {
@@ -229,44 +296,50 @@ struct BatchedCudaBuffers {
         }
     }
 
-    void ensure_snapshot_allocated(bool need_wall_buffers) {
-        if (d_snap_f_curr == nullptr) {
-            const std::size_t pop_count = static_cast<std::size_t>(kQ) * num_cells;
-            alloc_device(d_snap_f_curr, pop_count);
-            alloc_device(d_snap_rho, num_cells);
-            alloc_device(d_snap_ux, num_cells);
-            alloc_device(d_snap_uy, num_cells);
-            alloc_device(d_snap_mask, num_cells);
+    void ensure_snapshot_slot_allocated(std::size_t slot_id, bool need_wall_buffers) {
+        if (slot_id >= snap_slots.size()) {
+            snap_slots.resize(slot_id + 1);
         }
-        if (need_wall_buffers && d_snap_wall_ux == nullptr) {
-            alloc_device(d_snap_wall_ux, num_cells);
-            alloc_device(d_snap_wall_uy, num_cells);
+        CudaSnapshotSlot& slot = snap_slots[slot_id];
+        if (slot.d_f_curr == nullptr) {
+            const std::size_t pop_count = static_cast<std::size_t>(kQ) * num_cells;
+            alloc_device(slot.d_f_curr, pop_count);
+            alloc_device(slot.d_rho, num_cells);
+            alloc_device(slot.d_ux, num_cells);
+            alloc_device(slot.d_uy, num_cells);
+            alloc_device(slot.d_mask, num_cells);
+        }
+        if (need_wall_buffers && slot.d_wall_ux == nullptr) {
+            alloc_device(slot.d_wall_ux, num_cells);
+            alloc_device(slot.d_wall_uy, num_cells);
         }
     }
 
-    void copy_env_to_snapshot(std::size_t src_env, bool copy_walls) const {
+    void copy_env_to_snapshot_slot(
+        std::size_t slot_id, std::size_t src_env, bool copy_walls) const {
+        const CudaSnapshotSlot& slot = snap_slots[slot_id];
         const std::size_t pop_elems = static_cast<std::size_t>(kQ) * num_cells;
         const std::size_t pop_bytes = pop_elems * sizeof(Scalar);
         const std::size_t field_bytes = num_cells * sizeof(Scalar);
         const std::size_t env_off = src_env * num_cells;
         AERO_CUDA_CHECK(cudaMemcpyAsync(
-            d_snap_f_curr, d_f_curr + src_env * pop_elems, pop_bytes,
+            slot.d_f_curr, d_f_curr + src_env * pop_elems, pop_bytes,
             cudaMemcpyDeviceToDevice, stream));
         AERO_CUDA_CHECK(cudaMemcpyAsync(
-            d_snap_rho, d_rho + env_off, field_bytes, cudaMemcpyDeviceToDevice, stream));
+            slot.d_rho, d_rho + env_off, field_bytes, cudaMemcpyDeviceToDevice, stream));
         AERO_CUDA_CHECK(cudaMemcpyAsync(
-            d_snap_ux, d_ux + env_off, field_bytes, cudaMemcpyDeviceToDevice, stream));
+            slot.d_ux, d_ux + env_off, field_bytes, cudaMemcpyDeviceToDevice, stream));
         AERO_CUDA_CHECK(cudaMemcpyAsync(
-            d_snap_uy, d_uy + env_off, field_bytes, cudaMemcpyDeviceToDevice, stream));
+            slot.d_uy, d_uy + env_off, field_bytes, cudaMemcpyDeviceToDevice, stream));
         AERO_CUDA_CHECK(cudaMemcpyAsync(
-            d_snap_mask, d_mask + env_off, num_cells * sizeof(std::uint8_t),
+            slot.d_mask, d_mask + env_off, num_cells * sizeof(std::uint8_t),
             cudaMemcpyDeviceToDevice, stream));
         if (copy_walls) {
             AERO_CUDA_CHECK(cudaMemcpyAsync(
-                d_snap_wall_ux, d_wall_ux + env_off, field_bytes,
+                slot.d_wall_ux, d_wall_ux + env_off, field_bytes,
                 cudaMemcpyDeviceToDevice, stream));
             AERO_CUDA_CHECK(cudaMemcpyAsync(
-                d_snap_wall_uy, d_wall_uy + env_off, field_bytes,
+                slot.d_wall_uy, d_wall_uy + env_off, field_bytes,
                 cudaMemcpyDeviceToDevice, stream));
         }
     }
@@ -297,17 +370,9 @@ struct BatchedCudaBuffers {
         free_device_nothrow(d_curved_q);
         free_device_nothrow(d_curved_f_star_out);
         free_device_nothrow(d_curved_f_star_valid);
-        free_device_nothrow(d_snap_curved_f_star_out);
         curved_cell_count = 0;
         curved_capacity = 0;
-        snap_curved_capacity = 0;
-        free_device_nothrow(d_snap_f_curr);
-        free_device_nothrow(d_snap_rho);
-        free_device_nothrow(d_snap_ux);
-        free_device_nothrow(d_snap_uy);
-        free_device_nothrow(d_snap_mask);
-        free_device_nothrow(d_snap_wall_ux);
-        free_device_nothrow(d_snap_wall_uy);
+        snap_slots.clear();
         free_device_nothrow(d_slot_u_inlet);
         free_device_nothrow(d_slot_relax);
         slot_u_inlet_active = false;
@@ -322,6 +387,11 @@ struct BatchedCudaBuffers {
         free_pinned_nothrow(h_force_stats);
         free_pinned_nothrow(h_mass_accum);
 
+        if (mask_upload_event != nullptr) {
+            (void)cudaEventDestroy(mask_upload_event);
+            mask_upload_event = nullptr;
+        }
+        mask_upload_pending = false;
         if (sync_event != nullptr) {
             (void)cudaEventDestroy(sync_event);
             sync_event = nullptr;

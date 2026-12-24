@@ -150,7 +150,8 @@ void BatchedCudaSolver::step_impl(const std::uint8_t* active_mask, std::size_t n
             std::size_t since_check = 0;
             for (std::size_t s = 0; s < n_steps; ++s) {
                 launch_batched_grad_collide(
-                    buffers_, cur, config_.boundary, grad_params_, use_mask, b0, bc);
+                    buffers_, cur, config_.boundary, any_wall_velocity_, config_.u_inlet,
+                    grad_params_, use_mask, b0, bc);
                 // Copying inactive slots on s == 0 mirrors untouched slots into both buffers.
                 launch_batched_epilogue_pull_macro(
                     buffers_, cur, nxt, config_.boundary, any_wall_velocity_,
@@ -450,7 +451,8 @@ std::vector<ForceStats> BatchedCudaSolver::step_and_sample_forces(
             std::size_t since_check = 0;
             for (std::size_t s = 1; s <= total_steps; ++s) {
                 launch_batched_grad_collide(
-                    buffers_, cur, config_.boundary, grad_params_, /*use_active_mask=*/false, b0, bc);
+                    buffers_, cur, config_.boundary, any_wall_velocity_, config_.u_inlet,
+                    grad_params_, /*use_active_mask=*/false, b0, bc);
                 launch_batched_epilogue_pull_macro(
                     buffers_, cur, nxt, config_.boundary, any_wall_velocity_,
                     config_.rho0, config_.u_inlet, /*use_active_mask=*/false,

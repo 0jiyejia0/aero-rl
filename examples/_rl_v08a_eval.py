@@ -35,7 +35,9 @@ def _policy_step_batched(
         raw_neg = None if o_neg is None else policy.actor_head(o_neg.squeeze(0))
         from _rl_core.models import _make_distribution
 
-        acts = _make_distribution(raw_pos, raw_neg, policy.dist_type).mode()
+        acts = _make_distribution(
+            raw_pos, raw_neg, policy.dist_type, reflection_op=policy.reflection_op
+        ).mode()
         state["h"] = torch.cat((ha_next, h[a_slots:]), dim=0)
         return acts
     if isinstance(policy, LegacyActorCriticGRU):

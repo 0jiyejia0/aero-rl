@@ -103,10 +103,11 @@ public:
 
     // Lazy-allocated 1x single-slot shared state snapshot (VRAM D2D on CUDA, not B x memory),
     // including shared curved boundary topology and slot src_env's post-collision curved cache.
+    // Equivalent to operating on snapshot_id = 0 of the multi-slot snapshot pool.
     // Throws std::out_of_range if src_env >= B, or std::runtime_error if slot src_env is diverged.
     virtual void save_snapshot_from_env(std::size_t src_env = 0) = 0;
 
-    // Restore the shared snapshot in parallel into every slot where env_mask[b] != 0
+    // Restore the shared snapshot (snapshot_id = 0) in parallel into every slot where env_mask[b] != 0
     // (clearing diverged[b], restoring step_count[b], mask, fluid state, wall velocities, and
     // curved post-collision cache while preserving each slot's active nu[b] / u_inlet[b]).
     // Slots with env_mask[b] == 0 remain untouched.
@@ -115,6 +116,16 @@ public:
     virtual void restore_snapshot_masked(
         const std::uint8_t* env_mask, std::size_t batch_size) = 0;
     [[nodiscard]] virtual bool has_snapshot() const noexcept = 0;
+
+    // Lightweight lazy-allocated multi-slot snapshot pool (snapshot_id in [0, 32), e.g., for
+    // storing multiple pre-warmed Reynolds-number regimes during domain randomization).
+    // Throws std::out_of_range if snapshot_id >= 32 or src_env >= B.
+    virtual void save_snapshot_slot(std::size_t snapshot_id, std::size_t src_env = 0) = 0;
+    virtual void restore_snapshot_slot_masked(
+        std::size_t snapshot_id,
+        const std::uint8_t* env_mask,
+        std::size_t batch_size) = 0;
+    [[nodiscard]] virtual bool has_snapshot_slot(std::size_t snapshot_id) const noexcept = 0;
 
     // Advance all non-diverged slots by n_steps without heap allocations.
     // Diverged slots are skipped cleanly without affecting healthy slots.

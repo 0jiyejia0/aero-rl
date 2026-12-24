@@ -2,7 +2,7 @@
 
 **A lightweight C++23 / CUDA Lattice Boltzmann CFD engine and Gymnasium environment suite for Aerodynamic Shape Optimization & Active Flow Control RL.**
 
-`v0.9.0` · MIT License · Pure C++23 Core (Optional CUDA) · **17.3k MLUPS** · **NSCBC / Vreman / HRR** · **9/9 Bouzidi Envs** · 3D Local B-Spline FFD & 2D CST · Pure-NumPy CMA-ES / GP-BO · GPU-Native DLPack
+`v0.9.1` · MIT License · Pure C++23 Core (Optional CUDA) · **17.3k MLUPS** · **NSCBC / Vreman / HRR** · **9/9 Bouzidi Envs** · 3D Local B-Spline FFD & 2D CST · Pure-NumPy CMA-ES / TuRBO GP-BO · GPU-Native DLPack
 
 ---
 
@@ -29,9 +29,9 @@
 
 ## Highlights
 
-- **Pure C++23 / Optional CUDA 2D & 3D LBM Core (`src/core/`):** Single-pass fused D2Q9 & D3Q19 kernels (0-byte CUDA local spill), TRT / BGK / 3rd-order `RR` / Jacob-2018 `HRR`, Smagorinsky & zero-near-wall-viscosity **Vreman LES**, `ChannelMovingGround`, **non-reflecting `NSCBC` & `Convective` outlets** (`165×`/`131×` lower acoustic reflection), east sponge, Ladd moving walls / synthetic jets, race-free neighborhood hot-start refill, **sparse 2nd-order Bouzidi curved boundaries** across all **9/9 envs** (`compute_wrench`, multi-part `uint8` `compute_body_wrenches`), and sub-ms VRAM D2D state snapshots.
-- **Single-GPU 2D Batched Engine + Per-Slot DR + DLPack:** `IBatchedSolver` (`BatchedCudaSolver` with L2-aware chunking, shared 2nd-order Bouzidi & per-slot `nu[b]`/`u_inlet[b]` Domain Randomization + `BatchedCpuSolver`) scales 2D RL up to **17,292 MLUPS** (**17,064 MLUPS** Bouzidi NACA, **`1,102 env steps/s`** cross-$Re$/gust DR, `0.08 ms` VRAM reset), paired with zero-dep 2D/3D/batched **DLPack** keeping observations, GAE, PPO/GRU-PPO, and Batched SAC entirely in GPU VRAM.
-- **Zero-Dependency CAD, Shape Parameterization & Optimizers:** Pure stdlib + NumPy Binary/ASCII STL loader, thin-wall 3-axis voxelizer (`mesh_3d.py`), spatial-hash Bouzidi $q_i$ (`curved_boundary.py`), **2D CST airfoils (`cst.py`)**, tensor-product Bernstein & **local-support Clamped B-Spline 3D FFD** (`ffd_3d.py`), pure-NumPy **CMA-ES / Matérn-5/2 GP-BO** (`examples/_opt_core/`), and Base64 VTK `.vti` / `.vtp` (`io_vtk.py`).
+- **Pure C++23 / Optional CUDA 2D & 3D LBM Core (`src/core/`):** Single-pass fused D2Q9 & D3Q19 kernels (0-byte CUDA local spill), TRT / BGK / 3rd-order `RR` / Jacob-2018 `HRR`, Smagorinsky & zero-near-wall-viscosity **Vreman LES** (2nd-order half-step wall gradients), `ChannelMovingGround`, **corner-exact non-reflecting `NSCBC` & `Convective` outlets** (`277×`/`659×` lower acoustic reflection), east sponge, Ladd moving walls / synthetic jets, race-free $f^{\text{neq}}$ neighborhood hot-start refill, **sparse 2nd-order Bouzidi curved boundaries** across all **9/9 envs** (`compute_wrench`, multi-part `uint8` `compute_body_wrenches`), and sub-ms VRAM D2D state snapshots.
+- **Single-GPU 2D Batched Engine + Per-Slot DR + DLPack:** `IBatchedSolver` (`BatchedCudaSolver` with L2-aware chunking, shared 2nd-order Bouzidi, 32-slot VRAM snapshot pool & per-slot `nu[b]`/`u_inlet[b]` Domain Randomization + `BatchedCpuSolver`) scales 2D RL up to **17,292 MLUPS** (**17,064 MLUPS** Bouzidi NACA, **`1,008 env steps/s`** cross-$Re$/gust DR, `0.08 ms` VRAM reset), paired with zero-dep 2D/3D/batched **DLPack** keeping observations, GAE, multi-dim PPO/GRU-PPO, and Batched SAC entirely in GPU VRAM.
+- **Zero-Dependency CAD, Shape Parameterization & Optimizers:** Pure stdlib + NumPy Binary/ASCII STL loader, thin-wall 3-axis voxelizer (`mesh_3d.py`), spatial-hash Bouzidi $q_i$ (`curved_boundary.py`), **2D CST airfoils (`cst.py`)**, tensor-product Bernstein & **local-support Clamped B-Spline 3D FFD** (`ffd_3d.py`), pure-NumPy **CMA-ES / Plug-In EI TuRBO GP-BO** (`examples/_opt_core/`), and Base64 VTK `.vti` / `.vtp` (`io_vtk.py`).
 - **Lean, Parallel-Safe Python Package:** Zero global mutable state, release-safe divergence detection (`is_diverged()`), and strict lazy loading (`import aero_rl` imports only `numpy` and `gymnasium` — never `torch`, `matplotlib`, `PIL`, or `pyvista`).
 
 ## Performance Snapshot
@@ -90,7 +90,7 @@ aero-rl/
 ├── src/bindings/      # Thin pybind11 glue (zero-copy NumPy + zero-dep DLPack; public headers only)
 ├── python/aero_rl/    # 9 Gymnasium envs, pure-NumPy 3D Bernstein/B-Spline FFD, 2D CST, STL/VTK, Bouzidi, probes, render
 ├── examples/          # Demos, GPU-Native RL core (`_rl_core/`), pure-NumPy opt core (`_opt_core/`: CMA-ES, GP-BO) & benchmarks
-├── tests/             # CTest (15 CPU / 17 CUDA physics & parity) + Pytest (285 tests)
+├── tests/             # CTest (15 CPU / 17 CUDA physics & parity) + Pytest (295 tests)
 └── docs/              # Showcase, benchmarks, usage guide, ADRs & progress board
 ```
 
@@ -101,7 +101,7 @@ aero-rl/
 | [`docs/SHOWCASE.md`](docs/SHOWCASE.md) | Visual gallery, cold-start tables & code snippets for all 9 envs, F1/Ahmed STL & Bouzidi |
 | [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) | 2D/3D CPU vs. CUDA MLUPS, DLPack latency, batched scaling, design notes & RL benchmarks |
 | [`docs/USAGE.md`](docs/USAGE.md) | Full build options (`CPU`/`CUDA`/`[rl]`/`[viz3d]`), CLI recipes & self-verification commands |
-| [`docs/DECISIONS.md`](docs/DECISIONS.md) | Concise Architecture Decision Records (`ADR-001` – `ADR-035`) |
+| [`docs/DECISIONS.md`](docs/DECISIONS.md) | Concise Architecture Decision Records (`ADR-001` – `ADR-036`) |
 | [`docs/PROGRESS.md`](docs/PROGRESS.md) | Internal milestone tracker & session handoff snapshot |
 
 ## Roadmap
@@ -114,7 +114,7 @@ aero-rl/
 - [x] **v0.6** — Pure-NumPy 3D $C^1$ Bernstein FFD + `STLShapeOptEnv` (`Cd -7.4%`, `3.0×` smoother drag), wall-mounted surface pressure POMDP & GPU-Native Batched GRU-PPO
 - [x] **v0.7** — Shared-geometry 2D batched Bouzidi (`IBatchedSolver`, `17,064 MLUPS`), pure-NumPy `naca4_curved_links`, high-AoA stalled airfoil DSJA (`AirfoilStallAFCEnv` & `VectorizedAirfoilStallAFCEnv`) & Wall-Surface $C_p$ GRU-PPO reattachment (`Cl +53%`, `L/D 3.03`, `-54%` bubble)
 - [x] **v0.8** — Zero-copy privileged state, modular GPU-Native RL core (`TanhNormal`, Asymmetric Critic, GRU Aux Observer $R^2(C_l)=0.84$, exact odd equivariance, VRAM Batched SAC) & pure-NumPy ERA/OKID-LQG (`v0.8a`); per-slot `nu[b]`/`u_inlet[b]` GPU DR (`Re∈[80,800]` + gusts, `1,102 sps`), race-free hot-start Refill (`-48%` / `-52%` pressure spikes), and 9/9 env Bouzidi coverage (`v0.8b`, `v0.8.0`)
-- [x] **v0.9** — 2D/3D & 2D-batched non-reflecting `NSCBC` (`165×`/`131×` lower acoustic reflection, `5.9×` lower 3D Fastback ringing, `1.84×` faster shape-opt evals) & `Convective` outlets, zero-near-wall-viscosity `Vreman` SGS & `HRR` collision (`v0.9a`, 0-byte spill); pure-NumPy 3D local-support B-Spline FFD, 2D CST + Bouzidi (`L/D 2.44` vs NACA `2.14`) & full-cov `CMA-ES` / Matérn-5/2 `GP-BO` (`Cd -6.9%` 16D Fastback, `v0.9b`, `v0.9.0`)
+- [x] **v0.9** — 2D/3D & 2D-batched corner-exact `NSCBC` (`277×`/`659×` lower acoustic reflection, `5.9×` lower 3D Fastback ringing, `1.76×` faster shape-opt evals) & `Convective` outlets, 2nd-order near-wall `Vreman` SGS & `HRR` (`v0.9a`, 0-byte spill); pure-NumPy 3D local-support B-Spline FFD, 2D CST + Bouzidi (`L/D 2.44` vs NACA `2.14`) & full-cov `CMA-ES` / Plug-In EI TuRBO `GP-BO` (`Cd -9.2%` 16D Fastback, `v0.9b`); $f^{\text{neq}}$ refill, 32-slot DR snapshot pool, gust $q_\infty(t)$ & multi-dim `_rl_core` 3D Sphere SAC (`C_perp_rms -32.9%`, **`v0.9.1`**)
 - [ ] **v1.0** — Open-source release polish: API stability freeze, prebuilt wheel / CI packaging, interactive notebooks & community tutorials
 
 ## License & Attribution

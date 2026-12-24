@@ -264,9 +264,17 @@ inline void validate_env_mask(
     }
 }
 
+inline constexpr std::size_t kMaxBatchedSnapshotSlots = 32;
+
 inline void validate_env_index(std::size_t env_id, std::size_t batch_size) {
     if (env_id >= batch_size) {
         throw std::out_of_range("Environment index env_id is out of bounds for batch_size.");
+    }
+}
+
+inline void validate_snapshot_slot(std::size_t snapshot_id) {
+    if (snapshot_id >= kMaxBatchedSnapshotSlots) {
+        throw std::out_of_range("Snapshot slot snapshot_id must be in [0, 32).");
     }
 }
 

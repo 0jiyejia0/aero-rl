@@ -550,3 +550,223 @@ def test_vectorized_cylinder_and_airfoil_privileged_state_and_parity() -> None:
         assert torch.allclose(
             a_info0["aux_physics_gpu"], ag_info0["aux_physics_gpu"].cpu(), atol=1e-3
         )
+
+
+# ---------------------------------------------------------------------------
+# 7. Multi-dimensional act_dim (2D / 4D), Value Clipping & 3D Sphere ReflectionOp (v0.9.1)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("act_dim", [2, 4])
+def test_multidim_distributions_and_equivariant_models(act_dim: int) -> None:
+    torch = pytest.importorskip("torch")
+    _ensure_examples_on_path()
+    from _rl_core.distributions import ReflectionOp, ScaledBeta, TanhNormal
+    from _rl_core.models import AsymmetricActorCriticGRU, AsymmetricActorCriticMLP
+    from _rl_core.sac_batched import SquashedGaussianActor
+
+    torch.manual_seed(7 + act_dim)
+    obs_dim = 8
+    perm = np.array([1, 0, 3, 2, 5, 4, 6, 7], dtype=np.int64)
+    sign = np.array([1, 1, 1, 1, -1, -1, 1, -1], dtype=np.float32)
+    if act_dim == 2:
+        act_perm = np.array([0, 1], dtype=np.int64)
+        act_sign = np.array([-1.0, 1.0], dtype=np.float32)
+    else:
+        act_perm = np.array([1, 0, 3, 2], dtype=np.int64)
+        act_sign = np.array([-1.0, -1.0, 1.0, 1.0], dtype=np.float32)
+    op = ReflectionOp(perm, sign, action_perm=act_perm, action_sign=act_sign)
+    assert op.action_dim == act_dim
+
+    # TanhNormal & ScaledBeta multi-dim shapes and finite outputs.
+    loc = torch.randn((5, act_dim))
+    scale = torch.full((5, act_dim), 0.7)
+    tn = TanhNormal(loc, scale)
+    a_t, u_t = tn.rsample_with_pre_tanh()
+    assert a_t.shape == (5, act_dim) and u_t.shape == (5, act_dim)
+    assert tn.log_prob_from_pre_tanh(u_t).shape == (5,)
+    assert tn.entropy_estimate().shape == (5,)
+    assert tn.mode().shape == (5, act_dim)
+
+    sb = ScaledBeta(torch.randn((5, act_dim)), torch.randn((5, act_dim)))
+    a_b, z_b = sb.sample_with_pre_tanh()
+    assert a_b.shape == (5, act_dim) and z_b.shape == (5, act_dim)
+    assert sb.log_prob_from_pre_tanh(z_b).shape == (5,)
+    assert sb.entropy_estimate().shape == (5,)
+
+    # Exact multi-dim equivariance: mode(P s) == T_a mode(s), log pi(T_a a | P s) == log pi(a | s).
+    s = torch.randn((6, obs_dim))
+    ps = op.apply(s)
+    u = torch.randn((6, act_dim))
+    tu = op.apply_action(u)
+    assert torch.allclose(op.apply_action(tu), u, atol=1e-6)
+
+    for dist_type in ("tanh_normal", "beta"):
+        mlp = AsymmetricActorCriticMLP(
+            obs_dim, act_dim=act_dim, hidden_size=24, dist_type=dist_type, reflection_op=op
+        )
+        d_s, d_ps = mlp._actor_dist(s), mlp._actor_dist(ps)
+        assert d_s.mode().shape == (6, act_dim)
+        assert float(torch.max(torch.abs(d_ps.mode() - op.apply_action(d_s.mode()))).item()) < 1e-5
+        if dist_type == "tanh_normal":
+            lp_diff = torch.abs(d_s.log_prob_from_pre_tanh(u) - d_ps.log_prob_from_pre_tanh(tu))
+            assert float(torch.max(lp_diff).item()) < 1e-5
+        else:
+            z = torch.rand((6, act_dim)).clamp(0.05, 0.95)
+            z_perm = op.apply_action_perm(z)
+            flip = torch.as_tensor(act_sign < 0.0)
+            z_ref = torch.where(flip, 1.0 - z_perm, z_perm)
+            lp_diff = torch.abs(d_s.log_prob_from_pre_tanh(z) - d_ps.log_prob_from_pre_tanh(z_ref))
+            assert float(torch.max(lp_diff).item()) < 1e-5
+        det = mlp.act_deterministic(s[0].numpy(), torch.device("cpu"))
+        assert isinstance(det, np.ndarray) and det.shape == (act_dim,)
+
+    gru = AsymmetricActorCriticGRU(
+        obs_dim, act_dim=act_dim, hidden_size=20, aux_dim=3, reflection_op=op
+    )
+    seq = torch.randn((5, 3, obs_dim))
+    pseq = op.apply(seq)
+    u_seq = torch.randn((5, 3, act_dim))
+    tu_seq = op.apply_action(u_seq)
+    ep = torch.zeros((5, 3))
+    ep[0] = 1.0
+    h0 = gru.initial_hidden(3, seq.device)
+    lp1, _, _, _, _ = gru.evaluate_sequence(seq, seq, u_seq, ep, h0)
+    lp2, _, _, _, _ = gru.evaluate_sequence(pseq, pseq, tu_seq, ep, h0)
+    assert float(torch.max(torch.abs(lp1 - lp2)).item()) < 1e-5
+    act_det, _ = gru.act_deterministic_step(
+        s[0].numpy(), gru.initial_hidden(1, seq.device), seq.device
+    )
+    assert isinstance(act_det, np.ndarray) and act_det.shape == (act_dim,)
+
+    sac_actor = SquashedGaussianActor(obs_dim, act_dim=act_dim, hidden_size=24, reflection_op=op)
+    ds1, ds2 = sac_actor.dist(s), sac_actor.dist(ps)
+    assert float(torch.max(torch.abs(ds2.mode() - op.apply_action(ds1.mode()))).item()) < 1e-5
+    lp_diff = torch.abs(ds1.log_prob_from_pre_tanh(u) - ds2.log_prob_from_pre_tanh(tu))
+    assert float(torch.max(lp_diff).item()) < 1e-5
+    sac_det = sac_actor.act_deterministic(s[0].numpy(), torch.device("cpu"))
+    assert isinstance(sac_det, np.ndarray) and sac_det.shape == (act_dim,)
+
+    # Invalid non-involution action_perm raises ValueError.
+    with pytest.raises(ValueError, match="involution"):
+        ReflectionOp(perm, sign, action_perm=[1, 2, 0], action_sign=[-1.0, -1.0, -1.0])
+
+
+def test_sphere3d_y_reflection_op_exact_involution() -> None:
+    torch = pytest.importorskip("torch")
+    _ensure_examples_on_path()
+    from _rl_core.distributions import build_sphere3d_y_reflection_op
+
+    from aero_rl import Sphere3DAFCEnv
+
+    env = Sphere3DAFCEnv(
+        nx=48, ny=24, nz=24, diameter=6.0, reynolds=40.0, smagorinsky_cs=0.14,
+        sponge_width=6, history_len=2, include_prev_action=True,
+        warmup_steps=10, baseline_window=5, n_substeps=5, ramp_chunks=1, max_steps=2,
+    )
+    op = build_sphere3d_y_reflection_op(env.probes, ny=24, history_len=2, include_prev_action=True)
+    assert op.dim == env.observation_space.shape[0]
+    assert op.action_dim == 2
+    assert np.allclose(op.action_sign_np, np.array([-1.0, 1.0], dtype=np.float32))
+    s = torch.randn((4, op.dim))
+    assert torch.allclose(op.apply(op.apply(s)), s, atol=1e-6)
+
+
+def test_ppo_value_clipping_and_multidim_ppo_sac_end_to_end() -> None:
+    torch = pytest.importorskip("torch")
+    import gymnasium as gym
+
+    _ensure_examples_on_path()
+    from _rl_core.distributions import ReflectionOp
+    from _rl_core.models import AsymmetricActorCriticMLP
+    from _rl_core.ppo_v2 import PPOv2Config, _ppo_minibatch_step, train_ppo_v2
+    from _rl_core.sac_batched import BatchedSACAgent, SACConfig, train_sac_batched
+
+    # 1. Verify clip_vloss=True alters critic update when |new_val - old_val| > clip_coef.
+    def _run_one_v_step(clip_vloss: bool) -> float:
+        torch.manual_seed(0)
+        m = AsymmetricActorCriticMLP(4, act_dim=2, hidden_size=16)
+        with torch.no_grad():
+            m.critic[-1].bias.fill_(2.0)  # new_val ~ 2.0 vs old_val = 0.0 -> |dv| = 2.0 > 0.2
+        opt = torch.optim.SGD(m.parameters(), lr=0.1)
+        obs = torch.randn((8, 4))
+        raw = torch.zeros((8, 2))
+        _, _, new_lp, ent, new_v = m.get_action_and_value(obs, obs, raw)
+        cfg = PPOv2Config(
+            clip_vloss=clip_vloss, clip_coef=0.2, ent_coef=0.0, vf_coef=1.0, max_grad_norm=100.0
+        )
+        _ppo_minibatch_step(
+            m, opt, new_lp, new_lp.detach(), ent, new_v,
+            torch.zeros(8), torch.full((8,), 5.0), cfg, old_val=torch.zeros(8),
+        )
+        return float(m.critic[-1].bias.item())
+
+    b_clipped = _run_one_v_step(clip_vloss=True)
+    b_unclipped = _run_one_v_step(clip_vloss=False)
+    # Clipped max((v-5)^2, (0.2-5)^2) = 4.8^2 has zero grad w.r.t. v (bias stays 2.0),
+    # whereas unclipped (v-5)^2 pulls bias strongly upward toward 5.0.
+    assert abs(b_clipped - 2.0) < 1e-6
+    assert b_unclipped > 2.05
+
+    # 2. SACConfig.target_entropy auto-resolves to -float(act_dim).
+    for d in (1, 2, 4):
+        ag = BatchedSACAgent(4, 4, SACConfig(hidden_size=16), act_dim=d)
+        assert ag.target_entropy == pytest.approx(-float(d))
+    ag_custom = BatchedSACAgent(4, 4, SACConfig(hidden_size=16, target_entropy=-0.75), act_dim=2)
+    assert ag_custom.target_entropy == pytest.approx(-0.75)
+
+    # 3. End-to-end act_dim=2 training for MLP-PPO, GRU-PPO, and Batched SAC.
+    class _MockVec2DEnv:
+        num_envs = 2
+        single_action_space = gym.spaces.Box(-1.0, 1.0, shape=(2,), dtype=np.float32)
+
+        def __init__(self) -> None:
+            self._t = 0
+
+        def reset_gpu(self, seed: int | None = None):
+            self._t = 0
+            return torch.zeros((2, 4)), {}
+
+        def step_gpu(self, action: torch.Tensor):
+            assert action.shape == (2, 2)
+            self._t += 1
+            rew = -torch.sum((action - 0.3) ** 2, dim=-1)
+            obs = torch.cat((action, torch.zeros((2, 2))), dim=-1)
+            term = torch.zeros(2, dtype=torch.bool)
+            trunc = torch.full((2,), self._t % 4 == 0, dtype=torch.bool)
+            info = {"final_obs_gpu": obs.clone()} if bool(trunc.any()) else {}
+            return obs, rew, term, trunc, info
+
+    refl_2d = ReflectionOp(
+        np.array([0, 1, 2, 3], dtype=np.int64),
+        np.array([-1.0, 1.0, 1.0, 1.0], dtype=np.float32),
+        action_perm=[0, 1],
+        action_sign=[-1.0, 1.0],
+    )
+    for pol in ("mlp", "gru"):
+        res = train_ppo_v2(
+            _MockVec2DEnv(),
+            PPOv2Config(
+                policy=pol,  # type: ignore[arg-type]
+                hidden_size=16, rollout_steps=4, total_timesteps=16,
+                update_epochs=2, num_minibatches=2, clip_vloss=True, equivariant=True,
+            ),
+            reflection_op=refl_2d,
+        )
+        assert res["agent"].act_dim == 2
+        assert np.isfinite(res["last_stats"]["approx_kl"])
+
+    with pytest.raises(ValueError, match="rollout_steps"):
+        train_ppo_v2(_MockVec2DEnv(), PPOv2Config(rollout_steps=0))
+
+    sac_res = train_sac_batched(
+        _MockVec2DEnv(),
+        SACConfig(
+            total_timesteps=20, buffer_size=64, batch_size=8, learning_starts=8,
+            utd_ratio=1.0, hidden_size=16, equivariant=True,
+        ),
+        reflection_op=refl_2d,
+    )
+    assert sac_res["agent"].act_dim == 2
+    assert sac_res["agent"].target_entropy == pytest.approx(-2.0)
+    assert all(np.isfinite(v) for v in sac_res["last_stats"].values())

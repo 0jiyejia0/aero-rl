@@ -12,9 +12,10 @@ All measurements below were collected on WSL2 (Ubuntu 24.04) with an **Intel Cor
   - [3.3 Wall-Mounted Surface Pressure POMDP (GRU-PPO vs. MLP-PPO)](#33-wall-mounted-surface-pressure-pomdp-gru-ppo-vs-mlp-ppo)
   - [3.4 High-AoA Stalled Airfoil Active Reattachment (Bouzidi DSJA, `v0.7.0`)](#34-high-aoa-stalled-airfoil-active-reattachment-bouzidi-dsja-v070)
   - [3.5 GPU-Native RL Core (`v0.8a`) vs. Pure-NumPy ERA/OKID-LQG (Held-Out Phases)](#35-gpu-native-rl-core-v08a-vs-pure-numpy-eraokid-lqg-held-out-phases)
-  - [3.6 Cross-Re & Unsteady-Gust GPU-Native DR + Hot-Start Refill (`v0.8b`)](#36-cross-re--unsteady-gust-gpu-native-dr--hot-start-refill-v08b)
-- [4. CFD Numerics Strengthening: NSCBC/Convective Outlets, Vreman SGS & HRR (`v0.9a`)](#4-cfd-numerics-strengthening-nscbcconvective-outlets-vreman-sgs--hrr-v09a)
-- [5. Black-Box Shape Optimization: 2D CST & 3D Local B-Spline FFD (`v0.9b`)](#5-black-box-shape-optimization-2d-cst--3d-local-b-spline-ffd-v09b)
+  - [3.6 Cross-Re & Unsteady-Gust GPU-Native DR + Hot-Start Refill (`v0.8b` / `v0.9.1`)](#36-cross-re--unsteady-gust-gpu-native-dr--hot-start-refill-v08b--v091)
+  - [3.7 3D Sphere Four-Nozzle AFC Deep RL (`act_dim = 2`, `v0.9.1`)](#37-3d-sphere-four-nozzle-afc-deep-rl-act_dim--2-v091)
+- [4. CFD Numerics Strengthening: NSCBC/Convective Outlets, Vreman SGS & HRR (`v0.9a` / `v0.9.1`)](#4-cfd-numerics-strengthening-nscbcconvective-outlets-vreman-sgs--hrr-v09a--v091)
+- [5. Black-Box Shape Optimization: 2D CST & 3D Local B-Spline FFD (`v0.9b` / `v0.9.1`)](#5-black-box-shape-optimization-2d-cst--3d-local-b-spline-ffd-v09b--v091)
 
 ---
 
@@ -237,62 +238,73 @@ Uncontrolled baseline: `Ret = -24.23`, $C_d = 2.190$, $C_{l,\text{rms}} = 1.025$
 | **Asym. Tanh GRU-PPO + Aux** (3 seeds) | **`+67.01 ± 2.69`** | `1.26 ± 0.12` (`+35.4%`) | `0.42 ± 0.03` (`+22.0%`) | `3.01 ± 0.07` (`+73.2%`) | **`56.1 ± 0.6 s`** (`1,369 sps`) |
 | **Asym. Batched SAC** (3 seeds) | **`+86.09 ± 1.73`** | **`1.56 ± 0.02`** (**`+67.3%`**) | `0.52 ± 0.01` (`+3.5%`) | **`3.02 ± 0.02`** (**`+73.4%`**) | `134.1 ± 0.4 s` (`286 sps`) |
 
-### 3.6 Cross-Re & Unsteady-Gust GPU-Native DR + Hot-Start Refill (`v0.8b`)
+### 3.6 Cross-Re & Unsteady-Gust GPU-Native DR + Hot-Start Refill (`v0.8b` / `v0.9.1`)
 
 ![v0.8b Cross-Re and Unsteady-Gust GPU-Native DR Generalization and Hot-Start Refill Benchmark](assets/dr_generalization_v08b.png)
 
-Using `IBatchedSolver::set_slot_flow_params(nu_b, u_inlet_b)` (`0`-byte CUDA local spill, lazy `O(B)` uniform L1 tables), `VectorizedCylinderAFCEnv` evolves **`B = 16` heterogeneous Reynolds numbers ($Re_b \in [100, 600]$) plus unsteady sinusoidal gusts ($A_g = \pm 12\%$, $T_g = 40$ steps) inside a single GPU launch** (`320 × 128`, `D = 20`, `RR + Smagorinsky LES Cs = 0.14 + East Sponge (32, 0.5) + Bouzidi 2nd-order curved cylinder`, **12 wall-mounted surface $C_p$ taps `h = 1`, completely blind to $Re_b$ and gust phase**, RTX 4070 Ti SUPER CUDA, 3 seeds `0, 1, 2`, Val phases `(100, 350, 600, 850)`, **Held-Out Unseen Test phases `(175, 425, 675, 925)`**, `examples/benchmark_dr_v08b.py`):
+Using `IBatchedSolver::set_slot_flow_params(nu_b, u_inlet_b)` plus the **`v0.9.1` 8-slot log-$Re$ VRAM snapshot pool** (`save_snapshot_slot` / `restore_snapshot_slot_masked`), instantaneous step-mean gust dynamic-pressure normalization $q_\infty(t)$, and corrected episode-level $C_{l,\text{rms}}$ (`std(cl_mean[half:])`), `VectorizedCylinderAFCEnv` evolves **`B = 16` heterogeneous Reynolds numbers ($Re_b \in [100, 600]$) plus unsteady sinusoidal gusts ($A_g = \pm 12\%$, $T_g = 40$ steps) inside a single GPU launch** (`320 × 128`, `D = 20`, `RR + Smagorinsky LES Cs = 0.14 + East Sponge (32, 0.5) + Bouzidi 2nd-order curved cylinder`, **12 wall-mounted surface $C_p$ taps `h = 1`, completely blind to $Re_b$ and gust phase**, RTX 4070 Ti SUPER CUDA, 3 seeds `0, 1, 2`, Val phases `(100, 350, 600, 850)`, **Held-Out Unseen Test phases `(175, 425, 675, 925)`**, `examples/benchmark_dr_v08b.py`):
 
-- **GPU-Native Batched DR Training Throughput (`B = 16`):**
-  - Fixed-`Re=200` Specialist (`Asym. Equiv. Tanh GRU-PPO + Aux`, `64k` steps): **`1,123.4 ± 17.0 env steps/s`** (`57.0 s`/seed)
-  - **GPU-Native DR `Asym. Equiv. Tanh GRU-PPO + Aux`** (`Re ∈ [100, 600]` + `±12%` gust, `64k` steps): **`1,102.0 ± 5.2 env steps/s`** (`58.1 s`/seed — only **`1.9%`** overhead for full per-slot heterogeneous physics!)
-  - **GPU-Native DR `Asym. Equiv. Batched SAC`** (`38.4k` steps): **`229.0 ± 7.7 env steps/s`** (`167.9 s`/seed)
+- **GPU-Native Batched DR Training Throughput (`B = 16`, `v0.9.1`):**
+  - Fixed-`Re=200` Specialist (`Asym. Equiv. Tanh GRU-PPO + Aux`, `64k` steps): **`928.8 ± 121.8 env steps/s`** (`70.2 s`/seed)
+  - **GPU-Native DR `Asym. Equiv. Tanh GRU-PPO + Aux`** (`Re ∈ [100, 600]` + `±12%` gust, `K=8` snapshot pool, `64k` steps): **`1,007.5 ± 115.4 env steps/s`** (`64.4 s`/seed)
+  - **GPU-Native DR `Asym. Equiv. Batched SAC`** (`38.4k` steps): **`217.5 ± 20.3 env steps/s`** (`178.2 s`/seed)
 
-**Held-Out 7-Re Generalization Sweep (Surface `12p Cp, h=1`, Zero $Re$ Input, 3 seeds mean ± std):**
+**Held-Out 7-Re Generalization Sweep (Surface `12p Cp, h=1`, Zero $Re$ Input, 3 seeds mean ± std, `v0.9.1`):**
 
 | Test $Re$ (Regime) | Unc. $C_d$ / $C_{l,\text{rms}}$ | Specialist (`Re=200`) Ret / $\Delta C_d$ / $\Delta C_{l,\text{rms}}$ | **DR GRU-PPO + Aux** Ret / $\Delta C_d$ / $\Delta C_{l,\text{rms}}$ | DR Batched SAC Ret / $\Delta C_d$ / $\Delta C_{l,\text{rms}}$ |
 |---|---:|---|---|---|
-| **`80`** *(OOD low)* | `1.776` / `0.258` | `+0.87 ± 0.04` / `+4.5%` / `+54.0%` | **`+0.25 ± 0.49`** / `+4.0%` / `+47.2%` | `-1.80 ± 2.78` / `+4.0%` / `+54.4%` |
-| **`100`** *(in-dist)* | `1.716` / `0.315` | `+3.34 ± 0.08` / `+6.7%` / `+66.0%` | **`+2.22 ± 0.36`** / `+5.9%` / `+55.8%` | `-0.51 ± 2.35` / `+5.3%` / `+49.2%` |
-| **`150`** *(in-dist)* | `1.657` / `0.449` | `+7.23 ± 0.23` / `+9.8%` / `+59.8%` | `+5.08 ± 0.24` / `+8.8%` / `+47.1%` | `+4.40 ± 0.20` / `+8.2%` / `+43.6%` |
-| **`200`** *(Spec. train)* | `1.660` / `0.559` | **`+11.35 ± 0.39`** / **`+15.8%`** / `+45.8%` | `+7.06 ± 1.63` / `+12.8%` / `+38.6%` | `+7.69 ± 0.81` / `+13.1%` / `+31.7%` |
-| **`300`** *(in-dist)* | `1.677` / `0.707` | `+14.38 ± 0.47` / `+18.2%` / `+11.6%` | **`+14.00 ± 0.94`** / **`+18.8%`** / **`+29.2%`** | `+13.03 ± 0.27` / `+17.8%` / `+20.5%` |
-| **`500`** *(in-dist)* | `1.702` / `0.849` | `+12.56 ± 0.99` / `+23.9%` / `-0.5%` | `+10.14 ± 0.98` / `+20.4%` / **`+1.9%`** | `+9.65 ± 1.66` / `+19.6%` / **`+3.0%`** |
-| **`800`** *(OOD LES)* | `1.738` / `0.900` | `+3.84 ± 2.99` / `+19.0 ± 3.1%` / **`-15.7%`** | **`+3.43 ± 1.74`** / **`+16.4 ± 0.8%`** / **`+3.8%`** | `+2.30 ± 2.92` / `+17.3 ± 1.9%` / `-8.7%` |
+| **`80`** *(OOD low)* | `1.776` / `0.258` | `+0.85 ± 0.05` / `+4.4%` / `+53.8%` | `-0.12 ± 0.31` / `+3.7%` / `+42.5%` | `-1.31 ± 1.23` / `+4.0%` / `-25.9%` |
+| **`100`** *(in-dist)* | `1.716` / `0.315` | `+3.31 ± 0.10` / `+6.6%` / `+65.8%` | `+1.97 ± 0.22` / `+5.8%` / `+55.6%` | `-0.98 ± 2.16` / `+6.1%` / `-51.2%` |
+| **`150`** *(in-dist)* | `1.657` / `0.449` | `+7.21 ± 0.25` / `+9.7%` / `+60.0%` | `+5.23 ± 0.30` / `+8.5%` / `+50.8%` | `+2.95 ± 1.96` / `+9.3%` / `-17.7%` |
+| **`200`** *(Spec. train)* | `1.660` / `0.559` | **`+11.39 ± 0.45`** / **`+15.8%`** / `+45.8%` | **`+8.92 ± 1.44`** / `+14.2%` / `+42.7%` | `+5.38 ± 2.26` / `+14.2%` / `-13.6%` |
+| **`300`** *(in-dist)* | `1.677` / `0.707` | `+14.54 ± 0.31` / `+18.3%` / `+12.6%` | **`+14.16 ± 0.66`** / `+18.4%` / **`+25.5%`** | `+11.92 ± 0.54` / **`+19.3%`** / `+10.0%` |
+| **`500`** *(in-dist)* | `1.702` / `0.849` | `+11.87 ± 0.50` / `+22.9%` / `-2.1%` | **`+11.15 ± 1.70`** / `+20.4%` / **`+5.6%`** | `+9.37 ± 1.76` / `+19.2%` / `-3.9%` |
+| **`800`** *(OOD LES)* | `1.738` / `0.900` | `+4.55 ± 3.30` / `+20.2 ± 3.9%` / `-14.8%` | `+2.53 ± 1.39` / **`+14.4 ± 0.8%`** / **`-3.8%`** | **`+5.37 ± 0.13`** / **`+20.5 ± 1.7%`** / `-9.4%` |
 
-- **Key Takeaways:** Without observing $Re_b$, **DR GRU-PPO + Aux** smoothly self-scales its effort across a **10× Reynolds span** (`|a| = 0.13 → 0.58`), beats the Specialist on lift suppression at `Re = 300` (**`+29.2%`** vs. `+11.6%`, `2.5×`) and OOD turbulent `Re = 800` (**`+3.8%`** — the only method still suppressing lift, while Specialist blows up to `-15.7%` with **`3.8×`** wider drag variance), and avoids the low-$Re$ over-actuation of memoryless `DR Batched SAC` (`Ret +0.25 / +2.22` vs. `-1.80 / -0.51` at `Re = 80 / 100`). Meanwhile, exact odd-reflection equivariance + Aux physics already endows the `Re = 200` Specialist with strong local drag transfer near `Re = 200`, highlighting the complementary benefit of equivariant inductive bias and multi-$Re$ DR stability.
+- **Key Takeaways (`v0.9.1`):** Adding the 8-slot log-$Re$ VRAM snapshot pool eliminates cross-$Re$ reset transients, boosting **DR GRU-PPO + Aux** at `Re = 200` (`+7.06 → +8.92`, `ΔCd +12.8% → +14.2%`) and `Re = 500` (`+10.14 → +11.15`, only method achieving positive lift suppression **`+5.6%`**), while achieving **`2.0×`** better lift suppression than the Specialist at `Re = 300` (**`+25.5%`** vs. `+12.6%`) and **`4.9×`** tighter drag variance / **`3.9×`** less lift amplification at OOD `Re = 800`. Meanwhile, **DR Batched SAC** achieves the top OOD `Re = 800` return (**`+5.37 ± 0.13`**, `ΔCd +20.5%`), whereas the fixed-`Re=200` Specialist retains an edge in the low-Re laminar regime (`Re = 80–200`) thanks to exact odd-reflection equivariance.
 
-**Held-Out Unseen Bipolar `±25%` Gust Impulse (`Re = 200`, smooth cosine ramps, 4 Held-Out phases, 0 divergences):**
+**Held-Out Unseen Bipolar `±25%` Gust Impulse (`Re = 200`, step-mean $q_\infty(t)$ normalized, corrected episode `Cl_rms`, 4 Held-Out phases, 0 divergences):**
 
-| Policy (Surface `12p Cp, h=1`, 3 seeds) | Held-Out Return | Drag Reduction (%) | Lift RMS Suppression (%) | Effort $\|a\|_{\text{rms}}$ |
+| Policy (Surface `12p Cp, h=1`, 3 seeds) | Held-Out Return | Drag Reduction (%) | Episode $C_{l,\text{rms}}$ Red. (%) | Step $C_{l,\text{rms}}$ | Effort $\|a\|_{\text{rms}}$ |
+|---|---:|---:|---:|---:|---:|
+| Uncontrolled (`±25%` gust, $q_\infty(t)$ norm.) | `-12.39` | `0.00` | `0.00` (`0.658`) | `0.254` | `0.00` |
+| Specialist (`Re=200`, Equiv. GRU-PPO + Aux) | **`-3.51 ± 0.73`** | `+6.72 ± 0.32` | `-19.05 ± 6.70` | `0.243` | **`0.30 ± 0.00`** |
+| **DR GRU-PPO + Aux** (`Re∈[100,600]` + `±12%` sine) | `-4.14 ± 0.64` | `+6.65 ± 0.33` | `-21.23 ± 3.99` | **`0.237`** | `0.32 ± 0.02` |
+| **DR Batched SAC** (`Re∈[100,600]` + `±12%` sine) | `-5.06 ± 2.89` | **`+8.82 ± 1.57`** | `-39.82 ± 9.97` | `0.313` | `0.51 ± 0.01` |
+
+**Hot-Start Race-Free Neighborhood Refill (`v0.9.1` $f^{\text{neq}}$ Extrapolation vs. `v0.8b` Pure-$f^{\text{eq}}$ vs. Legacy Zero-Init, `ChannelNoSlip`, `AoA 4° → 8°` morph):**
+
+| Case (Newly Exposed Fluid Cells) | `v0.7` Zero-Init (`×10⁻³`) | `v0.8b` Pure-$f^{\text{eq}}$ (`×10⁻³`) | **`v0.9.1` $f^{\text{neq}}$ Refill (`×10⁻³`)** | Reduction vs. Zero-Init |
 |---|---:|---:|---:|---:|
-| Uncontrolled (`±25%` gust, $+56\%/-44\%$ $q_\infty$) | `-16.31` | `0.00` | `0.00` | `0.00` |
-| Specialist (`Re=200`, Equiv. GRU-PPO + Aux) | **`-5.96 ± 0.46`** | `+6.75 ± 0.20` | **`+5.12 ± 2.41`** | **`0.30 ± 0.01`** |
-| **DR GRU-PPO + Aux** (`Re∈[100,600]` + `±12%` sine) | `-8.33 ± 0.76` | `+6.19 ± 0.15` | `+3.20 ± 0.56` | `0.34 ± 0.02` |
-| **DR Batched SAC** (`Re∈[100,600]` + `±12%` sine) | `-8.16 ± 3.23` | **`+8.66 ± 2.03`** | `-33.9 ± 16.0` | `0.57 ± 0.05` |
+| **2D NACA 0014 (`160×64`, `Re=100`, 20 cells)** — `t=0` / `t=1` | `14.52` / `9.70` | `0.00` / `7.295` | **`0.00`** / **`7.273`** | **`-100%`** (`t=0`) / **`-25.0%`** (`t=1`) |
+| **3D Finite-Span Wing (`96×48×48`, `Re=100`, 130 cells)** — Peak max $|\Delta\rho|$ | `20.73` (`t=0`) | `18.07` (`t=1`) | **`17.02`** (`t=1`, `0.00` at `t=0`) | **`-17.9%`** peak |
+| **3D Finite-Span Wing (`96×48×48`, `Re=100`, 130 cells)** — Peak RMS $|\Delta\rho|$ | `18.98` (`t=0`) | `9.16` (`t=1`) | **`8.64`** (`t=1`, `0.00` at `t=0`) | **`-54.5%`** RMS |
 
-**Hot-Start Race-Free Neighborhood Refill (`v0.8b`) vs. Legacy Zero-Init (`v0.7`) Pressure-Spike Suppression (`ChannelNoSlip`, `AoA 4° → 8°` morph):**
+### 3.7 3D Sphere Four-Nozzle AFC Deep RL (`act_dim = 2`, `v0.9.1`)
 
-| Case (Newly Exposed Fluid Cells) | `v0.7` Zero-Init (`×10⁻³`) | `v0.8b` Neighbor Refill (`×10⁻³`) | Spike Reduction |
-|---|---:|---:|---:|
-| **2D NACA 0014 (`160×64`, `Re=100`, 20 cells)** — `t=0` / Peak `t=0..15` | `14.52` / `14.52` | **`0.00`** / **`7.61`** | **`-100%`** (`t=0`) / **`-47.6%`** peak |
-| **3D Finite-Span Wing (`96×48×48`, `Re=100`, 130 cells)** — Peak max $|\Delta\rho|$ | `20.73` (`t=0`) | **`18.07`** (`t=1`, `0.00` at `t=0`) | **`-12.8%`** peak |
-| **3D Finite-Span Wing (`96×48×48`, `Re=100`, 130 cells)** — Peak RMS $|\Delta\rho|$ | `18.98` (`t=0`) | **`9.16`** (`t=1`, `0.00` at `t=0`) | **`-51.7%`** RMS |
+Driving `Sphere3DAFCEnv` (`144×64×64`, `D = 16`, `Re = 500`, `TRT + Smagorinsky LES Cs = 0.18 + East Sponge (24, 0.5)`, `obs_dim = 674` raw 3D wake probes `h = 2`, **`act_dim = 2`** four-nozzle ZNMF jets) directly with the generalized multi-dim GPU-native `examples/_rl_core/` (`examples/train_sphere3d_afc.py --algo sac --backend cuda`, exact $y$-mirror `ReflectionOp` $(a_y, a_z) \mapsto (-a_y, +a_z)$, auto `target_entropy = -2.0`, `utd_ratio = 3.0`, `3,000` env steps = 50 episodes in `177.6 s` pure train on RTX 4070 Ti SUPER, evaluated deterministically on phases `(0, 500, 1000)` where `+500 / +1000` are strictly unseen during validation selection):
+
+| Method (3D Sphere `Re=500`, 3-Phase Eval `0 / +500 / +1000`) | 3-Phase Return | Mean $C_d$ ($\Delta C_d$) | Mean $|C_\perp|$ (Red.) | $C_{\perp,\text{rms}}$ (Red. per Phase) | Effort $\|a\|_{\text{rms}}$ |
+|---|---:|---:|---:|---|---:|
+| **Uncontrolled** (`144×64×64`, LES $C_s=0.18$) | `-2.503` | `0.8244` (`—`) | `0.0517` (`—`) | `0.0520` (`—`) | `0.000` |
+| **Multi-Dim Equiv. SAC (`_rl_core`, 3k steps / `178 s`)** | **`-1.603`** | **`0.8228` (`+0.19%`)** | **`0.0455` (`+12.1%`)** | **`0.0349` (`+32.9%` mean: `+18.5% / +42.3% / +36.1%`)** | `0.304` |
 
 ---
 
-## 4. CFD Numerics Strengthening: NSCBC/Convective Outlets, Vreman SGS & HRR (`v0.9a`)
+## 4. CFD Numerics Strengthening: NSCBC/Convective Outlets, Vreman SGS & HRR (`v0.9a` / `v0.9.1`)
 
 ![v0.9a Non-Reflecting Outlets, Vreman SGS and HRR Collision Benchmark](assets/cfd_numerics_v09a.png)
 
-Measured on RTX 4070 Ti SUPER CUDA (`examples/benchmark_numerics_v09a.py --backend cuda`, `sm_89`). All **108 new CUDA kernels** (`d2q9/{outlet,batched_outlet,grad_collide,batched_grad_collide}.cu`, `d3q19/{outlet,grad_collide}.cu`) and all **154 existing single-pass fused bulk kernels** (`d2q9/{fused_step,batched_fused_step}.cu`, `d3q19/fused_step.cu`) compile with **0 bytes stack frame / 0 bytes local memory spill** (`nvcc --ptxas-options=-v`), and CPU vs. CUDA parity across all 2D/3D combinations (with Bouzidi + `ChannelMovingGround` + `HRR` + `Vreman` + `NSCBC`/`Convective`) stays within **`5.96e-7 – 1.27e-6`** (`force_diff <= 5.0e-7`).
+Measured on RTX 4070 Ti SUPER CUDA (`examples/benchmark_numerics_v09a.py --backend cuda`, `sm_89`). All **108 new CUDA kernels** (`d2q9/{outlet,batched_outlet,grad_collide,batched_grad_collide}.cu`, `d3q19/{outlet,grad_collide}.cu`) and all **154 existing single-pass fused bulk kernels** (`d2q9/{fused_step,batched_fused_step}.cu`, `d3q19/fused_step.cu`) compile with **0 bytes stack frame / 0 bytes local memory spill** (`nvcc --ptxas-options=-v`), and CPU vs. CUDA parity across all 2D/3D combinations (with Bouzidi + `ChannelMovingGround` + `HRR` + `Vreman` + `NSCBC`/`Convective`) stays within **`6.56e-7 – 1.19e-6`** (`force_diff <= 5.0e-7`).
+
+- **`v0.9.1` East-Outlet Corner/Edge & 2nd-Order Half-Step Near-Wall Gradient Upgrade:** Upgrading `NSCBC` east-outlet corners/edges (`eval_lodi_ghost_dir_{2d,3d}`) preserves lateral wall BCs and samples true diagonal neighbor rows, pushing acoustic pulse energy suppression further to **`277.1×`** (2D, `5.43%` amp) and **`658.8×`** (3D, `3.49%` amp, `> 5×` better than `v0.9a`), slashing 2D Poiseuille east-corner velocity jump to **`0.11%`** (3D duct corner `1.04%`, edge `2.69%`, 2D MovingGround corner `2.39%`); upgrading `step_grad` near-wall stencils to exact 2nd-order half-step Lagrange gradients brings 2D/3D `HRR(0.5)` Couette near-wall error down to **`2.49e-6 / 2.44e-6`** while preserving exact **`0.0`** laminar `Vreman` eddy viscosity.
 
 ### 4.1 Acoustic Pulse Reflection & 3D Fastback Bluff-Body Convergence (`sponge=0`)
 
 | Benchmark | `ZouHePressure` (default) | `Convective` (Lou et al. 2013) | `NSCBC` (LODI, $\sigma=0.25$) | `NSCBC` vs. `ZouHe` Gain |
 |---|---:|---:|---:|---:|
-| **2D Acoustic Pulse** — Reflected Energy $E_r / E_i$ (Amp.) | `81.79%` (`90.44%`) | `6.19%` (`24.88%`, `13.2×`) | **`0.496%`** (**`7.04%`**) | **`164.9×` lower energy** |
-| **3D Acoustic Pulse** — Reflected Energy $E_r / E_i$ (Amp.) | `80.38%` (`89.66%`) | `6.12%` (`24.74%`, `13.1×`) | **`0.613%`** (**`7.83%`**) | **`131.2×` lower energy** |
+| **2D Acoustic Pulse (`v0.9.1` corner-exact)** — Reflected $E_r / E_i$ (Amp.) | `81.79%` (`90.44%`) | `6.19%` (`24.88%`, `13.2×`) | **`0.295%`** (**`5.43%`**) | **`277.1×` lower energy** |
+| **3D Acoustic Pulse (`v0.9.1` edge/corner-exact)** — Reflected $E_r / E_i$ (Amp.) | `80.38%` (`89.66%`) | `6.12%` (`24.74%`, `13.1×`) | **`0.122%`** (**`3.49%`**) | **`658.8×` lower energy** |
 | **3D Fastback (`192×64×72`, `Re=1000`, Bouzidi)** — Tail $\sigma(C_d)$ (220-step env.) | `0.1438` | **`0.0205`** (`7.0×`) | **`0.0245`** | **`5.9×` lower std** (`4.7×` ptp) |
 | **3D Fastback (`192×64×72`, $T_{\text{ac}}=1{,}330$)** — $\pm 5\%$ Settling Step | `> 4,400` | `1,700` | **`1,680`** | **`> 2.6×` faster settling** |
 
@@ -318,33 +330,33 @@ RTX 4070 Ti SUPER CUDA sustained throughput (MLUPS, median of 3 runs) & high-$Re
 
 ---
 
-## 5. Black-Box Shape Optimization: 2D CST & 3D Local B-Spline FFD (`v0.9b`)
+## 5. Black-Box Shape Optimization: 2D CST & 3D Local B-Spline FFD (`v0.9b` / `v0.9.1`)
 
 ![v0.9b 2D CST and 3D Local B-Spline Shape Optimization Benchmark](assets/shape_opt_v09b.png)
 
-All runs below use zero-`scipy`/zero-`torch` pure-NumPy optimizers (`examples/_opt_core/`: `DiagonalCEM`, Hansen 2016 full-covariance `CMAES`, Matérn-5/2 `GPBayesianOptimizer`), equal CFD evaluation budgets, and independent cold-start verification (`examples/benchmark_shape_opt_v09b.py --backend cuda`, RTX 4070 Ti SUPER).
+All runs below use zero-`scipy`/zero-`torch` pure-NumPy optimizers (`examples/_opt_core/`: `DiagonalCEM`, Hansen 2016 full-covariance `CMAES`, and `v0.9.1` Matérn-5/2 `GPBayesianOptimizer` with noisy Plug-In EI, analytical profile $\hat\sigma_f^2$ + continuous $\eta$ tuning, and auto single-TR TuRBO for `dim >= 8`), equal CFD evaluation budgets, and independent cold-start verification (`examples/benchmark_shape_opt_v09b.py --backend cuda`, RTX 4070 Ti SUPER).
 
 ### 5.1 Benchmark A — 2D CST vs. NACA4 Airfoil (`256×112`, `c=48`, `Re=300`, `Bouzidi + NSCBC`, $t_{\max} \ge 12\%$)
 
-Equal budget = `120` hot-start CFD evaluations (`24.0 s` total across all 5 runs); independent cold-start verification = `2,400` warmup + `1,000` averaging steps (locked chord, `|alpha| <= 15°`, `t_max >= 0.12`):
+Equal budget = `120` hot-start CFD evaluations (`25.6 s` total across all 5 runs); independent cold-start verification = `2,400` warmup + `1,000` averaging steps (locked chord, `|alpha| <= 15°`, `t_max >= 0.12`):
 
-| Method (Independent Cold-Start Verification) | $C_d$ | $C_l$ | $C_l / C_d$ (vs. NACA4) | Max Thickness $t_{\max}$ | $\alpha$ |
+| Method (Independent Cold-Start Verification, `v0.9.1`) | $C_d$ | $C_l$ | $C_l / C_d$ (vs. NACA4) | Max Thickness $t_{\max}$ | $\alpha$ |
 |---|---:|---:|---:|---:|---:|
 | **Baseline NACA 0012** | `0.2569` | `0.0000` | `0.000` (`—`) | `12.0%` | `0.0°` |
-| **4D NACA4 CMA-ES** ($t \ge 12\%$) | `0.3891` | `+0.8312` | `2.136` (`—`) | `13.6%` | `+15.0°` |
-| **9D CST Diagonal CEM** | `0.4220` | `+1.0309` | **`2.443` (`+14.4%`)** | `12.1%` | `+14.7°` |
+| **4D NACA4 CMA-ES** ($t \ge 12\%$) | `0.3891` | `+0.8311` | `2.136` (`—`) | `13.6%` | `+15.0°` |
+| **9D CST Diagonal CEM** | `0.4219` | `+1.0308` | **`2.443` (`+14.4%`)** | `12.1%` | `+14.7°` |
 | **9D CST Full-Cov CMA-ES** | **`0.4147`** | `+1.0003` | **`2.412` (`+12.9%`)** | `13.5%` | `+15.0°` |
-| **9D CST Matérn-5/2 GP-BO** *(best hot-start `2.79` at eval 40)* | `0.5130` | **`+1.1187`** | **`2.181` (`+2.1%`)** | `14.7%` | `+14.4°` |
+| **9D CST Plug-In EI / TuRBO GP-BO** *(best hot-start `2.74` at eval 32)* | `0.4991` | **`+1.1464`** | **`2.297` (`+7.5%`)** | `13.4%` | `+15.0°` |
 
 ### 5.2 Benchmark B — 3D Local B-Spline FFD Fastback (`192×64×72`, `Re_L=1,000`, `Bouzidi + NSCBC`)
 
-- **NSCBC Per-Evaluation Speedup:** Eliminating the 1,330-step Zou-He longitudinal standing wave reduces evaluation steps from `1,560` (`ZouHe + Sponge`) to `640` (`NSCBC`, zero sponge), delivering a **`1.84×` real-hardware speedup** (`0.79 s → 0.43 s/eval`, full 4-method × 96-eval sweep in `198.2 s`).
+- **NSCBC Per-Evaluation Speedup:** Eliminating the 1,330-step Zou-He longitudinal standing wave reduces evaluation steps from `1,560` (`ZouHe + Sponge`) to `640` (`NSCBC`, zero sponge), delivering a **`1.76×` real-hardware speedup** (`1.02 s → 0.58 s/eval`, full 4-method × 96-eval sweep in `166.6 s`).
 - Equal budget = `96` evaluations (`V/V_0 >= 90%`, `>= 2`-cell ground clearance, locked $A_{\text{ref},0}$ / $L_0$); independent cold-start 6-DoF verification = `2,400` warmup + `1,200` Ladd-paired averaging steps:
 
-| Method (Independent Cold-Start 6-DoF, `NSCBC`) | $C_d$ (Change) | $C_l$ | Pitch $C_{mz}$ | Volume $V / V_0$ |
+| Method (Independent Cold-Start 6-DoF, `v0.9.1` corner-exact `NSCBC`) | $C_d$ (Change) | $C_l$ | Pitch $C_{mz}$ | Volume $V / V_0$ |
 |---|---:|---:|---:|---:|
-| **Baseline (25° Fastback + 4 Stilts)** | `1.6573` (`+0.0%`) | `+0.8761` | `-0.2973` | `100.0%` |
-| **Global Bernstein 8D Diagonal CEM** | `1.5615` (`-5.8%`) | **`+0.7467`** | `-0.3417` | `90.0%` |
-| **Local B-Spline 16D Diagonal CEM** | `1.5791` (`-4.7%`) | `+0.8003` | **`-0.2956`** | `90.8%` |
-| **Local B-Spline 16D Full-Cov CMA-ES** | **`1.5430` (`-6.9%`)** | `+0.8046` | `-0.3490` | **`91.4%`** |
-| **Local B-Spline 16D Matérn-5/2 GP-BO** | `1.5958` (`-3.7%`) | `+0.7792` | `-0.3199` | `90.2%` |
+| **Baseline (25° Fastback + 4 Stilts)** | `1.6849` (`+0.0%`) | `+0.8342` | `-0.2736` | `100.0%` |
+| **Global Bernstein 8D Diagonal CEM** | `1.5424` (`-8.5%`) | `+0.7043` | `-0.2946` | `90.1%` |
+| **Local B-Spline 16D Diagonal CEM** | `1.5862` (`-5.9%`) | `+0.8169` | **`-0.2693`** | `90.2%` |
+| **Local B-Spline 16D Full-Cov CMA-ES** | **`1.5299` (`-9.2%`)** | `+0.8957` | `-0.3449` | `91.3%` |
+| **Local B-Spline 16D Plug-In EI / TuRBO GP-BO** | `1.6122` (`-4.3%`) | **`+0.6562`** | `-0.3148` | **`92.3%`** |

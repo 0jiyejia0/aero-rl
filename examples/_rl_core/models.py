@@ -39,24 +39,32 @@ def _make_distribution(
     dist_type: DistType,
     log_std_min: float = -4.0,
     log_std_max: float = 1.0,
+    reflection_op: ReflectionOp | None = None,
 ) -> TanhNormal | ScaledBeta:
-    """Build bounded action distribution, applying exact odd-mean / even-std equivariance."""
+    """Build bounded multi-dim action distribution with optional involutive equivariance."""
+    p0, p1 = torch.chunk(raw_pos, 2, dim=-1)
     if dist_type == "tanh_normal":
         if raw_neg is None:
-            mean = raw_pos[..., 0:1]
-            log_std = raw_pos[..., 1:2]
+            mean, log_std = p0, p1
         else:
-            # Exact odd mean + even log-std => pi(-a | P s) == pi(a | s) with zero DC bias.
-            mean = 0.5 * (raw_pos[..., 0:1] - raw_neg[..., 0:1])
-            log_std = 0.5 * (raw_pos[..., 1:2] + raw_neg[..., 1:2])
+            n0, n1 = torch.chunk(raw_neg, 2, dim=-1)
+            if reflection_op is not None:
+                # Exact T_a-equivariant mean + permuted even log-std: pi(T_a a | P s) == pi(a | s).
+                mean = 0.5 * (p0 + reflection_op.apply_action(n0))
+                log_std = 0.5 * (p1 + reflection_op.apply_action_perm(n1))
+            else:
+                mean = 0.5 * (p0 - n0)
+                log_std = 0.5 * (p1 + n1)
         std = torch.exp(torch.clamp(log_std, log_std_min, log_std_max))
         return TanhNormal(mean, std)
     if dist_type == "beta":
         if raw_neg is None:
-            return ScaledBeta(raw_pos[..., 0:1], raw_pos[..., 1:2])
-        a_sym = 0.5 * (raw_pos[..., 0:1] + raw_neg[..., 1:2])
-        b_sym = 0.5 * (raw_pos[..., 1:2] + raw_neg[..., 0:1])
-        return ScaledBeta(a_sym, b_sym)
+            return ScaledBeta(p0, p1)
+        n0, n1 = torch.chunk(raw_neg, 2, dim=-1)
+        if reflection_op is not None:
+            a_ref, b_ref = reflection_op.apply_beta_action(n0, n1)
+            return ScaledBeta(0.5 * (p0 + a_ref), 0.5 * (p1 + b_ref))
+        return ScaledBeta(0.5 * (p0 + n1), 0.5 * (p1 + n0))
     raise ValueError(f"Unknown dist_type {dist_type!r}; expected 'tanh_normal' or 'beta'.")
 
 
@@ -68,6 +76,7 @@ class AsymmetricActorCriticMLP(nn.Module):
         actor_obs_dim: int,
         critic_obs_dim: int | None = None,
         *,
+        act_dim: int = 1,
         hidden_size: int = 128,
         dist_type: DistType = "tanh_normal",
         reflection_op: ReflectionOp | None = None,
@@ -75,10 +84,18 @@ class AsymmetricActorCriticMLP(nn.Module):
         use_layernorm: bool = True,
     ) -> None:
         super().__init__()
+        if int(act_dim) < 1:
+            raise ValueError(f"act_dim must be >= 1, got {act_dim}.")
+        if reflection_op is not None and reflection_op.action_dim != int(act_dim):
+            raise ValueError(
+                f"reflection_op.action_dim ({reflection_op.action_dim}) must match "
+                f"act_dim ({act_dim})."
+            )
         self.actor_obs_dim = int(actor_obs_dim)
         self.critic_obs_dim = (
             self.actor_obs_dim if critic_obs_dim is None else int(critic_obs_dim)
         )
+        self.act_dim = int(act_dim)
         self.dist_type: DistType = dist_type
         self.reflection_op = reflection_op
 
@@ -93,10 +110,10 @@ class AsymmetricActorCriticMLP(nn.Module):
             *_block(self.actor_obs_dim, hidden_size),
             *_block(hidden_size, hidden_size),
         )
-        self.actor_head = _ortho_linear(hidden_size, 2, gain=0.01, bias=0.0)
+        self.actor_head = _ortho_linear(hidden_size, 2 * self.act_dim, gain=0.01, bias=0.0)
         with torch.no_grad():
             if dist_type == "tanh_normal":
-                self.actor_head.bias[1] = float(init_log_std)
+                self.actor_head.bias[self.act_dim :] = float(init_log_std)
 
         self.critic = nn.Sequential(
             *_block(self.critic_obs_dim, hidden_size),
@@ -108,11 +125,13 @@ class AsymmetricActorCriticMLP(nn.Module):
         if self.reflection_op is None:
             raw = self.actor_head(self.actor_trunk(actor_obs))
             return _make_distribution(raw, None, self.dist_type)
-        # Single fused 2B forward pass for exact odd-symmetric equivariance.
+        # Single fused 2B forward pass for exact involutive equivariance.
         obs_ref = self.reflection_op.apply(actor_obs)
         raw_both = self.actor_head(self.actor_trunk(torch.cat((actor_obs, obs_ref), dim=0)))
         raw_pos, raw_neg = torch.chunk(raw_both, 2, dim=0)
-        return _make_distribution(raw_pos, raw_neg, self.dist_type)
+        return _make_distribution(
+            raw_pos, raw_neg, self.dist_type, reflection_op=self.reflection_op
+        )
 
     def get_value(self, critic_obs: torch.Tensor) -> torch.Tensor:
         return self.critic(critic_obs).squeeze(-1)
@@ -139,9 +158,14 @@ class AsymmetricActorCriticMLP(nn.Module):
         return action, raw_action, log_prob, entropy, value
 
     @torch.no_grad()
-    def act_deterministic(self, obs_np: NDArray[np.float32], device: torch.device) -> float:
+    def act_deterministic(
+        self, obs_np: NDArray[np.float32], device: torch.device
+    ) -> float | NDArray[np.float32]:
         t = torch.as_tensor(obs_np, dtype=torch.float32, device=device).unsqueeze(0)
-        return float(self._actor_dist(t).mode().item())
+        mode = self._actor_dist(t).mode()
+        if self.act_dim == 1:
+            return float(mode.item())
+        return mode.squeeze(0).cpu().numpy().astype(np.float32)
 
 
 class AsymmetricActorCriticGRU(nn.Module):
@@ -157,6 +181,7 @@ class AsymmetricActorCriticGRU(nn.Module):
         actor_obs_dim: int,
         critic_obs_dim: int | None = None,
         *,
+        act_dim: int = 1,
         hidden_size: int = 64,
         aux_dim: int = 0,
         dist_type: DistType = "tanh_normal",
@@ -164,10 +189,18 @@ class AsymmetricActorCriticGRU(nn.Module):
         init_log_std: float = -0.3,
     ) -> None:
         super().__init__()
+        if int(act_dim) < 1:
+            raise ValueError(f"act_dim must be >= 1, got {act_dim}.")
+        if reflection_op is not None and reflection_op.action_dim != int(act_dim):
+            raise ValueError(
+                f"reflection_op.action_dim ({reflection_op.action_dim}) must match "
+                f"act_dim ({act_dim})."
+            )
         self.actor_obs_dim = int(actor_obs_dim)
         self.critic_obs_dim = (
             self.actor_obs_dim if critic_obs_dim is None else int(critic_obs_dim)
         )
+        self.act_dim = int(act_dim)
         self.hidden_size = int(hidden_size)
         self.aux_dim = int(aux_dim)
         self.dist_type: DistType = dist_type
@@ -180,10 +213,10 @@ class AsymmetricActorCriticGRU(nn.Module):
             nn.Tanh(),
         )
         self.actor_gru = _init_gru(nn.GRU(self.hidden_size, self.hidden_size, batch_first=False))
-        self.actor_head = _ortho_linear(self.hidden_size, 2, gain=0.01, bias=0.0)
+        self.actor_head = _ortho_linear(self.hidden_size, 2 * self.act_dim, gain=0.01, bias=0.0)
         with torch.no_grad():
             if dist_type == "tanh_normal":
-                self.actor_head.bias[1] = float(init_log_std)
+                self.actor_head.bias[self.act_dim :] = float(init_log_std)
 
         self.aux_head: nn.Module | None = None
         if self.aux_dim > 0:
@@ -239,7 +272,9 @@ class AsymmetricActorCriticGRU(nn.Module):
 
         raw_pos = self.actor_head(o_pos.squeeze(0))
         raw_neg = None if o_neg is None else self.actor_head(o_neg.squeeze(0))
-        dist = _make_distribution(raw_pos, raw_neg, self.dist_type)
+        dist = _make_distribution(
+            raw_pos, raw_neg, self.dist_type, reflection_op=self.reflection_op
+        )
         if raw_action is None:
             action, raw_action = dist.sample_with_pre_tanh()
         else:
@@ -310,7 +345,9 @@ class AsymmetricActorCriticGRU(nn.Module):
 
         raw_pos = self.actor_head(o_pos)
         raw_neg = None if o_neg is None else self.actor_head(o_neg)
-        dist = _make_distribution(raw_pos, raw_neg, self.dist_type)
+        dist = _make_distribution(
+            raw_pos, raw_neg, self.dist_type, reflection_op=self.reflection_op
+        )
         log_prob = dist.log_prob_from_pre_tanh(raw_act_seq)
         entropy = dist.entropy_estimate()
         value = self.critic_head(torch.cat(c_outs, dim=0)).squeeze(-1)
@@ -325,14 +362,24 @@ class AsymmetricActorCriticGRU(nn.Module):
         device: torch.device,
         *,
         return_aux: bool = False,
-    ) -> tuple[float, torch.Tensor] | tuple[float, torch.Tensor, NDArray[np.float32] | None]:
+    ) -> (
+        tuple[float | NDArray[np.float32], torch.Tensor]
+        | tuple[float | NDArray[np.float32], torch.Tensor, NDArray[np.float32] | None]
+    ):
         """Deployment-only single-env control step (uses ONLY actor obs, zero privileged data)."""
         t = torch.as_tensor(obs_np, dtype=torch.float32, device=device).view(1, 1, -1)
         a_slots = self.n_hidden_slots - 1
         o_pos, o_neg, ha_next = self._run_actor_chunk(t, hidden[:a_slots])
         raw_pos = self.actor_head(o_pos.squeeze(0))
         raw_neg = None if o_neg is None else self.actor_head(o_neg.squeeze(0))
-        action = float(_make_distribution(raw_pos, raw_neg, self.dist_type).mode().item())
+        mode = _make_distribution(
+            raw_pos, raw_neg, self.dist_type, reflection_op=self.reflection_op
+        ).mode()
+        action: float | NDArray[np.float32] = (
+            float(mode.item())
+            if self.act_dim == 1
+            else mode.squeeze(0).cpu().numpy().astype(np.float32)
+        )
         h_next = torch.cat((ha_next, hidden[a_slots:]), dim=0)
         if not return_aux:
             return action, h_next

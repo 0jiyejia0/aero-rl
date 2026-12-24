@@ -24,7 +24,7 @@ void launch_batched_apply_mask_single_env(
     const BatchedCudaBuffers& buf, std::size_t env_id, BoundaryCondition boundary, Scalar rho0);
 
 void launch_batched_restore_snapshot_masked(
-    const BatchedCudaBuffers& buf, bool snap_has_wall);
+    const BatchedCudaBuffers& buf, std::size_t snapshot_id, bool snap_has_wall);
 
 void launch_batched_clear_wall_velocities(
     const BatchedCudaBuffers& buf, bool use_active_mask);
@@ -124,6 +124,7 @@ void launch_batched_curved_force_delta(
 
 void launch_batched_restore_curved_snapshot_masked(
     const BatchedCudaBuffers& buf,
+    std::size_t snapshot_id,
     bool snap_curved_f_star_valid);
 
 void launch_batched_clear_curved_valid_masked(const BatchedCudaBuffers& buf);
@@ -163,6 +164,8 @@ void launch_batched_grad_collide(
     const BatchedCudaBuffers& buf,
     Scalar* f_curr,
     BoundaryCondition boundary,
+    bool has_wall_velocity,
+    Scalar u_inlet,
     const GradCollideParams& params,
     bool use_active_mask,
     std::size_t b_offset,

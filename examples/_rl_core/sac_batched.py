@@ -27,12 +27,21 @@ class SquashedGaussianActor(nn.Module):
         self,
         obs_dim: int,
         *,
+        act_dim: int = 1,
         hidden_size: int = 256,
         reflection_op: ReflectionOp | None = None,
         use_layernorm: bool = True,
     ) -> None:
         super().__init__()
+        if int(act_dim) < 1:
+            raise ValueError(f"act_dim must be >= 1, got {act_dim}.")
+        if reflection_op is not None and reflection_op.action_dim != int(act_dim):
+            raise ValueError(
+                f"reflection_op.action_dim ({reflection_op.action_dim}) must match "
+                f"act_dim ({act_dim})."
+            )
         self.obs_dim = int(obs_dim)
+        self.act_dim = int(act_dim)
         self.reflection_op = reflection_op
         layers: list[nn.Module] = [_ortho_linear(self.obs_dim, hidden_size)]
         if use_layernorm:
@@ -43,7 +52,7 @@ class SquashedGaussianActor(nn.Module):
             layers.append(nn.LayerNorm(hidden_size))
         layers.append(nn.SiLU())
         self.trunk = nn.Sequential(*layers)
-        self.head = _ortho_linear(hidden_size, 2, gain=0.01)
+        self.head = _ortho_linear(hidden_size, 2 * self.act_dim, gain=0.01)
 
     def dist(self, obs: torch.Tensor) -> TanhNormal:
         if self.reflection_op is None:
@@ -52,7 +61,9 @@ class SquashedGaussianActor(nn.Module):
         obs_ref = self.reflection_op.apply(obs)
         raw_both = self.head(self.trunk(torch.cat((obs, obs_ref), dim=0)))
         raw_pos, raw_neg = torch.chunk(raw_both, 2, dim=0)
-        return _make_distribution(raw_pos, raw_neg, "tanh_normal", -5.0, 2.0)  # type: ignore[return-value]
+        return _make_distribution(
+            raw_pos, raw_neg, "tanh_normal", -5.0, 2.0, reflection_op=self.reflection_op
+        )  # type: ignore[return-value]
 
     def sample(self, obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         d = self.dist(obs)
@@ -60,9 +71,14 @@ class SquashedGaussianActor(nn.Module):
         return action, d.log_prob_from_pre_tanh(u)
 
     @torch.no_grad()
-    def act_deterministic(self, obs_np: NDArray[np.float32], device: torch.device) -> float:
+    def act_deterministic(
+        self, obs_np: NDArray[np.float32], device: torch.device
+    ) -> float | NDArray[np.float32]:
         t = torch.as_tensor(obs_np, dtype=torch.float32, device=device).unsqueeze(0)
-        return float(self.dist(t).mode().item())
+        mode = self.dist(t).mode()
+        if self.act_dim == 1:
+            return float(mode.item())
+        return mode.squeeze(0).cpu().numpy().astype(np.float32)
 
 
 class TwinQCritic(nn.Module):
@@ -116,7 +132,7 @@ class SACConfig:
     alpha_lr: float = 3e-4
     gamma: float = 0.99
     tau: float = 0.005
-    target_entropy: float = -1.0
+    target_entropy: float | None = None
     init_alpha: float = 0.2
     max_grad_norm: float = 10.0
     asymmetric: bool = False
@@ -134,18 +150,23 @@ class BatchedSACAgent:
         critic_obs_dim: int,
         cfg: SACConfig,
         *,
+        act_dim: int = 1,
         reflection_op: ReflectionOp | None = None,
         device: torch.device | str = "cpu",
     ) -> None:
         self.device = torch.device(device)
         self.cfg = cfg
+        self.act_dim = int(act_dim)
+        self.target_entropy = (
+            -float(self.act_dim) if cfg.target_entropy is None else float(cfg.target_entropy)
+        )
         refl = reflection_op if cfg.equivariant else None
 
         self.actor = SquashedGaussianActor(
-            obs_dim=obs_dim, hidden_size=cfg.hidden_size, reflection_op=refl
+            obs_dim=obs_dim, act_dim=self.act_dim, hidden_size=cfg.hidden_size, reflection_op=refl
         ).to(self.device)
         self.critic = TwinQCritic(
-            critic_obs_dim=critic_obs_dim, act_dim=1, hidden_size=cfg.hidden_size
+            critic_obs_dim=critic_obs_dim, act_dim=self.act_dim, hidden_size=cfg.hidden_size
         ).to(self.device)
         self.critic_target = copy.deepcopy(self.critic).to(self.device)
         for p in self.critic_target.parameters():
@@ -194,7 +215,7 @@ class BatchedSACAgent:
         nn.utils.clip_grad_norm_(self.actor.parameters(), self.cfg.max_grad_norm)
         self.actor_opt.step()
 
-        alpha_loss = -(self.log_alpha * (logp.detach() + self.cfg.target_entropy)).mean()
+        alpha_loss = -(self.log_alpha * (logp.detach() + self.target_entropy)).mean()
         self.alpha_opt.zero_grad(set_to_none=True)
         alpha_loss.backward()
         self.alpha_opt.step()
@@ -213,7 +234,9 @@ class BatchedSACAgent:
             "alpha": float(self.alpha.item()),
         }
 
-    def act_deterministic(self, obs_np: Any, device: torch.device | None = None) -> float:
+    def act_deterministic(
+        self, obs_np: Any, device: torch.device | None = None
+    ) -> float | NDArray[np.float32]:
         dev = self.device if device is None else device
         return self.actor.act_deterministic(obs_np, dev)
 
@@ -237,6 +260,8 @@ def train_sac_batched(
     device = obs.device
     num_envs = int(vec_env.num_envs)
     obs_dim = int(obs.shape[1])
+    act_space = getattr(vec_env, "single_action_space", None)
+    act_dim = int(np.prod(act_space.shape)) if (act_space is not None and act_space.shape) else 1
 
     if cfg.asymmetric and "privileged_obs_gpu" not in info:
         raise ValueError("asymmetric=True requires vec_env with return_privileged_state=True.")
@@ -245,11 +270,11 @@ def train_sac_batched(
 
     agent = BatchedSACAgent(
         obs_dim=obs_dim, critic_obs_dim=critic_obs_dim, cfg=cfg,
-        reflection_op=reflection_op, device=device,
+        act_dim=act_dim, reflection_op=reflection_op, device=device,
     )
     buf = VRAMReplayBuffer(
         capacity=cfg.buffer_size, obs_dim=obs_dim,
-        priv_dim=critic_obs_dim if cfg.asymmetric else 0, act_dim=1, device=device,
+        priv_dim=critic_obs_dim if cfg.asymmetric else 0, act_dim=act_dim, device=device,
     )
 
     num_iters = max(1, (cfg.total_timesteps + num_envs - 1) // num_envs)
@@ -270,7 +295,7 @@ def train_sac_batched(
         step_now = it * num_envs
         if step_now <= cfg.learning_starts:
             action = torch.empty(
-                (num_envs, 1), dtype=torch.float32, device=device
+                (num_envs, act_dim), dtype=torch.float32, device=device
             ).uniform_(-1.0, 1.0)
         else:
             with torch.no_grad():

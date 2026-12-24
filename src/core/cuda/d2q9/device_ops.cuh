@@ -50,7 +50,8 @@ __device__ inline void write_equilibrium(
 
 // Race-free Pass 1 refill for a newly exposed fluid cell (old_mask != 0 && new_mask == 0):
 // averages persistent fluid 8-neighbors (old_mask == 0 && new_mask == 0) which are read-only
-// during Pass 1, clamps |u_avg| < 0.35, and initializes equilibrium (falling back to rest rho0).
+// during Pass 1, extrapolates f_i = f_i^eq(rho_avg, u_avg) + avg(f_i^neq) in registers
+// (0 local spill), and falls back to pure f^eq if any population is non-finite or < -0.5.
 __device__ inline void refill_exposed_fluid_cell_2d(
     Scalar* __restrict__ f_curr,
     Scalar* __restrict__ rho_arr,
@@ -67,13 +68,22 @@ __device__ inline void refill_exposed_fluid_cell_2d(
     constexpr Scalar kMinRho = 0.1f;
     constexpr Scalar kMaxSpeedSq = 0.35f * 0.35f;
     constexpr Scalar kSpeedCap = 0.3499f;
+    constexpr Scalar kMinPop = -0.5f;
 
     const int x = static_cast<int>(idx % static_cast<std::size_t>(nx));
     const int y = static_cast<int>(idx / static_cast<std::size_t>(nx));
     Scalar sum_rho = 0.0f;
     Scalar sum_ux = 0.0f;
     Scalar sum_uy = 0.0f;
+    Scalar fn0 = 0.0f, fn1 = 0.0f, fn2 = 0.0f, fn3 = 0.0f, fn4 = 0.0f;
+    Scalar fn5 = 0.0f, fn6 = 0.0f, fn7 = 0.0f, fn8 = 0.0f;
     int count = 0;
+
+    auto eq2 = [](int q, Scalar r, Scalar vx, Scalar vy, Scalar base) -> Scalar {
+        const Scalar cu = static_cast<Scalar>(kCx[q]) * vx + static_cast<Scalar>(kCy[q]) * vy;
+        return kW[q] * r * (base + 3.0f * cu + 4.5f * cu * cu);
+    };
+
     #pragma unroll
     for (int i = 1; i < kQ; ++i) {
         int nbx = x + kCx[i];
@@ -95,12 +105,36 @@ __device__ inline void refill_exposed_fluid_cell_2d(
         const Scalar r = rho_arr[nb];
         const Scalar vx = ux_arr[nb];
         const Scalar vy = uy_arr[nb];
-        if (isfinite(r) && isfinite(vx) && isfinite(vy) && r > kMinRho) {
-            sum_rho += r;
-            sum_ux += vx;
-            sum_uy += vy;
-            ++count;
+        if (!isfinite(r) || !isfinite(vx) || !isfinite(vy) || r <= kMinRho) {
+            continue;
         }
+        const Scalar p0 = f_curr[nb];
+        const Scalar p1 = f_curr[1 * n + nb];
+        const Scalar p2 = f_curr[2 * n + nb];
+        const Scalar p3 = f_curr[3 * n + nb];
+        const Scalar p4 = f_curr[4 * n + nb];
+        const Scalar p5 = f_curr[5 * n + nb];
+        const Scalar p6 = f_curr[6 * n + nb];
+        const Scalar p7 = f_curr[7 * n + nb];
+        const Scalar p8 = f_curr[8 * n + nb];
+        if (!isfinite(p0) || !isfinite(p1) || !isfinite(p2) || !isfinite(p3) ||
+            !isfinite(p4) || !isfinite(p5) || !isfinite(p6) || !isfinite(p7) || !isfinite(p8)) {
+            continue;
+        }
+        const Scalar base_nb = 1.0f - 1.5f * (vx * vx + vy * vy);
+        fn0 += p0 - eq2(0, r, vx, vy, base_nb);
+        fn1 += p1 - eq2(1, r, vx, vy, base_nb);
+        fn2 += p2 - eq2(2, r, vx, vy, base_nb);
+        fn3 += p3 - eq2(3, r, vx, vy, base_nb);
+        fn4 += p4 - eq2(4, r, vx, vy, base_nb);
+        fn5 += p5 - eq2(5, r, vx, vy, base_nb);
+        fn6 += p6 - eq2(6, r, vx, vy, base_nb);
+        fn7 += p7 - eq2(7, r, vx, vy, base_nb);
+        fn8 += p8 - eq2(8, r, vx, vy, base_nb);
+        sum_rho += r;
+        sum_ux += vx;
+        sum_uy += vy;
+        ++count;
     }
     if (count > 0) {
         const Scalar inv_cnt = 1.0f / static_cast<Scalar>(count);
@@ -113,7 +147,34 @@ __device__ inline void refill_exposed_fluid_cell_2d(
             ux_avg *= scale;
             uy_avg *= scale;
         }
-        write_equilibrium(f_curr, rho_arr, ux_arr, uy_arr, n, idx, rho_avg, ux_avg, uy_avg);
+        const Scalar base_avg = 1.0f - 1.5f * (ux_avg * ux_avg + uy_avg * uy_avg);
+        fn0 = eq2(0, rho_avg, ux_avg, uy_avg, base_avg) + fn0 * inv_cnt;
+        fn1 = eq2(1, rho_avg, ux_avg, uy_avg, base_avg) + fn1 * inv_cnt;
+        fn2 = eq2(2, rho_avg, ux_avg, uy_avg, base_avg) + fn2 * inv_cnt;
+        fn3 = eq2(3, rho_avg, ux_avg, uy_avg, base_avg) + fn3 * inv_cnt;
+        fn4 = eq2(4, rho_avg, ux_avg, uy_avg, base_avg) + fn4 * inv_cnt;
+        fn5 = eq2(5, rho_avg, ux_avg, uy_avg, base_avg) + fn5 * inv_cnt;
+        fn6 = eq2(6, rho_avg, ux_avg, uy_avg, base_avg) + fn6 * inv_cnt;
+        fn7 = eq2(7, rho_avg, ux_avg, uy_avg, base_avg) + fn7 * inv_cnt;
+        fn8 = eq2(8, rho_avg, ux_avg, uy_avg, base_avg) + fn8 * inv_cnt;
+        auto ok = [](Scalar v) -> bool { return isfinite(v) && v >= kMinPop; };
+        if (ok(fn0) && ok(fn1) && ok(fn2) && ok(fn3) && ok(fn4) &&
+            ok(fn5) && ok(fn6) && ok(fn7) && ok(fn8)) {
+            f_curr[idx] = fn0;
+            f_curr[1 * n + idx] = fn1;
+            f_curr[2 * n + idx] = fn2;
+            f_curr[3 * n + idx] = fn3;
+            f_curr[4 * n + idx] = fn4;
+            f_curr[5 * n + idx] = fn5;
+            f_curr[6 * n + idx] = fn6;
+            f_curr[7 * n + idx] = fn7;
+            f_curr[8 * n + idx] = fn8;
+            rho_arr[idx] = rho_avg;
+            ux_arr[idx] = ux_avg;
+            uy_arr[idx] = uy_avg;
+        } else {
+            write_equilibrium(f_curr, rho_arr, ux_arr, uy_arr, n, idx, rho_avg, ux_avg, uy_avg);
+        }
     } else {
         write_equilibrium(f_curr, rho_arr, ux_arr, uy_arr, n, idx, rho0, 0.0f, 0.0f);
     }
