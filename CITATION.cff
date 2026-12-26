@@ -1,0 +1,25 @@
+cff-version: 1.2.0
+title: "aero-rl"
+message: "If you use aero-rl in your research or software, please cite it using the metadata below."
+type: software
+authors:
+  - family-names: "Chen"
+    given-names: "Jialin"
+repository-code: "https://github.com/0jiyejia0/aero-rl"
+url: "https://github.com/0jiyejia0/aero-rl"
+abstract: >-
+  A lightweight C++23 and optional CUDA Lattice Boltzmann Method (LBM) CFD engine
+  and Gymnasium environment suite for aerodynamic shape optimization and closed-loop
+  active flow control reinforcement learning.
+keywords:
+  - lattice-boltzmann-method
+  - computational-fluid-dynamics
+  - reinforcement-learning
+  - active-flow-control
+  - aerodynamic-shape-optimization
+  - gymnasium
+  - cuda
+  - cpp23
+license: MIT
+version: "0.9.1"
+date-released: "2026-12-25"
