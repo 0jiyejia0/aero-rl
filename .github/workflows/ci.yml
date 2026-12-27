@@ -1,0 +1,177 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  cpp-ctest:
+    name: C++23 CTest — ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            openmp: "ON"
+            label: Linux (OpenMP ON)
+          - os: ubuntu-latest
+            openmp: "OFF"
+            label: Linux (OpenMP OFF)
+          - os: macos-latest
+            openmp: "OFF"
+            label: macOS (OpenMP OFF)
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure CMake (Pure C++23 CPU)
+        run: |
+          cmake -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DENABLE_CUDA=OFF \
+            -DENABLE_OPENMP=${{ matrix.openmp }} \
+            -DBUILD_TESTING=ON
+
+      - name: Build aero_rl_core and C++ tests
+        run: cmake --build build --parallel
+
+      - name: Run CTest suite
+        run: ctest --test-dir build --output-on-failure
+
+  python-lint-and-test:
+    name: Python ${{ matrix.python-version }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: "3.11"
+          - os: ubuntu-latest
+            python-version: "3.12"
+          - os: macos-latest
+            python-version: "3.12"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install editable CPU package with dev extras
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Lint with ruff
+        run: ruff check python/ tests/ examples/
+
+      - name: Verify lazy top-level imports
+        run: |
+          python - <<'PY'
+          import sys
+          import aero_rl
+
+          banned = {"torch", "stable_baselines3", "matplotlib", "PIL", "pyvista", "scipy"}
+          loaded = banned & set(sys.modules)
+          assert not loaded, f"Unexpected heavy imports on import aero_rl: {loaded}"
+          print("aero_rl", aero_rl.__version__, "backends:", aero_rl.available_backends())
+          PY
+
+      - name: Run Pytest suite (CPU)
+        env:
+          MPLBACKEND: Agg
+        run: pytest tests/python/
+
+  wheel-packaging-smoke:
+    name: Wheel Packaging Smoke (Linux, Python 3.12)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Build pure-CPU wheel
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --wheel
+
+      - name: Install wheel into isolated venv and smoke-test
+        run: |
+          python -m venv /tmp/wheel-smoke
+          /tmp/wheel-smoke/bin/pip install --upgrade pip
+          /tmp/wheel-smoke/bin/pip install dist/*.whl
+          cd /tmp
+          /tmp/wheel-smoke/bin/python - <<'PY'
+          import sys
+          import aero_rl
+          from aero_rl import (
+              AirfoilOptEnv,
+              SolverConfig,
+              available_backends,
+              create_batched_solver,
+              create_solver,
+          )
+
+          banned = {"torch", "stable_baselines3", "matplotlib", "PIL", "pyvista", "scipy"}
+          loaded = banned & set(sys.modules)
+          assert not loaded, f"Unexpected heavy imports: {loaded}"
+          assert "cpu" in available_backends()
+
+          s2 = create_solver("cpu", SolverConfig(nx=24, ny=12, nu=0.03, u_inlet=0.05))
+          s2.step(10)
+          assert not s2.is_diverged()
+
+          s3 = create_solver("cpu", SolverConfig(nx=16, ny=10, nz=10, nu=0.03, u_inlet=0.05))
+          s3.step(5)
+          assert not s3.is_diverged()
+
+          sb = create_batched_solver("cpu", SolverConfig(nx=24, ny=12, nu=0.03, u_inlet=0.05), 2)
+          sb.step(5)
+          assert not sb.any_diverged()
+
+          env = AirfoilOptEnv(
+              nx=64,
+              ny=32,
+              chord=12.0,
+              u_inlet=0.05,
+              reynolds=60.0,
+              warmup_steps=10,
+              n_substeps=5,
+              force_avg_window=4,
+              max_steps=2,
+              backend="cpu",
+          )
+          obs, info = env.reset(seed=0)
+          obs, reward, terminated, truncated, info = env.step(env.action_space.sample())
+          assert not terminated
+          env.close()
+          print("Wheel smoke OK:", aero_rl.__version__)
+          PY
