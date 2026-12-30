@@ -16,7 +16,7 @@ If you built `aero-rl` with CUDA (`ENABLE_CUDA=ON`), notebooks automatically sel
 
 | Notebook | Topics Covered | Runtime (CPU / CUDA) |
 |---|---|---|
-| [`01_quickstart_cfd_rl.ipynb`](01_quickstart_cfd_rl.ipynb) | Raw 2D `ISolver` (Bouzidi + `NSCBC` + VTK export), 2D CST airfoil shape optimization (`AirfoilOptEnv`), and wall-pressure POMDP active flow control (`CylinderAFCEnv`) | ~30–60 s / <5 s |
+| [`01_quickstart_cfd_rl.ipynb`](01_quickstart_cfd_rl.ipynb) | Raw 2D `ISolver` (Bouzidi + `NSCBC` + VTK export), 2D CST airfoil shape optimization (`AirfoilOptEnv`), and wall-pressure POMDP active flow control (`CylinderAFCEnv`) | ~3–15 s / <2 s |
 
 ## Launching Jupyter
 
