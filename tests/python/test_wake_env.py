@@ -144,16 +144,20 @@ def test_uncontrolled_karman_vortex_shedding_onset() -> None:
         nx, ny, d = 320, 128, 20.0
         warmup, sample = 10000, 2000
         reynolds = 100.0
+        sponge_width, sponge_strength = 0, 0.0
     else:
         backend = "cpu"
         nx, ny, d = 160, 64, 12.0
         warmup, sample = 4500, 1200
         reynolds = 120.0
+        # Damp acoustic reflections from the compact Zou-He east outlet on the 160x64 CPU grid.
+        sponge_width, sponge_strength = 20, 0.5
 
     cfg = SolverConfig(
         nx=nx, ny=ny, nu=(u_inlet * d) / reynolds, u_inlet=u_inlet, rho0=1.0,
         collision=CollisionModel.TRT, trt_magic=0.25,
         boundary=BoundaryCondition.ChannelFreeSlip,
+        sponge_width=sponge_width, sponge_strength=sponge_strength,
     )
     solver = create_solver(backend, cfg)
     mask = cylinder_mask(nx, ny, cx=0.20 * nx, cy=0.5 * (ny - 1) + 0.5, radius=0.5 * d)

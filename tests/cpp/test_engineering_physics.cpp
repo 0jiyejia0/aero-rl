@@ -612,6 +612,8 @@ int verify_rr_high_re_stability(std::string_view backend) {
         cfg.nu = 0.00045f; // Re = 0.06 * 12 / 0.00045 = 1600
         cfg.boundary = BoundaryCondition::ChannelFreeSlip;
         cfg.smagorinsky_cs = 0.08f;
+        cfg.sponge_width = 12;
+        cfg.sponge_strength = 0.5f;
         const auto mask = aero_rl::test::make_cylinder_mask(cfg.nx, cfg.ny, 32.0, 31.5, 6.0);
 
         cfg.collision = CollisionModel::BGK;
