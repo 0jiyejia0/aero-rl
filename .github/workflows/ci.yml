@@ -29,9 +29,6 @@ jobs:
           - os: ubuntu-latest
             openmp: "OFF"
             label: Linux (OpenMP OFF)
-          - os: macos-latest
-            openmp: "OFF"
-            label: macOS (OpenMP OFF)
 
     steps:
       - name: Checkout repository
@@ -65,9 +62,6 @@ jobs:
           - os: ubuntu-latest
             python-version: "3.12"
             openmp: "ON"
-          - os: macos-latest
-            python-version: "3.12"
-            openmp: "OFF"
 
     steps:
       - name: Checkout repository
@@ -134,9 +128,9 @@ jobs:
           cd /tmp
           /tmp/wheel-smoke/bin/python - <<'PY'
           import sys
+          import gymnasium as gym
           import aero_rl
           from aero_rl import (
-              AirfoilOptEnv,
               SolverConfig,
               available_backends,
               create_batched_solver,
@@ -160,7 +154,8 @@ jobs:
           sb.step(5)
           assert not sb.any_diverged()
 
-          env = AirfoilOptEnv(
+          env = gym.make(
+              "AeroRL/AirfoilOpt-v0",
               nx=64,
               ny=32,
               chord=12.0,

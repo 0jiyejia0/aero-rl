@@ -1,0 +1,79 @@
+name: macOS CI
+
+on:
+  push:
+    tags:
+      - "v*"
+  schedule:
+    # Weekly Sunday 03:00 UTC check on Apple Silicon arm64 runners.
+    - cron: "0 3 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cpp-ctest-macos:
+    name: C++23 CTest — macOS (OpenMP OFF)
+    runs-on: macos-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure CMake (Pure C++23 CPU)
+        run: |
+          cmake -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DENABLE_CUDA=OFF \
+            -DENABLE_OPENMP=OFF \
+            -DBUILD_TESTING=ON
+
+      - name: Build aero_rl_core and C++ tests
+        run: cmake --build build --parallel
+
+      - name: Run CTest suite
+        run: ctest --test-dir build --output-on-failure
+
+  python-test-macos:
+    name: Python 3.12 (macos-latest)
+    runs-on: macos-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install CPU package with dev extras
+        run: |
+          python -m pip install --upgrade pip
+          pip install ".[dev]" -Ccmake.define.ENABLE_OPENMP=OFF
+
+      - name: Verify lazy top-level imports
+        run: |
+          python - <<'PY'
+          import sys
+          import aero_rl
+
+          banned = {"torch", "stable_baselines3", "matplotlib", "PIL", "pyvista", "scipy"}
+          loaded = banned & set(sys.modules)
+          assert not loaded, f"Unexpected heavy imports on import aero_rl: {loaded}"
+          print("aero_rl", aero_rl.__version__, "backends:", aero_rl.available_backends())
+          PY
+
+      - name: Run Pytest suite (CPU)
+        env:
+          MPLBACKEND: Agg
+        run: pytest tests/python/

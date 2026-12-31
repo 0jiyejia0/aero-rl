@@ -6,7 +6,7 @@ from typing import Any
 
 import numpy as np
 from gymnasium import spaces
-from gymnasium.vector import VectorEnv
+from gymnasium.vector import AutoresetMode, VectorEnv
 from gymnasium.vector.utils import batch_space
 from numpy.typing import NDArray
 
@@ -68,7 +68,7 @@ class VectorizedAirfoilStallAFCEnv(VectorEnv):
     ``reset_gpu()`` / ``step_gpu()``.
     """
 
-    metadata = {"render_modes": [], "autoreset_mode": "SAME_STEP"}
+    metadata = {"render_modes": [], "autoreset_mode": AutoresetMode.SAME_STEP}
 
     def __init__(
         self,

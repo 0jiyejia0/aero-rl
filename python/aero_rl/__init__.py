@@ -70,6 +70,7 @@ from aero_rl.probes import (
     cylinder_wake_probes,
 )
 from aero_rl.probes_3d import ProbeArray3D, sphere_wake_probes
+from aero_rl.registry import REGISTERED_ENV_IDS, list_registered_envs, register_envs
 from aero_rl.render import compute_vorticity, render_afc_frame, render_flow_frame, save_gif
 from aero_rl.render_3d import (
     compute_slice_speed_xz,
@@ -86,6 +87,8 @@ from aero_rl.wake_env import WakeControlEnv
 from aero_rl.wing3d_env import Wing3DOptEnv
 
 __version__ = "0.9.1"
+
+register_envs()
 
 __all__ = [
     "AirfoilOptEnv",
@@ -109,6 +112,7 @@ __all__ = [
     "ProbeArray",
     "ProbeArray3D",
     "ProbeHistoryBuffer",
+    "REGISTERED_ENV_IDS",
     "STLShapeOptEnv",
     "SolverConfig",
     "Sphere3DAFCEnv",
@@ -145,12 +149,14 @@ __all__ = [
     "export_vti",
     "export_vtp",
     "fit_naca4_to_cst",
+    "list_registered_envs",
     "load_stl",
     "make_fastback_body_meshes",
     "mesh_curved_links",
     "naca4_curved_links",
     "naca4_mask",
     "place_mesh_in_tunnel",
+    "register_envs",
     "render_3d_comparison_frame",
     "render_3d_triview_frame",
     "render_afc_frame",

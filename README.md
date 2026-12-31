@@ -1,5 +1,7 @@
 # aero-rl
 
+[![CI](https://github.com/0jiyejia0/aero-rl/actions/workflows/ci.yml/badge.svg)](https://github.com/0jiyejia0/aero-rl/actions/workflows/ci.yml)
+
 **A lightweight C++23 / CUDA Lattice Boltzmann CFD engine and Gymnasium environment suite for Aerodynamic Shape Optimization & Active Flow Control RL.**
 
 `v0.9.1` · MIT License · Pure C++23 Core (Optional CUDA) · **17.3k MLUPS** · **NSCBC / Vreman / HRR** · **9/9 Bouzidi Envs** · 3D Local B-Spline FFD & 2D CST · Pure-NumPy CMA-ES / TuRBO GP-BO · GPU-Native DLPack
@@ -61,12 +63,13 @@ rm -rf _skbuild && pip install --no-build-isolation -e ".[dev]" \
 ```
 
 ```python
-from aero_rl import STLShapeOptEnv
+import gymnasium as gym
+import aero_rl  # Registers all AeroRL/* Gymnasium IDs
 
-env = STLShapeOptEnv(backend="cpu", use_curved_boundary=True, objective="aero_balance")  # or "cuda"
+env = gym.make("AeroRL/STLShapeOpt-v0", backend="cpu", use_curved_boundary=True)  # or "cuda"
 obs, info = env.reset(seed=42)
 obs, reward, terminated, truncated, info = env.step(env.action_space.sample())
-vti_path, vtp_path = env.export_vtk("outputs/run")  # Open directly in ParaView
+vti_path, vtp_path = env.unwrapped.export_vtk("outputs/run")  # Open directly in ParaView
 ```
 
 ```bash

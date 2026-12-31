@@ -21,6 +21,7 @@ dev = [
     "ruff>=0.6",
     "matplotlib>=3.8",
     "pillow>=10.0",
+    "ninja>=1.11",
     "pybind11>=2.12",
     "scikit-build-core>=0.10",
 ]
@@ -31,6 +32,9 @@ rl = [
 viz3d = [
     "pyvista>=0.44",
 ]
+
+[project.entry-points."gymnasium.envs"]
+aero_rl = "aero_rl.registry:register_envs"
 
 [tool.scikit-build]
 wheel.packages = ["python/aero_rl"]

@@ -8,7 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- Open-source community and release metadata (`CITATION.cff`, `CHANGELOG.md`, `CONTRIBUTING.md`, and `.github/` issue and pull request templates) in preparation for `v1.0.0`.
+- **Gymnasium Registry (`gym.make("AeroRL/...")`):** Added `aero_rl.registry` (`register_envs`, `list_registered_envs`, `REGISTERED_ENV_IDS`) and `[project.entry-points."gymnasium.envs"]` covering all 9 environments (including native `vector_entry_point` support for `VectorizedCylinderAFCEnv` and `VectorizedAirfoilStallAFCEnv`).
+- **GitHub Actions CI & Interactive Tutorial:** Added Linux CPU CI (`ci.yml`), tag/scheduled macOS ARM64 CI (`macos-ci.yml`), community release metadata (`CITATION.cff`, `CHANGELOG.md`, `CONTRIBUTING.md`, `.github/` templates), and `notebooks/01_quickstart_cfd_rl.ipynb`.
 
 ## [0.9.1] - 2026-12-25
 
