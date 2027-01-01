@@ -1,4 +1,4 @@
-"""3D Sphere Four-Nozzle AFC Deep RL Trainer using generalized multi-dim examples/_rl_core/.
+"""3D Sphere Four-Nozzle AFC Deep RL Trainer using generalized multi-dim ``aero_rl.rl``.
 
 Demonstrates that the unified GPU-native RL core (`train_sac_batched` / `train_ppo_v2` with
 exact multi-dim y-mirror ReflectionOp `(a_y, a_z) -> (-a_y, +a_z)`, auto `target_entropy = -2`,
@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import sys
 import time
 from pathlib import Path
 from typing import Any, Literal
@@ -20,15 +19,14 @@ import torch
 from numpy.typing import NDArray
 
 from aero_rl import Sphere3DAFCEnv, available_backends
-
-EXAMPLES_DIR = Path(__file__).resolve().parent
-if str(EXAMPLES_DIR) not in sys.path:
-    sys.path.insert(0, str(EXAMPLES_DIR))
-
-from _rl_core.distributions import build_sphere3d_y_reflection_op  # noqa: E402
-from _rl_core.models import AsymmetricActorCriticGRU  # noqa: E402
-from _rl_core.ppo_v2 import PPOv2Config, train_ppo_v2  # noqa: E402
-from _rl_core.sac_batched import SACConfig, train_sac_batched  # noqa: E402
+from aero_rl.rl import (
+    AsymmetricActorCriticGRU,
+    PPOv2Config,
+    SACConfig,
+    build_sphere3d_y_reflection_op,
+    train_ppo_v2,
+    train_sac_batched,
+)
 
 AlgoKind = Literal["sac", "ppo"]
 
@@ -165,7 +163,7 @@ def run_train_sphere3d_afc(
     out_dir: str | Path = "outputs/sphere3d_rl",
     verbose: int = 1,
 ) -> dict[str, Any]:
-    """Train a 2D-action deep RL controller on 3D Sphere3DAFCEnv via examples/_rl_core/."""
+    """Train a 2D-action deep RL controller on 3D Sphere3DAFCEnv via aero_rl.rl."""
     resolved = _resolve_backend(backend)
     device = torch.device("cuda" if (resolved == "cuda" and torch.cuda.is_available()) else "cpu")
     nx, ny, nz, diameter = grid
@@ -323,7 +321,7 @@ def run_train_sphere3d_afc(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="3D Sphere AFC Deep RL (multi-dim _rl_core)")
+    parser = argparse.ArgumentParser(description="3D Sphere AFC Deep RL (multi-dim aero_rl.rl)")
     parser.add_argument("--algo", default="sac", choices=("sac", "ppo"))
     parser.add_argument("--ppo-policy", default="mlp", choices=("mlp", "gru"))
     parser.add_argument("--backend", default="auto", choices=("auto", "cpu", "cuda"))

@@ -10,7 +10,7 @@ from gymnasium import spaces
 from gymnasium.vector.utils import batch_space
 from numpy.typing import NDArray
 
-from aero_rl._afc_dr import GustType, compute_gust_u_inlet, validate_dr_gust_args
+from aero_rl._afc_dr import BatchedDRGustController, GustType, validate_dr_gust_args
 from aero_rl._afc_utils import (
     BatchedProbeObserver,
     JetProfile,
@@ -239,15 +239,21 @@ class VectorizedCylinderAFCEnv(gym.vector.VectorEnv):
         self._cd_baseline = 0.0
         self._cl_rms_baseline = 0.0
         self._reset_cl_mean = 0.0
-        self._slot_reynolds = np.full(self.num_envs, self._nominal_reynolds, dtype=np.float64)
-        self._slot_nu = np.full(self.num_envs, nu, dtype=np.float32)
-        self._slot_u_inlet = np.full(self.num_envs, self._u_inlet, dtype=np.float32)
-        self._slot_gust_phase = np.zeros(self.num_envs, dtype=np.float64)
-        self._slot_cd_baseline = np.zeros(self.num_envs, dtype=np.float64)
-        self._re_baseline_grid: NDArray[np.float64] | None = None
-        self._cd_baseline_grid: NDArray[np.float64] | None = None
-        self._cl_rms_baseline_grid: NDArray[np.float64] | None = None
-        self._snap_log_re: NDArray[np.float64] | None = None
+        self._dr = BatchedDRGustController(
+            num_envs=self.num_envs,
+            diameter=self._diameter,
+            u_inlet=self._u_inlet,
+            nominal_reynolds=self._nominal_reynolds,
+            nu=nu,
+            reynolds_range=self._reynolds_range,
+            gust_amp=self._gust_amp,
+            gust_period_steps=self._gust_period_steps,
+            gust_type=self._gust_type,
+        )
+
+    @property
+    def _snap_log_re(self) -> NDArray[np.float64] | None:
+        return self._dr.snap_log_re
 
     @property
     def probes(self) -> ProbeArray:
@@ -348,145 +354,26 @@ class VectorizedCylinderAFCEnv(gym.vector.VectorEnv):
         self._cd_baseline = cd_b
         self._cl_rms_baseline = cl_rms_b
         self._reset_cl_mean = cl_b
-        self._slot_cd_baseline.fill(cd_b)
-        self._snap_log_re = None
+        self._dr.set_uniform_baseline(cd_b)
         if not div0:
             self._solver.save_snapshot_from_env(0)
 
     def _cold_warmup_dr(self) -> None:
         """Warm up all B slots in parallel across log-spaced Re to build cd_baseline(Re) table."""
-        assert self._reynolds_range is not None
-        re_min, re_max = self._reynolds_range
-        re_grid = (
-            np.geomspace(re_min, re_max, self.num_envs, dtype=np.float64)
-            if self.num_envs > 1
-            else np.array([self._nominal_reynolds], dtype=np.float64)
+        cd_b, cl_rms_b, cl_reset = self._dr.cold_warmup_dr(
+            solver=self._solver,
+            mask=self._mask,
+            curved_links=self._curved_links,
+            warmup_steps=self._warmup_steps,
+            baseline_window=self._baseline_window,
+            force_sample_stride=self._force_sample_stride,
+            symmetry_break_action=_SYMMETRY_BREAK_ACTION,
+            apply_jet_fn=self._apply_jet_actions_batched,
+            forces_to_coeffs_fn=self._forces_to_coeffs,
         )
-        nu_grid = ((self._u_inlet * self._diameter) / re_grid).astype(np.float32)
-        self._solver.set_obstacle_mask_all(self._mask)
-        if self._curved_links is not None and self._curved_links[0].shape[0] > 0:
-            self._solver.set_curved_boundary_links_all(*self._curved_links)
-        self._solver.set_slot_flow_params(nu_grid, None)
-        self._solver.reset_all()
-
-        if self._warmup_steps >= 20:
-            pulse_steps = min(200, max(1, self._warmup_steps // 10))
-            pulse_act = np.full(self.num_envs, _SYMMETRY_BREAK_ACTION, dtype=np.float64)
-            self._apply_jet_actions_batched(pulse_act)
-            self._solver.step(pulse_steps)
-            self._solver.clear_wall_velocities()
-            rem_steps = self._warmup_steps - pulse_steps
-        else:
-            rem_steps = self._warmup_steps
-
-        win = min(self._baseline_window, rem_steps)
-        stride = min(self._force_sample_stride, win)
-        stats_list = self._solver.step_and_sample_forces(rem_steps, win, stride)
-        cd_grid = np.zeros(self.num_envs, dtype=np.float64)
-        cl_grid = np.zeros(self.num_envs, dtype=np.float64)
-        cl_rms_grid = np.zeros(self.num_envs, dtype=np.float64)
-        healthy = np.zeros(self.num_envs, dtype=np.bool_)
-        for b, st in enumerate(stats_list):
-            cd_b, cl_b, cl_rms_b, is_div = self._forces_to_coeffs(
-                st.fx_mean, st.fy_mean, st.fy_rms, bool(st.diverged)
-            )
-            cd_grid[b], cl_grid[b], cl_rms_grid[b], healthy[b] = cd_b, cl_b, cl_rms_b, (not is_div)
-
-        valid_idx = np.nonzero(healthy)[0]
-        if valid_idx.size == 0:
-            self._re_baseline_grid = re_grid
-            self._cd_baseline_grid = cd_grid
-            self._cl_rms_baseline_grid = cl_rms_grid
-            self._cd_baseline = 0.0
-            self._cl_rms_baseline = 0.0
-            self._reset_cl_mean = 0.0
-            self._slot_cd_baseline.fill(0.0)
-            return
-
-        self._re_baseline_grid = re_grid[valid_idx]
-        self._cd_baseline_grid = cd_grid[valid_idx]
-        self._cl_rms_baseline_grid = cl_rms_grid[valid_idx]
-        mid_pos = int(valid_idx[valid_idx.size // 2])
-        self._cd_baseline = float(np.median(self._cd_baseline_grid))
-        self._cl_rms_baseline = float(np.median(self._cl_rms_baseline_grid))
-        self._reset_cl_mean = float(cl_grid[mid_pos])
-        self._slot_cd_baseline[:] = np.interp(
-            self._slot_reynolds, self._re_baseline_grid, self._cd_baseline_grid
-        )
-        # Save up to K=8 log-spaced pre-warmed Re snapshots into the VRAM pool to eliminate
-        # cross-Re startup transients on reset (slot 0 stays valid for has_snapshot() checks).
-        k_snap = min(8, int(valid_idx.size))
-        pick = np.unique(np.round(np.linspace(0, valid_idx.size - 1, k_snap)).astype(np.intp))
-        snap_envs = valid_idx[pick]
-        for sid, src_env in enumerate(snap_envs):
-            self._solver.save_snapshot_slot(int(sid), int(src_env))
-        self._snap_log_re = np.log(re_grid[snap_envs])
-
-    def _restore_snapshots_for_mask(self, mask: NDArray[np.bool_]) -> None:
-        if not np.any(mask) or not self._solver.has_snapshot():
-            return
-        if self._snap_log_re is None or self._snap_log_re.size <= 1:
-            self._solver.restore_snapshot_masked(mask)
-            return
-        log_re = np.log(np.maximum(self._slot_reynolds, 1e-6))
-        nearest = np.argmin(np.abs(log_re[:, None] - self._snap_log_re[None, :]), axis=1)
-        for sid in np.unique(nearest[mask]):
-            group_mask = mask & (nearest == sid)
-            self._solver.restore_snapshot_slot_masked(int(sid), group_mask)
-
-    def _sample_slot_dr(
-        self, mask: NDArray[np.bool_], opts: dict[str, Any] | None = None
-    ) -> None:
-        """Sample per-slot Re_b and gust phases for reset slots and push nu_b to the solver."""
-        options = opts or {}
-        if self._reynolds_range is not None:
-            re_override = options.get("reynolds")
-            if re_override is not None:
-                arr = np.asarray(re_override, dtype=np.float64)
-                if arr.ndim == 0:
-                    arr = np.full(self.num_envs, float(arr), dtype=np.float64)
-                if arr.shape != (self.num_envs,) or np.any(arr <= 0.0):
-                    raise ValueError(f"reynolds override must be > 0 scalar or ({self.num_envs},).")
-                drawn_re = arr
-            else:
-                re_min, re_max = self._reynolds_range
-                drawn_re = np.exp(
-                    self.np_random.uniform(np.log(re_min), np.log(re_max), size=self.num_envs)
-                )
-            self._slot_reynolds[mask] = drawn_re[mask]
-            self._slot_nu[mask] = (
-                (self._u_inlet * self._diameter) / self._slot_reynolds[mask]
-            ).astype(np.float32)
-            if self._re_baseline_grid is not None and self._cd_baseline_grid is not None:
-                self._slot_cd_baseline[mask] = np.interp(
-                    self._slot_reynolds[mask], self._re_baseline_grid, self._cd_baseline_grid
-                )
-        if self._gust_amp > 0.0:
-            gp_override = options.get("gust_phase")
-            if gp_override is not None:
-                gp = np.asarray(gp_override, dtype=np.float64)
-                if gp.ndim == 0:
-                    gp = np.full(self.num_envs, float(gp), dtype=np.float64)
-                if gp.shape != (self.num_envs,):
-                    raise ValueError(f"gust_phase must be scalar or ({self.num_envs},).")
-                self._slot_gust_phase[mask] = gp[mask]
-            else:
-                drawn_gp = self.np_random.uniform(0.0, 2.0 * np.pi, size=self.num_envs)
-                self._slot_gust_phase[mask] = drawn_gp[mask]
-            # Hold nominal u0 on reset slots while staggered phase advance runs.
-            self._slot_u_inlet[mask] = np.float32(self._u_inlet)
-        if self._reynolds_range is not None or self._gust_amp > 0.0:
-            self._solver.set_slot_flow_params(self._slot_nu, self._slot_u_inlet)
-
-    def _apply_initial_gust(self, mask: NDArray[np.bool_]) -> None:
-        if self._gust_amp <= 0.0:
-            return
-        u_init = compute_gust_u_inlet(
-            self._u_inlet, self._gust_amp, self._gust_period_steps,
-            self._gust_type, 0.0, self._slot_gust_phase,
-        )
-        self._slot_u_inlet[mask] = u_init[mask].astype(np.float32)
-        self._solver.set_slot_flow_params(self._slot_nu, self._slot_u_inlet)
+        self._cd_baseline = cd_b
+        self._cl_rms_baseline = cl_rms_b
+        self._reset_cl_mean = cl_reset
 
     def _advance_staggered_phases(
         self, env_mask: NDArray[np.bool_], target_phases: NDArray[np.int64]
@@ -567,17 +454,8 @@ class VectorizedCylinderAFCEnv(gym.vector.VectorEnv):
                 break
             chunk_steps = base_steps + (1 if idx < rem_steps else 0)
             alpha = (idx + 1) / self._ramp_chunks
-            if self._gust_amp > 0.0:
-                step_pos = (
-                    self._ep_steps.astype(np.float64) + alpha
-                    if (self._gust_type == "sine" or self._gust_period_steps > 12)
-                    else self._ep_steps.astype(np.float64)
-                )
-                self._slot_u_inlet = compute_gust_u_inlet(
-                    self._u_inlet, self._gust_amp, self._gust_period_steps,
-                    self._gust_type, step_pos, self._slot_gust_phase,
-                ).astype(np.float32)
-                self._solver.set_slot_flow_params(self._slot_nu, self._slot_u_inlet)
+            if self._dr.gust_active:
+                self._dr.step_gust_chunk(self._solver, self._ep_steps, alpha)
             act_c = (1.0 - alpha) * prev + alpha * target_actions
             self._apply_jet_actions_batched(act_c)
             eff_stride = min(self._force_sample_stride, chunk_steps)
@@ -585,8 +463,8 @@ class VectorizedCylinderAFCEnv(gym.vector.VectorEnv):
             for b in range(self.num_envs):
                 if active_healthy[b]:
                     per_env_chunks[b].append(stats_list[b])
-                    if self._gust_amp > 0.0:
-                        u_w_sum[b] += float(chunk_steps) * float(self._slot_u_inlet[b])
+                    if self._dr.gust_active:
+                        u_w_sum[b] += float(chunk_steps) * float(self._dr.slot_u_inlet[b])
                         w_sum[b] += float(chunk_steps)
                     last_applied[b] = act_c[b]
                     if stats_list[b].diverged:
@@ -617,7 +495,7 @@ class VectorizedCylinderAFCEnv(gym.vector.VectorEnv):
                 rewards[b] = np.float32(_DIVERGENCE_PENALTY)
             else:
                 raw_r = (
-                    (self._slot_cd_baseline[b] - cd_m)
+                    (self._dr.slot_cd_baseline[b] - cd_m)
                     - self._w_lift * abs(cl_m)
                     - self._w_act * (target_actions[b] ** 2)
                 )
@@ -626,10 +504,10 @@ class VectorizedCylinderAFCEnv(gym.vector.VectorEnv):
         self._ep_returns += rewards.astype(np.float64)
         terminated = diverged.copy()
         truncated = (~terminated) & (self._ep_steps >= self._max_steps)
-        safe_base = np.maximum(self._slot_cd_baseline, 1e-12)
+        safe_base = np.maximum(self._dr.slot_cd_baseline, 1e-12)
         drag_red = np.where(
-            (~diverged) & (self._slot_cd_baseline > 1e-12),
-            100.0 * (self._slot_cd_baseline - cd_arr) / safe_base,
+            (~diverged) & (self._dr.slot_cd_baseline > 1e-12),
+            100.0 * (self._dr.slot_cd_baseline - cd_arr) / safe_base,
             0.0,
         )
         info: dict[str, Any] = {
@@ -637,8 +515,8 @@ class VectorizedCylinderAFCEnv(gym.vector.VectorEnv):
             "cl_mean": cl_arr,
             "cl_rms": cl_rms_arr,
             "cd_baseline": (
-                float(np.mean(self._slot_cd_baseline))
-                if self._reynolds_range is not None
+                float(np.mean(self._dr.slot_cd_baseline))
+                if self._dr.dr_active
                 else float(self._cd_baseline)
             ),
             "cl_rms_baseline": float(self._cl_rms_baseline),
@@ -647,10 +525,7 @@ class VectorizedCylinderAFCEnv(gym.vector.VectorEnv):
             "diverged": diverged.copy(),
             "step_counts": self._solver.step_counts(),
         }
-        if self._reynolds_range is not None or self._gust_amp > 0.0:
-            info["slot_reynolds"] = self._slot_reynolds.copy()
-            info["slot_u_inlet"] = self._slot_u_inlet.copy()
-            info["slot_cd_baseline"] = self._slot_cd_baseline.copy()
+        self._dr.attach_info(info)
         return rewards, terminated, truncated, info
 
     def _reset_done_slots(self, done_mask: NDArray[np.bool_], info: dict[str, Any]) -> None:
@@ -662,12 +537,12 @@ class VectorizedCylinderAFCEnv(gym.vector.VectorEnv):
         info["episode_return"] = np.where(done_mask, self._ep_returns, 0.0)
         info["episode_length"] = np.where(done_mask, self._ep_steps, 0)
 
-        self._sample_slot_dr(done_mask)
-        self._restore_snapshots_for_mask(done_mask)
+        self._dr.sample_slots(self._solver, done_mask, self.np_random)
+        self._dr.restore_snapshots(self._solver, done_mask)
         if self._randomize_phase and self._reset_phase_steps > 0:
             phases = self._sample_phases(done_mask, self._reset_phase_steps)
             self._advance_staggered_phases(done_mask, phases)
-        self._apply_initial_gust(done_mask)
+        self._dr.apply_initial_gust(self._solver, done_mask)
         self._ep_steps[done_mask] = 0
         self._ep_returns[done_mask] = 0.0
         self._prev_action[done_mask] = 0.0
@@ -691,25 +566,25 @@ class VectorizedCylinderAFCEnv(gym.vector.VectorEnv):
             else:
                 self._cold_warmup_slot0()
         all_ones = np.ones(self.num_envs, dtype=np.bool_)
-        self._sample_slot_dr(all_ones, opts)
-        self._restore_snapshots_for_mask(all_ones)
+        self._dr.sample_slots(self._solver, all_ones, self.np_random, opts)
+        self._dr.restore_snapshots(self._solver, all_ones)
         self._solver.clear_wall_velocities()
 
         phases = self._sample_phases(
             all_ones, self._max_phase_steps, override=opts.get("phase_steps")
         )
         self._advance_staggered_phases(all_ones, phases)
-        self._apply_initial_gust(all_ones)
+        self._dr.apply_initial_gust(self._solver, all_ones)
         self._initialized = True
 
         div_flags = self._solver.diverged_flags()
         info: dict[str, Any] = {
-            "cd_mean": np.where(div_flags, 0.0, self._slot_cd_baseline),
+            "cd_mean": np.where(div_flags, 0.0, self._dr.slot_cd_baseline),
             "cl_mean": np.where(div_flags, 0.0, self._reset_cl_mean),
             "cl_rms": np.where(div_flags, 0.0, self._cl_rms_baseline),
             "cd_baseline": (
-                float(np.mean(self._slot_cd_baseline))
-                if self._reynolds_range is not None
+                float(np.mean(self._dr.slot_cd_baseline))
+                if self._dr.dr_active
                 else float(self._cd_baseline)
             ),
             "cl_rms_baseline": float(self._cl_rms_baseline),
@@ -718,10 +593,7 @@ class VectorizedCylinderAFCEnv(gym.vector.VectorEnv):
             "diverged": div_flags.copy(),
             "step_counts": self._solver.step_counts(),
         }
-        if self._reynolds_range is not None or self._gust_amp > 0.0:
-            info["slot_reynolds"] = self._slot_reynolds.copy()
-            info["slot_u_inlet"] = self._slot_u_inlet.copy()
-            info["slot_cd_baseline"] = self._slot_cd_baseline.copy()
+        self._dr.attach_info(info)
         return info
 
     def _instantaneous_forces(
@@ -735,7 +607,7 @@ class VectorizedCylinderAFCEnv(gym.vector.VectorEnv):
         forces = self._solver.compute_forces()
         for b in range(self.num_envs):
             if mask[b]:
-                u_ref_b = float(self._slot_u_inlet[b]) if self._gust_amp > 0.0 else None
+                u_ref_b = float(self._dr.slot_u_inlet[b]) if self._dr.gust_active else None
                 cd_b, cl_b, _, is_div = self._forces_to_coeffs(
                     forces[b].fx, forces[b].fy, 0.0, bool(div_flags[b]), u_ref=u_ref_b
                 )
@@ -760,7 +632,7 @@ class VectorizedCylinderAFCEnv(gym.vector.VectorEnv):
             self._solver,
             self._prev_action,
             cd_mean=cd_mean,
-            cd_baseline=self._slot_cd_baseline,
+            cd_baseline=self._dr.slot_cd_baseline,
             cl_mean=cl_mean,
             cl_rms=cl_rms,
             diverged=diverged,

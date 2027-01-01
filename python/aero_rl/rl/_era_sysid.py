@@ -8,7 +8,7 @@ from typing import Any
 import numpy as np
 from numpy.typing import NDArray
 
-from _rl_core.era_lqg import ERALQGController, build_lqg_from_model, fit_okid_era
+from aero_rl.rl.era_lqg import ERALQGController, build_lqg_from_model, fit_okid_era
 
 
 def generate_prbs_excitation(

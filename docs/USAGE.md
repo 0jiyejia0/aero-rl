@@ -37,7 +37,72 @@ pip install -e ".[viz3d]"   # or: pip install "pyvista>=0.44"
 
 ---
 
-## 2. Zero-PyTorch CFD & Optimization Demos
+## 2. Public Python API (`gym.make`, `aero_rl.opt`, `aero_rl.rl`)
+
+### Gymnasium Registry (`gym.make` & Native `gym.make_vec`)
+
+Importing `aero_rl` automatically registers all 10 `AeroRL/*` Gymnasium IDs (also discoverable via the `gymnasium.envs` package entry point), with zero heavy optional imports:
+
+```python
+import gymnasium as gym
+import aero_rl
+
+print(aero_rl.list_registered_envs())
+
+# Single-instance environment (CPU or CUDA)
+env = gym.make("AeroRL/AirfoilOptCST-v0", backend="cpu")
+obs, info = env.reset(seed=0)
+env.close()
+
+# Native GPU-batched vectorized AFC via IBatchedSolver (zero multiprocessing overhead)
+vec_env = gym.make_vec(
+    "AeroRL/CylinderAFCSurface-v0",
+    num_envs=16,
+    vectorization_mode="vector_entry_point",
+    backend="cuda",  # or "cpu"
+)
+obs, info = vec_env.reset(seed=0)
+vec_env.close()
+```
+
+### Pure-NumPy Shape Optimization (`aero_rl.opt`)
+
+`aero_rl.opt` requires only Python stdlib + NumPy (zero `scipy`, `torch`, `cma`, or `botorch`):
+
+```python
+import numpy as np
+from aero_rl.opt import CMAES, DiagonalCEM, GPBayesianOptimizer
+
+opt = CMAES(dim=9, pop_size=12, sigma0=0.35, maximize=True, seed=0)
+for _ in range(10):
+    xs = opt.ask()
+    opt.tell(xs, [-float(np.sum(x**2)) for x in xs])
+
+bo = GPBayesianOptimizer(dim=16, n_init=18, acquisition="ei", trust_region="auto", seed=0)
+cand = bo.ask(batch_size=1)
+bo.tell(cand, [-float(np.sum(cand[0] ** 2))])
+```
+
+### Pure-NumPy ERA/OKID-LQG & Lazy PyTorch GPU-Native RL (`aero_rl.rl`)
+
+Linear system ID & LQG control (`ERALQGController`, `solve_dare_numpy`, `fit_okid_era`, `build_lqg_from_model`) import and run with **zero `torch` or `scipy`**. PyTorch RL algorithms (`PPOv2Config`, `train_ppo_v2`, `SACConfig`, `train_sac_batched`, `AsymmetricActorCriticGRU`, `BatchedSACAgent`, `ReflectionOp`) are loaded lazily on access (requiring `pip install "aero-rl[rl]"`):
+
+```python
+import numpy as np
+from aero_rl.rl import dare_residual, solve_dare_numpy  # Pure NumPy (no torch/scipy)
+
+A = np.array([[0.9, 0.2], [-0.1, 0.85]])
+B = np.array([[0.0], [1.0]])
+P, K = solve_dare_numpy(A, B, np.eye(2), np.array([[0.5]]))
+assert dare_residual(A, B, np.eye(2), np.array([[0.5]]), P) < 1e-12
+
+# Optional PyTorch GPU-Native RL (install with: pip install "aero-rl[rl]")
+from aero_rl.rl import PPOv2Config, SACConfig, build_cylinder_reflection_op, train_ppo_v2, train_sac_batched
+```
+
+---
+
+## 3. Zero-PyTorch CFD & Optimization Demos
 
 All scripts below require only the base install (optional `pyvista` upgrades 3D figures; otherwise they fall back cleanly to `render_3d` slices):
 
@@ -79,11 +144,11 @@ python examples/demo_optimize_airfoil.py --objective lift_to_drag --out-dir outp
 
 ---
 
-## 3. Deep RL Training & Benchmarking Scripts
+## 4. Deep RL Training & Benchmarking Scripts
 
-### GPU-Native RL Core (`v0.8a`: Asymmetric Tanh GRU-PPO + Aux / Equivariant Batched SAC) vs. Pure-NumPy ERA/OKID-LQG
+### GPU-Native RL Core (`aero_rl.rl`: Asymmetric Tanh GRU-PPO + Aux / Equivariant Batched SAC) vs. Pure-NumPy ERA/OKID-LQG
 
-Modular pure-PyTorch RL algorithms (`examples/_rl_core/`: `distributions.py`, `models.py`, `ppo_v2.py`, `sac_batched.py`, `replay_buffer.py`) and zero-PyTorch/zero-SciPy `era_lqg.py` evaluated strictly on unseen Held-Out shedding phases:
+Modular pure-PyTorch RL algorithms (`aero_rl.rl`: `distributions.py`, `models.py`, `ppo_v2.py`, `sac_batched.py`, `replay_buffer.py`) and zero-PyTorch/zero-SciPy `era_lqg.py` evaluated strictly on unseen Held-Out shedding phases:
 
 ```bash
 # Run all 3 Held-Out benchmarks (Re=100 cylinder, Re=800 LES Cp POMDP, AoA=20 stalled airfoil)
@@ -145,9 +210,9 @@ env = STLShapeOptEnv(
 )
 ```
 
-### 3D Local B-Spline FFD, 2D CST Airfoils & Pure-NumPy CMA-ES / GP-BO (`v0.9b`)
+### 3D Local B-Spline FFD, 2D CST Airfoils & Pure-NumPy CMA-ES / GP-BO (`aero_rl.opt`)
 
-`FFDLattice3D(basis="bspline")`, `CSTAirfoilParams` / `cst_curved_links`, and `examples/_opt_core/` (`DiagonalCEM`, `CMAES`, `GPBayesianOptimizer`) require zero `scipy`, `torch`, `cma`, or `botorch`:
+`FFDLattice3D(basis="bspline")`, `CSTAirfoilParams` / `cst_curved_links`, and `aero_rl.opt` (`DiagonalCEM`, `CMAES`, `GPBayesianOptimizer`) require zero `scipy`, `torch`, `cma`, or `botorch`:
 
 ```python
 from aero_rl import AirfoilOptEnv, AirfoilParams, OutletModel, fit_naca4_to_cst
@@ -231,7 +296,7 @@ python examples/benchmark_batched.py           # Multi-env 2D batched scaling (B
 
 ---
 
-## 4. Standalone C++ Builds & Full Self-Verification
+## 5. Standalone C++ Builds & Full Self-Verification
 
 ```bash
 # Pure C++23 CPU build & CTest suite (default ENABLE_CUDA=OFF)

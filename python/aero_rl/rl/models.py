@@ -10,7 +10,7 @@ import torch
 from numpy.typing import NDArray
 from torch import nn
 
-from _rl_core.distributions import ReflectionOp, ScaledBeta, TanhNormal
+from aero_rl.rl.distributions import ReflectionOp, ScaledBeta, TanhNormal
 
 DistType = Literal["tanh_normal", "beta"]
 

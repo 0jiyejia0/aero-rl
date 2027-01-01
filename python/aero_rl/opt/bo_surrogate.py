@@ -15,78 +15,20 @@ from typing import Literal
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
-Acquisition = Literal["ei", "ucb"]
-
-_SQRT5 = math.sqrt(5.0)
-_SQRT2 = math.sqrt(2.0)
-_INV_SQRT2PI = 1.0 / math.sqrt(2.0 * math.pi)
-_LOG_2PI = math.log(2.0 * math.pi)
-
-
-def erf_approx(x: ArrayLike) -> NDArray[np.float64]:
-    """Vectorized pure-NumPy error function via Abramowitz & Stegun 7.1.26 (max err < 1.5e-7)."""
-    arr = np.asarray(x, dtype=np.float64)
-    sign = np.sign(arr)
-    ax = np.abs(arr)
-    t = 1.0 / (1.0 + 0.3275911 * ax)
-    poly = (
-        ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592)
-        * t
-    )
-    return sign * (1.0 - poly * np.exp(-(ax * ax)))
-
-
-def normal_cdf(z: ArrayLike) -> NDArray[np.float64]:
-    """Vectorized pure-NumPy standard normal CDF Phi(z)."""
-    return 0.5 * (1.0 + erf_approx(np.asarray(z, dtype=np.float64) / _SQRT2))
-
-
-def _latin_hypercube(
-    n: int, dim: int, low: float, high: float, rng: np.random.Generator
-) -> NDArray[np.float64]:
-    """Generate stratified Latin Hypercube samples of shape (n, dim) in [low, high]."""
-    out = np.empty((n, dim), dtype=np.float64)
-    u = rng.uniform(0.0, 1.0, size=(n, dim))
-    for d in range(dim):
-        perm = rng.permutation(n)
-        out[:, d] = low + (high - low) * ((perm + u[:, d]) / float(n))
-    return out
-
-
-def _matern52_kernel(
-    x1: NDArray[np.float64],
-    x2: NDArray[np.float64],
-    lengthscales: NDArray[np.float64],
-    signal_var: float,
-) -> NDArray[np.float64]:
-    """Evaluate ARD Matérn-5/2 covariance matrix K(x1, x2) of shape (N1, N2)."""
-    s1 = x1 / lengthscales[None, :]
-    s2 = x2 / lengthscales[None, :]
-    diff = s1[:, None, :] - s2[None, :, :]
-    r2 = np.sum(diff * diff, axis=2)
-    r = np.sqrt(np.maximum(r2, 1e-18))
-    sr = _SQRT5 * r
-    return signal_var * (1.0 + sr + (5.0 / 3.0) * r2) * np.exp(-sr)
-
-
-def _cholesky_with_jitter(k_mat: NDArray[np.float64]) -> NDArray[np.float64]:
-    """Factor symmetric PSD matrix K = L L^T with escalating diagonal jitter fallback."""
-    n = k_mat.shape[0]
-    eye = np.eye(n, dtype=np.float64)
-    for jitter in (1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1):
-        try:
-            return np.linalg.cholesky(k_mat + jitter * eye)
-        except np.linalg.LinAlgError:
-            continue
-    eigvals, eigvecs = np.linalg.eigh(0.5 * (k_mat + k_mat.T))
-    repaired = (eigvecs * np.maximum(eigvals, 1e-3)[None, :]) @ eigvecs.T
-    return np.linalg.cholesky(repaired)
-
-
-def _solve_cholesky(chol: NDArray[np.float64], rhs: NDArray[np.float64]) -> NDArray[np.float64]:
-    """Solve (L L^T) x = rhs using two triangular linear solves."""
-    y = np.linalg.solve(chol, rhs)
-    return np.linalg.solve(chol.T, y)
+from aero_rl.opt._gp_kernel import (
+    Acquisition,
+    _cholesky_with_jitter,
+    _eval_acquisition,
+    _gp_posterior,
+    _latin_hypercube,
+    _matern52_kernel,
+    _profile_mll,
+    _refine_acquisition_peaks,
+    _solve_cholesky,
+    _trust_region_bounds,
+    erf_approx,
+    normal_cdf,
+)
 
 
 class GPBayesianOptimizer:
@@ -191,37 +133,6 @@ class GPBayesianOptimizer:
     def _to_unit(self, x: NDArray[np.float64]) -> NDArray[np.float64]:
         return (x - self.low) / (self.high - self.low)
 
-    def _profile_mll(
-        self,
-        x_u: NDArray[np.float64],
-        y_z: NDArray[np.float64],
-        lengthscales: NDArray[np.float64],
-        noise_ratio: float,
-    ) -> tuple[float, float]:
-        """Evaluate profile marginal log-likelihood with analytical MLE signal variance s2."""
-        n = x_u.shape[0]
-        c_mat = _matern52_kernel(x_u, x_u, lengthscales, 1.0)
-        c_mat[np.diag_indices(n)] += noise_ratio
-        try:
-            chol = np.linalg.cholesky(c_mat + 1e-7 * np.eye(n, dtype=np.float64))
-        except np.linalg.LinAlgError:
-            return -1e30, 1.0
-        alpha0 = _solve_cholesky(chol, y_z)
-        quad = max(float(y_z @ alpha0), 1e-12)
-        # Analytical profile MLE: sigma_f^2 = (y^T C^{-1} y) / N, clipped for numerical safety.
-        s2 = float(np.clip(quad / float(n), 1e-4, 1e2))
-        log_det_c = 2.0 * float(np.sum(np.log(np.diag(chol))))
-        mll = -0.5 * (quad / s2) - 0.5 * (n * math.log(s2) + log_det_c) - 0.5 * n * _LOG_2PI
-        # Mild log-normal priors prevent lengthscale/noise collapse on small N while permitting
-        # both near-noiseless deterministic CFD and strongly noisy observations.
-        log_ls = np.log(lengthscales)
-        prior = (
-            -0.05 * float(np.sum((log_ls + 0.5) ** 2))
-            - 0.03 * (math.log(noise_ratio) + 5.5) ** 2
-            - 0.05 * (math.log(s2) ** 2)
-        )
-        return mll + prior, s2
-
     def _fit_hyperparameters(self, x_u: NDArray[np.float64], y_z: NDArray[np.float64]) -> None:
         n = x_u.shape[0]
         use_ard = n >= max(16, 2 * self.dim + 4)
@@ -234,14 +145,14 @@ class GPBayesianOptimizer:
         for ls in (0.15, 0.32, 0.60, 1.1, 2.0):
             ls_vec = np.full(self.dim, ls, dtype=np.float64)
             for eta in (1e-5, 1e-4, 5e-4, 2e-3, 1e-2, 5e-2, 2.5e-1):
-                val, s2 = self._profile_mll(x_u, y_z, ls_vec, eta)
+                val, s2 = _profile_mll(x_u, y_z, ls_vec, eta)
                 if val > best_val:
                     best_val, best_ls, best_eta, best_s2 = val, ls, eta, s2
 
         ls_vec = np.full(self.dim, best_ls, dtype=np.float64)
         if use_ard:
             # Warm-start ARD coordinate search from prior fitted lengthscales when better.
-            cur_val, cur_s2 = self._profile_mll(x_u, y_z, self._lengthscales, best_eta)
+            cur_val, cur_s2 = _profile_mll(x_u, y_z, self._lengthscales, best_eta)
             if cur_val > best_val:
                 ls_vec = self._lengthscales.copy()
                 best_val, best_s2 = cur_val, cur_s2
@@ -251,7 +162,7 @@ class GPBayesianOptimizer:
                     for mult in (math.exp(step), math.exp(-step)):
                         cand = float(np.clip(orig * mult, 0.06, 4.0))
                         ls_vec[d] = cand
-                        val, s2 = self._profile_mll(x_u, y_z, ls_vec, best_eta)
+                        val, s2 = _profile_mll(x_u, y_z, ls_vec, best_eta)
                         if val > best_val:
                             best_val, best_s2, orig = val, s2, cand
                         else:
@@ -261,7 +172,7 @@ class GPBayesianOptimizer:
         for step in (0.50, 0.20, 0.08):
             for mult in (math.exp(step), math.exp(-step)):
                 cand_eta = float(np.clip(best_eta * mult, 1e-6, 1.0))
-                val, s2 = self._profile_mll(x_u, y_z, ls_vec, cand_eta)
+                val, s2 = _profile_mll(x_u, y_z, ls_vec, cand_eta)
                 if val > best_val:
                     best_val, best_eta, best_s2 = val, cand_eta, s2
 
@@ -271,41 +182,6 @@ class GPBayesianOptimizer:
         self._noise_var = best_s2 * best_eta
         self._last_fit_n = n
 
-    def _posterior(
-        self,
-        x_train_u: NDArray[np.float64],
-        chol: NDArray[np.float64],
-        alpha: NDArray[np.float64],
-        x_query_u: NDArray[np.float64],
-    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
-        k_star = _matern52_kernel(x_query_u, x_train_u, self._lengthscales, self._signal_var)
-        mu = k_star @ alpha
-        v = np.linalg.solve(chol, k_star.T)
-        var = np.maximum(self._signal_var - np.sum(v * v, axis=0), 1e-12)
-        return mu, np.sqrt(var)
-
-    def _eval_acq(
-        self, mu: NDArray[np.float64], std: NDArray[np.float64], best_y_z: float
-    ) -> NDArray[np.float64]:
-        if self.acquisition == "ucb":
-            return mu + self.ucb_beta * std
-        imp = mu - best_y_z - self.xi
-        z = imp / np.maximum(std, 1e-12)
-        pdf = _INV_SQRT2PI * np.exp(-0.5 * z * z)
-        cdf = normal_cdf(z)
-        ei = imp * cdf + std * pdf
-        return np.where(std > 1e-10, np.maximum(ei, 0.0), 0.0)
-
-    def _trust_region_bounds(
-        self, center_u: NDArray[np.float64]
-    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
-        """Compute ARD-lengthscale-weighted TuRBO hyperbox [lb, ub] in [0, 1]^D."""
-        log_ls = np.log(np.maximum(self._lengthscales, 1e-6))
-        weights = np.exp(log_ls - float(np.mean(log_ls)))
-        weights = np.clip(weights, 0.25, 4.0)
-        half = 0.5 * self._tr_length * weights
-        return np.clip(center_u - half, 0.0, 1.0), np.clip(center_u + half, 0.0, 1.0)
-
     def _build_candidate_pool(
         self,
         x_train_u: NDArray[np.float64],
@@ -313,7 +189,7 @@ class GPBayesianOptimizer:
         incumbent_u: NDArray[np.float64],
     ) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
         if self._use_trust_region:
-            tr_lb, tr_ub = self._trust_region_bounds(incumbent_u)
+            tr_lb, tr_ub = _trust_region_bounds(incumbent_u, self._lengthscales, self._tr_length)
             n_tr = int(0.65 * self.n_candidates)
             n_pert = int(0.25 * self.n_candidates)
             n_glob = max(64, self.n_candidates - n_tr - n_pert)
@@ -370,35 +246,29 @@ class GPBayesianOptimizer:
         pool_u, box_lb, box_ub = self._build_candidate_pool(
             x_train_u[:n_real], mu_real, incumbent_u
         )
-        mu, std = self._posterior(x_train_u, chol, alpha, pool_u)
-        acq = self._eval_acq(mu, std, best_y_z)
-
-        # Refine top-6 acquisition peaks via vectorized coordinate line search.
-        n_seeds = min(6, pool_u.shape[0])
-        seed_idx = np.argpartition(acq, -n_seeds)[-n_seeds:]
-        best_u = pool_u[seed_idx].copy()
-        best_a = acq[seed_idx].copy()
-        box_span = np.maximum(box_ub - box_lb, 1e-4)
-        radii = (0.15, 0.05, 0.015) if self._use_trust_region else (0.06, 0.02, 0.006)
-        for frac in radii:
-            step_vec = box_span * frac if self._use_trust_region else np.full(self.dim, frac)
-            eye = np.diag(step_vec)
-            shifts = np.vstack([eye, -eye])  # (2*D, D)
-            trials = np.clip(best_u[:, None, :] + shifts[None, :, :], 0.0, 1.0)
-            flat_t = trials.reshape(-1, self.dim)
-            t_mu, t_std = self._posterior(x_train_u, chol, alpha, flat_t)
-            t_acq = self._eval_acq(t_mu, t_std, best_y_z).reshape(n_seeds, 2 * self.dim)
-            max_j = np.argmax(t_acq, axis=1)
-            max_v = t_acq[np.arange(n_seeds), max_j]
-            improved = max_v > best_a
-            if np.any(improved):
-                rows = np.nonzero(improved)[0]
-                best_u[rows] = trials[rows, max_j[rows]]
-                best_a[rows] = max_v[rows]
-
-        winner = int(np.argmax(best_a))
-        x_u_pick = best_u[winner]
-        mu_pick, _ = self._posterior(x_train_u, chol, alpha, x_u_pick[None, :])
+        mu, std = _gp_posterior(
+            x_train_u, chol, alpha, pool_u, self._lengthscales, self._signal_var
+        )
+        acq = _eval_acquisition(mu, std, best_y_z, self.acquisition, self.xi, self.ucb_beta)
+        x_u_pick = _refine_acquisition_peaks(
+            x_train_u,
+            chol,
+            alpha,
+            pool_u,
+            acq,
+            best_y_z=best_y_z,
+            box_lb=box_lb,
+            box_ub=box_ub,
+            lengthscales=self._lengthscales,
+            signal_var=self._signal_var,
+            acquisition=self.acquisition,
+            xi=self.xi,
+            ucb_beta=self.ucb_beta,
+            use_trust_region=self._use_trust_region,
+        )
+        mu_pick, _ = _gp_posterior(
+            x_train_u, chol, alpha, x_u_pick[None, :], self._lengthscales, self._signal_var
+        )
         x_pick = self.low + (self.high - self.low) * x_u_pick
         return np.clip(x_pick, self.low, self.high), float(mu_pick[0])
 
@@ -501,3 +371,11 @@ class GPBayesianOptimizer:
                 self.best_value = float(v_i)
                 self.best_x = x_clip.copy()
         self._update_trust_region(batch_s)
+
+
+__all__ = [
+    "Acquisition",
+    "GPBayesianOptimizer",
+    "erf_approx",
+    "normal_cdf",
+]

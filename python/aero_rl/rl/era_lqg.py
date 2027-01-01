@@ -391,7 +391,7 @@ def build_lqg_from_model(
     )
 
 
-from _rl_core._era_sysid import (  # noqa: E402, F401
+from aero_rl.rl._era_sysid import (  # noqa: E402, F401
     collect_sysid_trajectory,
     generate_prbs_excitation,
     identify_and_tune_era_lqg,

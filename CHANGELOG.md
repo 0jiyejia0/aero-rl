@@ -7,9 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0] - 2027-01-01
+
 ### Added
+- **Public Pure-NumPy Optimizers (`aero_rl.opt`):** Promoted `CMAES`, `DiagonalCEM`, `GPBayesianOptimizer` (noisy Plug-In EI, analytical profile variance, ARD, and auto 16D TuRBO), `erf_approx`, and `normal_cdf` into the installable pure-NumPy `aero_rl.opt` subpackage (zero `scipy`/`torch`/`cma`/`botorch`), with stateless GP kernel/math primitives cleanly factored into `_gp_kernel.py`.
+- **Public Lazy-Loaded RL & LQG Subpackage (`aero_rl.rl`):** Promoted pure-NumPy ERA/OKID-LQG (`ERALQGController`, `ERAModel`, `solve_dare_numpy`, `fit_okid_era`, `build_lqg_from_model`, `dare_residual`, `generate_prbs_excitation`, `collect_sysid_trajectory`, `identify_and_tune_era_lqg` — zero `torch`/`scipy`) alongside PEP 562 lazy-loaded PyTorch GPU-Native RL modules (`TanhNormal`, `ScaledBeta`, `RunningReturnNormalizer`, `ReflectionOp`, `build_cylinder_reflection_op`, `build_sphere3d_y_reflection_op`, `AsymmetricActorCriticMLP`, `AsymmetricActorCriticGRU`, `PPOv2Config`, `train_ppo_v2`, `SACConfig`, `SquashedGaussianActor`, `TwinQCritic`, `BatchedSACAgent`, `train_sac_batched`, `VRAMReplayBuffer`, `resolve_real_next`) with actionable `pip install "aero-rl[rl]"` guidance when PyTorch is absent.
+- **PEP 561 Typing & Package Modularity:** Added `python/aero_rl/py.typed`, factored batched DR snapshot-pool and unsteady-gust helpers from `vec_cylinder_afc_env.py` into `BatchedDRGustController` (`_afc_dr.py`), added `tests/python/test_public_subpackages.py`, and extended Linux wheel packaging smoke tests to verify `py.typed`, `aero_rl.opt`, and `aero_rl.rl`.
 - **Gymnasium Registry (`gym.make("AeroRL/...")`):** Added `aero_rl.registry` (`register_envs`, `list_registered_envs`, `REGISTERED_ENV_IDS`) and `[project.entry-points."gymnasium.envs"]` covering all 9 environments (including native `vector_entry_point` support for `VectorizedCylinderAFCEnv` and `VectorizedAirfoilStallAFCEnv`).
-- **GitHub Actions CI & Interactive Tutorial:** Added Linux CPU CI (`ci.yml`), tag/scheduled macOS ARM64 CI (`macos-ci.yml`), community release metadata (`CITATION.cff`, `CHANGELOG.md`, `CONTRIBUTING.md`, `.github/` templates), and `notebooks/01_quickstart_cfd_rl.ipynb`.
+- **GitHub Actions CI, Community Files & Interactive Tutorial:** Added Linux CPU & wheel CI (`ci.yml`), tag/scheduled macOS ARM64 CI (`macos-ci.yml`), community release metadata (`CITATION.cff`, `CHANGELOG.md`, `CONTRIBUTING.md`, `.github/` templates), and `notebooks/01_quickstart_cfd_rl.ipynb`.
 
 ## [0.9.1] - 2026-12-25
 
@@ -81,7 +86,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Initial release: pure C++23 D2Q9 CPU and optional CUDA LBM core, zero-copy `pybind11` NumPy views & 2D DLPack export, `AirfoilOptEnv`, `WakeControlEnv`, CEM/PPO demos, and CTest/Pytest suites.
 
-[Unreleased]: https://github.com/0jiyejia0/aero-rl/compare/v0.9.1...HEAD
+[Unreleased]: https://github.com/0jiyejia0/aero-rl/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/0jiyejia0/aero-rl/compare/v0.9.1...v1.0.0
 [0.9.1]: https://github.com/0jiyejia0/aero-rl/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/0jiyejia0/aero-rl/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/0jiyejia0/aero-rl/compare/v0.7.0...v0.8.0

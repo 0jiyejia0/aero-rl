@@ -7,14 +7,17 @@ from typing import Any
 
 import numpy as np
 import torch
-from _rl_core.era_lqg import ERALQGController
-from _rl_core.models import AsymmetricActorCriticGRU, AsymmetricActorCriticMLP
-from _rl_core.sac_batched import BatchedSACAgent
 from demo_cylinder_afc import AntisymmetricProbePolicy
 from numpy.typing import NDArray
 from train_afc_recurrent import ActorCriticGRU as LegacyActorCriticGRU
 
 from aero_rl import CylinderAFCEnv, VectorizedAirfoilStallAFCEnv, VectorizedCylinderAFCEnv
+from aero_rl.rl import (
+    AsymmetricActorCriticGRU,
+    AsymmetricActorCriticMLP,
+    BatchedSACAgent,
+    ERALQGController,
+)
 
 
 def _policy_step_batched(
@@ -33,7 +36,7 @@ def _policy_step_batched(
         o_pos, o_neg, ha_next = policy._run_actor_chunk(obs.unsqueeze(0), h[:a_slots])
         raw_pos = policy.actor_head(o_pos.squeeze(0))
         raw_neg = None if o_neg is None else policy.actor_head(o_neg.squeeze(0))
-        from _rl_core.models import _make_distribution
+        from aero_rl.rl.models import _make_distribution
 
         acts = _make_distribution(
             raw_pos, raw_neg, policy.dist_type, reflection_op=policy.reflection_op

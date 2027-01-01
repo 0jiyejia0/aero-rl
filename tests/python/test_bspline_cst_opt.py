@@ -5,7 +5,6 @@ from __future__ import annotations
 import math
 import subprocess
 import sys
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -31,15 +30,6 @@ from aero_rl._ffd_basis import _bernstein_basis_1d, _bspline_basis_1d
 from aero_rl.curved_boundary import cst_curved_links as cb_cst_curved_links
 from aero_rl.ffd_3d import make_default_rear_ffd
 from aero_rl.geometry import _naca4_camber_line, _naca4_half_thickness
-
-EXAMPLES_DIR = Path(__file__).resolve().parents[2] / "examples"
-
-
-def _ensure_examples_on_path() -> None:
-    s = str(EXAMPLES_DIR)
-    if s not in sys.path:
-        sys.path.insert(0, s)
-
 
 # ---------------------------------------------------------------------------
 # 1. 3D Local-Support Clamped Uniform B-Spline FFD Tests
@@ -304,8 +294,7 @@ def test_airfoil_opt_env_cst_bouzidi_nscbc(backend: str) -> None:
 
 
 def test_erf_approx_and_normal_cdf_accuracy() -> None:
-    _ensure_examples_on_path()
-    from _opt_core import erf_approx, normal_cdf
+    from aero_rl.opt import erf_approx, normal_cdf
 
     xs = np.linspace(-5.0, 5.0, 1001, dtype=np.float64)
     exact_erf = np.array([math.erf(float(v)) for v in xs], dtype=np.float64)
@@ -315,8 +304,7 @@ def test_erf_approx_and_normal_cdf_accuracy() -> None:
 
 
 def test_cmaes_beats_diagonal_cem_on_rotated_ill_conditioned_valley() -> None:
-    _ensure_examples_on_path()
-    from _opt_core import CMAES, DiagonalCEM
+    from aero_rl.opt import CMAES, DiagonalCEM
 
     dim = 8
     rng_q = np.random.default_rng(123)
@@ -346,8 +334,7 @@ def test_cmaes_beats_diagonal_cem_on_rotated_ill_conditioned_valley() -> None:
 
 
 def test_gp_bo_beats_random_and_cem_under_low_budget() -> None:
-    _ensure_examples_on_path()
-    from _opt_core import DiagonalCEM, GPBayesianOptimizer
+    from aero_rl.opt import DiagonalCEM, GPBayesianOptimizer
 
     dim = 6
     x_star = np.array([0.42, -0.55, 0.30, -0.25, 0.60, -0.45], dtype=np.float64)
@@ -397,8 +384,7 @@ def test_gp_bo_beats_random_and_cem_under_low_budget() -> None:
 
 
 def test_gp_bo_noisy_plugin_ei_and_profile_noise_estimation() -> None:
-    _ensure_examples_on_path()
-    from _opt_core import GPBayesianOptimizer
+    from aero_rl.opt import GPBayesianOptimizer
 
     dim = 5
     x_star = np.array([0.35, -0.40, 0.25, -0.30, 0.20], dtype=np.float64)
@@ -449,8 +435,7 @@ def test_gp_bo_noisy_plugin_ei_and_profile_noise_estimation() -> None:
 
 
 def test_gp_bo_16d_turbo_trust_region_beats_global_lhs() -> None:
-    _ensure_examples_on_path()
-    from _opt_core import GPBayesianOptimizer
+    from aero_rl.opt import GPBayesianOptimizer
 
     dim = 16
     rng_t = np.random.default_rng(99)
@@ -486,23 +471,22 @@ def test_gp_bo_16d_turbo_trust_region_beats_global_lhs() -> None:
 
 
 def test_zero_heavy_deps_for_aero_rl_and_opt_core() -> None:
-    code = f"""
+    code = """
 import importlib.abc, sys
-BANNED = {{
+BANNED = {
     'scipy', 'torch', 'cma', 'botorch', 'matplotlib',
     'PIL', 'pyvista', 'trimesh', 'stable_baselines3',
-}}
+}
 class Blocker(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path, target=None):
         if fullname.split('.')[0] in BANNED:
-            raise ImportError(f'Blocked heavy dependency: {{fullname}}')
+            raise ImportError(f'Blocked heavy dependency: {fullname}')
         return None
 sys.meta_path.insert(0, Blocker())
-sys.path.insert(0, {str(EXAMPLES_DIR)!r})
 
 import numpy as np
 import aero_rl
-from _opt_core import CMAES, DiagonalCEM, GPBayesianOptimizer
+from aero_rl.opt import CMAES, DiagonalCEM, GPBayesianOptimizer
 
 lat = aero_rl.FFDLattice3D((0, 0, 0), (1, 1, 1), n_cp=(6, 2, 2), basis='bspline', degree=(2, 1, 1))
 assert lat.basis == 'bspline'

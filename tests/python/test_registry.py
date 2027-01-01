@@ -250,7 +250,7 @@ def test_registry_preserves_zero_heavy_imports_in_fresh_subprocess() -> None:
         "banned = {'torch', 'stable_baselines3', 'matplotlib', 'PIL', 'pyvista', 'scipy'}; "
         "loaded = banned & set(sys.modules); "
         "assert not loaded, f'Unexpected heavy imports: {loaded}'; "
-        "assert aero_rl.__version__ == '0.9.1'"
+        "assert aero_rl.__version__ == '1.0.0'"
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"

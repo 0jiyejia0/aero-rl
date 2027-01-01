@@ -27,7 +27,6 @@ EXAMPLES_DIR = Path(__file__).resolve().parent
 if str(EXAMPLES_DIR) not in sys.path:
     sys.path.insert(0, str(EXAMPLES_DIR))
 
-from _opt_core import CMAES, DiagonalCEM, GPBayesianOptimizer  # noqa: E402
 from _shape_opt_viz import export_shape_opt_v09b_figure  # noqa: E402
 
 from aero_rl import (  # noqa: E402
@@ -56,6 +55,7 @@ from aero_rl import (  # noqa: E402
 )
 from aero_rl._stl_opt_utils import quiescent_gauge_offset, wrench_vec  # noqa: E402
 from aero_rl.ffd_3d import make_default_rear_ffd  # noqa: E402
+from aero_rl.opt import CMAES, DiagonalCEM, GPBayesianOptimizer  # noqa: E402
 
 
 def _norm_from_phys(phys: NDArray[np.float64], env: AirfoilOptEnv) -> NDArray[np.float64]:

@@ -25,10 +25,6 @@ EXAMPLES_DIR = Path(__file__).resolve().parent
 if str(EXAMPLES_DIR) not in sys.path:
     sys.path.insert(0, str(EXAMPLES_DIR))
 
-from _rl_core.distributions import build_cylinder_reflection_op  # noqa: E402
-from _rl_core.era_lqg import identify_and_tune_era_lqg  # noqa: E402
-from _rl_core.ppo_v2 import PPOv2Config, train_ppo_v2  # noqa: E402
-from _rl_core.sac_batched import SACConfig, train_sac_batched  # noqa: E402
 from _rl_v08a_eval import (  # noqa: E402
     aggregate_seed_evals,
     evaluate_airfoil_phases,
@@ -72,6 +68,14 @@ from aero_rl._airfoil_afc_utils import (  # noqa: E402
     DEFAULT_STALL_SUBSTEPS,
     DEFAULT_STALL_U_INLET,
     DEFAULT_STALL_WARMUP,
+)
+from aero_rl.rl import (  # noqa: E402
+    PPOv2Config,
+    SACConfig,
+    build_cylinder_reflection_op,
+    identify_and_tune_era_lqg,
+    train_ppo_v2,
+    train_sac_batched,
 )
 
 CYL_KEYS = (

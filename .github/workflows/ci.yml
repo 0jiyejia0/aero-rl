@@ -128,7 +128,9 @@ jobs:
           cd /tmp
           /tmp/wheel-smoke/bin/python - <<'PY'
           import sys
+          from pathlib import Path
           import gymnasium as gym
+          import numpy as np
           import aero_rl
           from aero_rl import (
               SolverConfig,
@@ -140,7 +142,36 @@ jobs:
           banned = {"torch", "stable_baselines3", "matplotlib", "PIL", "pyvista", "scipy"}
           loaded = banned & set(sys.modules)
           assert not loaded, f"Unexpected heavy imports: {loaded}"
+          assert "aero_rl.opt" not in sys.modules and "aero_rl.rl" not in sys.modules
+          assert (Path(aero_rl.__file__).resolve().parent / "py.typed").is_file()
           assert "cpu" in available_backends()
+
+          # Verify optional public subpackages shipped inside the wheel (zero torch/scipy).
+          from aero_rl.opt import CMAES, GPBayesianOptimizer
+          from aero_rl.rl import solve_dare_numpy
+
+          cma = CMAES(3, pop_size=6, seed=0)
+          xs = cma.ask()
+          cma.tell(xs, [-float(np.sum(r**2)) for r in xs])
+          bo = GPBayesianOptimizer(3, n_init=4, n_candidates=64, seed=0)
+          xb = bo.ask(batch_size=4)
+          bo.tell(xb, [-float(np.sum(r**2)) for r in xb])
+          P, K = solve_dare_numpy(
+              np.array([[0.9, 0.2], [-0.1, 0.85]]),
+              np.array([[0.0], [1.0]]),
+              np.eye(2),
+              np.array([[0.5]]),
+          )
+          assert np.all(np.isfinite(P)) and np.all(np.isfinite(K))
+          assert not (banned & set(sys.modules))
+
+          import aero_rl.rl as arl
+          try:
+              _ = arl.train_ppo_v2
+          except ImportError as exc:
+              assert "pip install" in str(exc), str(exc)
+          else:
+              raise AssertionError("Expected ImportError without torch installed")
 
           s2 = create_solver("cpu", SolverConfig(nx=24, ny=12, nu=0.03, u_inlet=0.05))
           s2.step(10)

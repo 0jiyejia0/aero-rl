@@ -15,9 +15,9 @@ import torch.nn.functional as F
 from numpy.typing import NDArray
 from torch import nn
 
-from _rl_core.distributions import ReflectionOp, TanhNormal
-from _rl_core.models import _make_distribution, _ortho_linear
-from _rl_core.replay_buffer import VRAMReplayBuffer, resolve_real_next
+from aero_rl.rl.distributions import ReflectionOp, TanhNormal
+from aero_rl.rl.models import _make_distribution, _ortho_linear
+from aero_rl.rl.replay_buffer import VRAMReplayBuffer, resolve_real_next
 
 
 class SquashedGaussianActor(nn.Module):

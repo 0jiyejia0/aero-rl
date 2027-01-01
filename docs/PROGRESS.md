@@ -4,8 +4,8 @@
 
 ## 1. Current Phase
 
-- **阶段：** **`v0.9.1` 正式封版（`v1.0.0` 前 4 项 P0 算法与数值闭环精修补丁全部完成）**——在严格零改动既有 154 个单 Pass 体融合核、零字节 CUDA 局部溢出（211/211 修改核实测 0 spill）与零新增重依赖前提下统一升版至 **`0.9.1`**，收口 4 项核心闭环：① 2D/3D（单实例 + 2D 批量）`NSCBC` 东出口棱角壁面协调（2D/3D 声波反射压制提至 **`277.1×` / `658.8×`**，Poiseuille 出口角点跳变 `0.11%`）、`step_grad` 近壁已知壁速 2 阶半步梯度（2D/3D `HRR(0.5)` Couette 误差 `2.5e-6`，`Vreman` 精确 `0.0` 伪粘）、全 4 后端两阶段 $f^{\text{neq}}$ 邻域 Refill（3D 机翼峰值/RMS 密度冲击压低 `-17.9% / -54.5%`）；② `IBatchedSolver` 32 槽快照池（`K=8` 对数 $Re$ DR 快照池 + `mask_upload_event` 消除异步掩码写竞态）、瞬时均速阵风动压 $q_\infty(t)$ 归一化及修正回合级 $C_{l,\text{rms}}$ 口径后重跑 RTX 4070 Ti SUPER 3 种子 DR 基准；③ 纯 NumPy `GPBayesianOptimizer` 升级含噪 Plug-In EI + 解析 Profile $\hat\sigma_f^2$ + 连续 $\eta$ 精修 + 16D 单信赖域 TuRBO（2D `cst_bo` 冷启动 `2.181 → 2.297`，3D 16D `bspline_cmaes` 达 **`-9.2%`**、`bspline_bo` 达 `-4.3%`）；④ `examples/_rl_core/` 全面泛化多维 `act_dim` + PPO Value Clipping + `target_entropy=-act_dim` + 3D `Sphere3DAFCEnv`（`act_dim=2`）实训 3,000 步达 **`C_perp_rms -32.9%`**；目检更新图资并新增 `ADR-036`。
-- **当前目标：** `v0.9.1` 正式封版，全路 6 项硬性自检全绿，准备进入 **`v1.0` 开源发布打磨与生态完善**。
+- **阶段：** **`v1.0.0` 正式开源封版（零 C++/CUDA 源码改动，公开 `aero_rl.opt` 与懒加载 `aero_rl.rl` 子包 + PEP 561 + 全仓版本冻结与文档终审）**——在严格零触碰 `src/core/` 与 `src/bindings/` 源码（`git diff -- src/` 为空）前提下完成首个正式开源里程碑：① 将已实战验证的黑盒外形优化核晋升为纯 NumPy 公开子包 `aero_rl.opt`（`bo_surrogate.py` 拆出 `_gp_kernel.py` 后双文件均 ≤ 400 行，`CMAES`/`DiagonalCEM`/`GPBayesianOptimizer`/`erf_approx`/`normal_cdf` 零 `scipy`/`torch`/`cma`/`botorch`）；② 将 GPU-Native RL & ERA/OKID-LQG 核晋升为 `aero_rl.rl`（9 个 ERA-LQG 符号纯 NumPy 零 `torch`/`scipy` 直接导出，17 个 PyTorch 符号 PEP 562 `__getattr__` 懒加载并附带 `pip install "aero-rl[rl]"` 友好报错）；③ 彻底删除 `examples/_opt_core/` 与 `examples/_rl_core/` 杜绝双份分叉，新增 PEP 561 `python/aero_rl/py.typed`，将 `vec_cylinder_afc_env.py` DR 快照池与阵风逻辑整洁下沉至 `_afc_dr.py::BatchedDRGustController`；④ 新增 `tests/python/test_public_subpackages.py` 子进程封禁测试、同步 CI Wheel 烟测、全仓冻结版本号 `1.0.0`（含 `CITATION.cff` 与 `CHANGELOG.md`）、修复文档旧路径/锚点并新增 `ADR-037`。
+- **当前目标：** `v1.0.0` 正式开源封版全套 6 项硬性验收全绿，准备发布 `v1.0.0` Tag 并迈向 `v2.0` 科研路线图。
 
 ## 2. Completed
 
@@ -146,12 +146,17 @@
   - **修复 2 — `v0.8b` DR 3 处根因闭环与 3 种子 CUDA 重跑**：`IBatchedSolver` 扩展 32 槽懒分配快照池（零新增 CUDA 核 + `mask_upload_event` 同步保护），`VectorizedCylinderAFCEnv` 保留 `K=8` 对数 $Re$ 快照池按最近邻分组恢复；经 CUDA 物理探测采用步均瞬时来流 `u_inlet(t)` 阵风动压 $q_\infty(t)$（`gust_amp==0` 位级一致）；修正 `benchmark_dr_v08b.py` 回合级 `Cl_rms` 口径并完成 3 种子 RTX 4070 Ti SUPER 重跑（DR GRU-PPO `1,007.5 sps`，`Re=200/500` 回报提至 `+8.92 / +11.15`，`Re=300` 2× 抑升 `+25.5%`，`Re=500` 唯一正抑升 `+5.6%`，OOD `Re=800` DR SAC **`+5.37±0.13`** 最佳），更新并目检 `docs/assets/dr_generalization_v08b.png`。
   - **修复 3 — 纯 NumPy `GPBayesianOptimizer` Plug-In EI + 16D TuRBO 升级与外形优化重跑**：在 `examples/_opt_core/bo_surrogate.py` 实现含噪 Plug-In EI、解析 Profile $\hat\sigma_f^2$、7 点网格 + 3 尺度连续 $\eta$ 精修与高维（`dim >= 8`）单信赖域 TuRBO，增补含噪与 16D 单测；RTX 4070 Ti SUPER CUDA 重跑 `benchmark_shape_opt_v09b.py`：2D `cst_bo` 冷启动由 `2.181` 升至 **`2.297`**，3D 16D `bspline_cmaes` 达 **`Cd = 1.5299 (-9.2%)`**、`bspline_bo` 达 `-4.3%`（`V/V_0 = 92.3%`），消除 Panel (d) 基准虚线与柱顶标签擦边并目检 `docs/assets/shape_opt_v09b.png`。
   - **修复 4 — `examples/_rl_core/` 多维 `act_dim` + Value Clipping + 3D `Sphere3DAFCEnv` 深度 RL 实测**：全模块支持任意 `act_dim >= 1`（`ReflectionOp` 支持对合 `action_perm/action_sign` + `build_sphere3d_y_reflection_op`、`SACConfig.target_entropy=None` 自动 `-float(act_dim)`、`PPOv2Config.clip_vloss=True`），新增 `examples/train_sphere3d_afc.py` 与多维单测；RTX 4070 Ti SUPER CUDA 实跑 3D `Sphere3DAFCEnv`（`144×64×64, Re=500, act_dim=2`, 等变 SAC 3,000 步 / `177.6 s`），在 3 个脱落相位（`0 / +500 / +1000`）实现 **`C_perp_rms -32.9%`**（`-18.5% / -42.3% / -36.1%`）、**`|C_perp| -12.1%`**、回报 `-2.503 → -1.603` 稳定闭环抑涡；全仓版本同步至 **`0.9.1`** 并新增 `ADR-036`。
-- **当前代码与测试状态：** `build/` 纯 CPU CTest（15/15）、`-DENABLE_CUDA=OFF -DENABLE_OPENMP=OFF` 零告警 CTest（15/15）、`build-cuda/` CUDA CTest（17/17）、`nvcc --ptxas-options=-v`（211/211 修改核 0 spill）、`ruff check python/ tests/ examples/` 与 `pytest tests/python/`（295/295）全部零告警全绿。
+- [x] **v1.0.0（正式开源封版：公开 `aero_rl.opt` & 懒加载 `aero_rl.rl`、Gymnasium 注册表、CI/Wheel、PEP 561 与全仓文档终审）**：
+  - **公开纯 NumPy 优化子包 `aero_rl.opt`（`python/aero_rl/opt/`）**：将 `examples/_opt_core/` 晋升为正式公开子包，拆分 `_gp_kernel.py`（206 行）与 `bo_surrogate.py`（381 行）均落回 ≤ 400 行，导出 `CMAES`/`DiagonalCEM`/`GPBayesianOptimizer`/`erf_approx`/`normal_cdf`，删除 `examples/_opt_core/`。
+  - **公开懒加载 RL & LQG 子包 `aero_rl.rl`（`python/aero_rl/rl/`）**：将 `examples/_rl_core/` 晋升为正式公开子包，9 个纯 NumPy ERA/OKID-LQG 符号零 `torch`/零 `scipy` 直接导出，17 个 PyTorch GPU-Native RL 符号经 PEP 562 `__getattr__` + `TYPE_CHECKING` 懒加载（缺 `torch` 抛含 `pip install "aero-rl[rl]"` 指引的 `ImportError`），同步更新全部示例/测试并删除 `examples/_rl_core/`。
+  - **包健康度收口与 CI 强化**：新增 `python/aero_rl/py.typed`（PEP 561），将 `vec_cylinder_afc_env.py` DR 快照池与阵风逻辑下沉至 `_afc_dr.py::BatchedDRGustController`（保留 `_snap_log_re` 兼容属性），新增 `tests/python/test_public_subpackages.py` 严格守卫三层依赖隔离，并在 `.github/workflows/ci.yml` 的 `wheel-packaging-smoke` 中追加 `py.typed`、`aero_rl.opt` 与 `aero_rl.rl` 烟测。
+  - **全仓 `1.0.0` 版本冻结与文档终审**：统一同步 `CMakeLists.txt`、`pyproject.toml`、`__init__.py`、`CITATION.cff`、`CHANGELOG.md`、`README.md`（≤ 130 行）、`docs/USAGE.md`、`docs/SHOWCASE.md`、`docs/BENCHMARKS.md` 与 `ADR-037`，零 C++/CUDA 核心源码改动（`git diff -- src/` 为空）。
+- **当前代码与测试状态：** `build/` 纯 CPU CTest（15/15）、`-DENABLE_CUDA=OFF -DENABLE_OPENMP=OFF` 零告警 CTest（15/15）、`build-cuda/` CUDA CTest（17/17）、`ruff check python/ tests/ examples/` 与 `pytest tests/python/`（316/316）全部零告警全绿。
 
 ## 3. Next Up
 
-1. **`v1.0`（待规划）**：开源正式版打磨（API 冻结、预编译 Wheel / CI 流水线、交互式教学 Notebook 与社区文档完善）。
+1. **`v2.0` 科研路线图（规划中）**：Multi-block AMR + WMLES、多喷口 MARL & Recurrent SAC、离散伴随 / 浸没边界法（IBM）、$\delta f_i$ 扰动存储 & D3Q27-Cumulant。
 
 ## 4. Open Questions / Blockers
 
-- 无阻塞；`v0.9.1` 全链路代码、RTX 4070 Ti SUPER CUDA 实测基准、可视化资产、文档与 6 项硬性验收均已收官。
+- 无阻塞；`v1.0.0` 正式开源封版全链路代码、子包依赖隔离、文档与 6 项硬性验收均已完成。

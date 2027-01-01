@@ -30,9 +30,6 @@ if str(EXAMPLES_DIR) not in sys.path:
 
 from _dr_viz import export_dr_v08b_figure  # noqa: E402
 from _refill_bench import run_refill_pressure_spike_benchmark  # noqa: E402
-from _rl_core.distributions import build_cylinder_reflection_op  # noqa: E402
-from _rl_core.ppo_v2 import PPOv2Config, train_ppo_v2  # noqa: E402
-from _rl_core.sac_batched import SACConfig, train_sac_batched  # noqa: E402
 from _rl_v08a_eval import (  # noqa: E402
     _init_policy_state,
     _policy_step_batched,
@@ -42,6 +39,13 @@ from _rl_v08a_eval import (  # noqa: E402
 from train_afc_batched import resolve_backend  # noqa: E402
 
 from aero_rl import CollisionModel, CylinderAFCEnv, VectorizedCylinderAFCEnv  # noqa: E402
+from aero_rl.rl import (  # noqa: E402
+    PPOv2Config,
+    SACConfig,
+    build_cylinder_reflection_op,
+    train_ppo_v2,
+    train_sac_batched,
+)
 
 METRIC_KEYS = (
     "mean_return",

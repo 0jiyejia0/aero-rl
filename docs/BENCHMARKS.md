@@ -282,12 +282,12 @@ Using `IBatchedSolver::set_slot_flow_params(nu_b, u_inlet_b)` plus the **`v0.9.1
 
 ### 3.7 3D Sphere Four-Nozzle AFC Deep RL (`act_dim = 2`, `v0.9.1`)
 
-Driving `Sphere3DAFCEnv` (`144×64×64`, `D = 16`, `Re = 500`, `TRT + Smagorinsky LES Cs = 0.18 + East Sponge (24, 0.5)`, `obs_dim = 674` raw 3D wake probes `h = 2`, **`act_dim = 2`** four-nozzle ZNMF jets) directly with the generalized multi-dim GPU-native `examples/_rl_core/` (`examples/train_sphere3d_afc.py --algo sac --backend cuda`, exact $y$-mirror `ReflectionOp` $(a_y, a_z) \mapsto (-a_y, +a_z)$, auto `target_entropy = -2.0`, `utd_ratio = 3.0`, `3,000` env steps = 50 episodes in `177.6 s` pure train on RTX 4070 Ti SUPER, evaluated deterministically on phases `(0, 500, 1000)` where `+500 / +1000` are strictly unseen during validation selection):
+Driving `Sphere3DAFCEnv` (`144×64×64`, `D = 16`, `Re = 500`, `TRT + Smagorinsky LES Cs = 0.18 + East Sponge (24, 0.5)`, `obs_dim = 674` raw 3D wake probes `h = 2`, **`act_dim = 2`** four-nozzle ZNMF jets) directly with the generalized multi-dim GPU-native `aero_rl.rl` subpackage (`examples/train_sphere3d_afc.py --algo sac --backend cuda`, exact $y$-mirror `ReflectionOp` $(a_y, a_z) \mapsto (-a_y, +a_z)$, auto `target_entropy = -2.0`, `utd_ratio = 3.0`, `3,000` env steps = 50 episodes in `177.6 s` pure train on RTX 4070 Ti SUPER, evaluated deterministically on phases `(0, 500, 1000)` where `+500 / +1000` are strictly unseen during validation selection):
 
 | Method (3D Sphere `Re=500`, 3-Phase Eval `0 / +500 / +1000`) | 3-Phase Return | Mean $C_d$ ($\Delta C_d$) | Mean $|C_\perp|$ (Red.) | $C_{\perp,\text{rms}}$ (Red. per Phase) | Effort $\|a\|_{\text{rms}}$ |
 |---|---:|---:|---:|---|---:|
 | **Uncontrolled** (`144×64×64`, LES $C_s=0.18$) | `-2.503` | `0.8244` (`—`) | `0.0517` (`—`) | `0.0520` (`—`) | `0.000` |
-| **Multi-Dim Equiv. SAC (`_rl_core`, 3k steps / `178 s`)** | **`-1.603`** | **`0.8228` (`+0.19%`)** | **`0.0455` (`+12.1%`)** | **`0.0349` (`+32.9%` mean: `+18.5% / +42.3% / +36.1%`)** | `0.304` |
+| **Multi-Dim Equiv. SAC (`aero_rl.rl`, 3k steps / `178 s`)** | **`-1.603`** | **`0.8228` (`+0.19%`)** | **`0.0455` (`+12.1%`)** | **`0.0349` (`+32.9%` mean: `+18.5% / +42.3% / +36.1%`)** | `0.304` |
 
 ---
 
@@ -334,7 +334,7 @@ RTX 4070 Ti SUPER CUDA sustained throughput (MLUPS, median of 3 runs) & high-$Re
 
 ![v0.9b 2D CST and 3D Local B-Spline Shape Optimization Benchmark](assets/shape_opt_v09b.png)
 
-All runs below use zero-`scipy`/zero-`torch` pure-NumPy optimizers (`examples/_opt_core/`: `DiagonalCEM`, Hansen 2016 full-covariance `CMAES`, and `v0.9.1` Matérn-5/2 `GPBayesianOptimizer` with noisy Plug-In EI, analytical profile $\hat\sigma_f^2$ + continuous $\eta$ tuning, and auto single-TR TuRBO for `dim >= 8`), equal CFD evaluation budgets, and independent cold-start verification (`examples/benchmark_shape_opt_v09b.py --backend cuda`, RTX 4070 Ti SUPER).
+All runs below use zero-`scipy`/zero-`torch` pure-NumPy optimizers (`aero_rl.opt`: `DiagonalCEM`, Hansen 2016 full-covariance `CMAES`, and `v0.9.1` Matérn-5/2 `GPBayesianOptimizer` with noisy Plug-In EI, analytical profile $\hat\sigma_f^2$ + continuous $\eta$ tuning, and auto single-TR TuRBO for `dim >= 8`), equal CFD evaluation budgets, and independent cold-start verification (`examples/benchmark_shape_opt_v09b.py --backend cuda`, RTX 4070 Ti SUPER).
 
 ### 5.1 Benchmark A — 2D CST vs. NACA4 Airfoil (`256×112`, `c=48`, `Re=300`, `Bouzidi + NSCBC`, $t_{\max} \ge 12\%$)
 

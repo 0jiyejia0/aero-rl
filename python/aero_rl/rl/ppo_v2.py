@@ -13,9 +13,13 @@ import numpy as np
 import torch
 from torch import nn
 
-from _rl_core._ppo_rollout import alloc_rollout_buffers, collect_rollout_v2, compute_gae  # noqa: F401
-from _rl_core.distributions import ReflectionOp, RunningReturnNormalizer
-from _rl_core.models import (
+from aero_rl.rl._ppo_rollout import (  # noqa: F401
+    alloc_rollout_buffers,
+    collect_rollout_v2,
+    compute_gae,
+)
+from aero_rl.rl.distributions import ReflectionOp, RunningReturnNormalizer
+from aero_rl.rl.models import (
     AsymmetricActorCriticGRU,
     AsymmetricActorCriticMLP,
     DistType,

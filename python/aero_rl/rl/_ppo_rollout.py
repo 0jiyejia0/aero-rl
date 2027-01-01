@@ -6,8 +6,8 @@ from typing import Any
 
 import torch
 
-from _rl_core.distributions import RunningReturnNormalizer
-from _rl_core.models import AsymmetricActorCriticGRU, AsymmetricActorCriticMLP
+from aero_rl.rl.distributions import RunningReturnNormalizer
+from aero_rl.rl.models import AsymmetricActorCriticGRU, AsymmetricActorCriticMLP
 
 
 def compute_gae(

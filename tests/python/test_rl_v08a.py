@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import subprocess
 import sys
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -19,15 +18,6 @@ from aero_rl import (
     cylinder_surface_probes,
     cylinder_wake_probes,
 )
-
-EXAMPLES_DIR = Path(__file__).resolve().parents[2] / "examples"
-
-
-def _ensure_examples_on_path() -> None:
-    s = str(EXAMPLES_DIR)
-    if s not in sys.path:
-        sys.path.insert(0, s)
-
 
 # ---------------------------------------------------------------------------
 # 1. Core package zero heavy-dependency guard & Pure-NumPy ERA/OKID-LQG guard
@@ -46,18 +36,17 @@ def test_import_aero_rl_zero_heavy_deps_after_v08a() -> None:
 
 
 def test_era_lqg_pure_numpy_without_torch_or_scipy() -> None:
-    code = f"""
+    code = """
 import sys
 class _BlockHeavy:
     def find_spec(self, fullname, path, target=None):
         root = fullname.split('.')[0]
         if root in ('torch', 'scipy'):
-            raise ImportError(f'Blocked {{fullname}}')
+            raise ImportError(f'Blocked {fullname}')
         return None
 sys.meta_path.insert(0, _BlockHeavy())
-sys.path.insert(0, {str(EXAMPLES_DIR)!r})
 import numpy as np
-from _rl_core.era_lqg import solve_dare_numpy, dare_residual, fit_okid_era
+from aero_rl.rl import solve_dare_numpy, dare_residual, fit_okid_era
 A = np.array([[0.9, 0.2], [-0.1, 0.85]])
 B = np.array([[0.0], [1.0]])
 Q = np.eye(2)
@@ -76,8 +65,7 @@ assert np.max(np.abs(np.linalg.eigvals(A - B @ K))) < 1.0
 
 
 def test_solve_dare_numpy_residual_below_1e10() -> None:
-    _ensure_examples_on_path()
-    from _rl_core.era_lqg import dare_residual, solve_dare_numpy
+    from aero_rl.rl import dare_residual, solve_dare_numpy
 
     # Case 1: Unstable 2D double-integrator-like system (open-loop rho > 1).
     A1 = np.array([[1.05, 0.25], [0.0, 1.02]], dtype=np.float64)
@@ -103,8 +91,7 @@ def test_solve_dare_numpy_residual_below_1e10() -> None:
 
 
 def test_okid_era_recovers_synthetic_eigenvalues_and_lqg_stabilizes() -> None:
-    _ensure_examples_on_path()
-    from _rl_core.era_lqg import build_lqg_from_model, fit_okid_era, generate_prbs_excitation
+    from aero_rl.rl import build_lqg_from_model, fit_okid_era, generate_prbs_excitation
 
     # Synthetic 4-state damped oscillatory system with two distinct conjugate-pair modes.
     r1, th1 = 0.92, 0.35
@@ -173,8 +160,7 @@ def test_okid_era_recovers_synthetic_eigenvalues_and_lqg_stabilizes() -> None:
 
 def test_tanh_normal_conservation_and_extreme_u_stability() -> None:
     torch = pytest.importorskip("torch")
-    _ensure_examples_on_path()
-    from _rl_core.distributions import RunningReturnNormalizer, ScaledBeta, TanhNormal
+    from aero_rl.rl import RunningReturnNormalizer, ScaledBeta, TanhNormal
 
     # Numerical quadrature: integral_{-1}^{1} pi(a) da == 1 via da = sech^2(u) du.
     u_grid = torch.linspace(-12.0, 12.0, 20001, dtype=torch.float64)
@@ -212,10 +198,12 @@ def test_tanh_normal_conservation_and_extreme_u_stability() -> None:
 
 def test_reflection_involution_and_exact_odd_equivariance() -> None:
     torch = pytest.importorskip("torch")
-    _ensure_examples_on_path()
-    from _rl_core.distributions import build_cylinder_reflection_op
-    from _rl_core.models import AsymmetricActorCriticGRU, AsymmetricActorCriticMLP
-    from _rl_core.sac_batched import SquashedGaussianActor
+    from aero_rl.rl import (
+        AsymmetricActorCriticGRU,
+        AsymmetricActorCriticMLP,
+        SquashedGaussianActor,
+        build_cylinder_reflection_op,
+    )
 
     nx, ny, d = 80, 32, 8.0
     cx, cy = 0.2 * nx, 0.5 * (ny - 1)
@@ -281,9 +269,7 @@ def test_reflection_involution_and_exact_odd_equivariance() -> None:
 @pytest.mark.parametrize("equivariant", [False, True])
 def test_asymmetric_gru_bptt_equivalence_and_zero_leakage(equivariant: bool) -> None:
     torch = pytest.importorskip("torch")
-    _ensure_examples_on_path()
-    from _rl_core.distributions import ReflectionOp
-    from _rl_core.models import AsymmetricActorCriticGRU
+    from aero_rl.rl import AsymmetricActorCriticGRU, ReflectionOp
 
     devices = [torch.device("cpu")]
     if torch.cuda.is_available():
@@ -354,9 +340,8 @@ def test_asymmetric_gru_bptt_equivalence_and_zero_leakage(equivariant: bool) -> 
 
 def test_asymmetric_truncation_bootstrap_uses_final_privileged_obs() -> None:
     torch = pytest.importorskip("torch")
-    _ensure_examples_on_path()
-    from _rl_core._ppo_rollout import alloc_rollout_buffers, collect_rollout_v2
-    from _rl_core.models import AsymmetricActorCriticGRU
+    from aero_rl.rl import AsymmetricActorCriticGRU
+    from aero_rl.rl._ppo_rollout import alloc_rollout_buffers, collect_rollout_v2
 
     class _DummyVecEnv:
         num_envs = 2
@@ -405,10 +390,13 @@ def test_asymmetric_truncation_bootstrap_uses_final_privileged_obs() -> None:
 
 def test_batched_sac_buffer_wrap_truncation_mask_and_update() -> None:
     torch = pytest.importorskip("torch")
-    _ensure_examples_on_path()
-    from _rl_core.distributions import ReflectionOp
-    from _rl_core.replay_buffer import VRAMReplayBuffer, resolve_real_next
-    from _rl_core.sac_batched import BatchedSACAgent, SACConfig
+    from aero_rl.rl import (
+        BatchedSACAgent,
+        ReflectionOp,
+        SACConfig,
+        VRAMReplayBuffer,
+        resolve_real_next,
+    )
 
     buf = VRAMReplayBuffer(capacity=6, obs_dim=4, priv_dim=8, act_dim=1)
     # Test wrap-around + resolve_real_next.
@@ -560,10 +548,14 @@ def test_vectorized_cylinder_and_airfoil_privileged_state_and_parity() -> None:
 @pytest.mark.parametrize("act_dim", [2, 4])
 def test_multidim_distributions_and_equivariant_models(act_dim: int) -> None:
     torch = pytest.importorskip("torch")
-    _ensure_examples_on_path()
-    from _rl_core.distributions import ReflectionOp, ScaledBeta, TanhNormal
-    from _rl_core.models import AsymmetricActorCriticGRU, AsymmetricActorCriticMLP
-    from _rl_core.sac_batched import SquashedGaussianActor
+    from aero_rl.rl import (
+        AsymmetricActorCriticGRU,
+        AsymmetricActorCriticMLP,
+        ReflectionOp,
+        ScaledBeta,
+        SquashedGaussianActor,
+        TanhNormal,
+    )
 
     torch.manual_seed(7 + act_dim)
     obs_dim = 8
@@ -654,10 +646,8 @@ def test_multidim_distributions_and_equivariant_models(act_dim: int) -> None:
 
 def test_sphere3d_y_reflection_op_exact_involution() -> None:
     torch = pytest.importorskip("torch")
-    _ensure_examples_on_path()
-    from _rl_core.distributions import build_sphere3d_y_reflection_op
-
     from aero_rl import Sphere3DAFCEnv
+    from aero_rl.rl import build_sphere3d_y_reflection_op
 
     env = Sphere3DAFCEnv(
         nx=48, ny=24, nz=24, diameter=6.0, reynolds=40.0, smagorinsky_cs=0.14,
@@ -676,11 +666,16 @@ def test_ppo_value_clipping_and_multidim_ppo_sac_end_to_end() -> None:
     torch = pytest.importorskip("torch")
     import gymnasium as gym
 
-    _ensure_examples_on_path()
-    from _rl_core.distributions import ReflectionOp
-    from _rl_core.models import AsymmetricActorCriticMLP
-    from _rl_core.ppo_v2 import PPOv2Config, _ppo_minibatch_step, train_ppo_v2
-    from _rl_core.sac_batched import BatchedSACAgent, SACConfig, train_sac_batched
+    from aero_rl.rl import (
+        AsymmetricActorCriticMLP,
+        BatchedSACAgent,
+        PPOv2Config,
+        ReflectionOp,
+        SACConfig,
+        train_ppo_v2,
+        train_sac_batched,
+    )
+    from aero_rl.rl.ppo_v2 import _ppo_minibatch_step
 
     # 1. Verify clip_vloss=True alters critic update when |new_val - old_val| > clip_coef.
     def _run_one_v_step(clip_vloss: bool) -> float:
